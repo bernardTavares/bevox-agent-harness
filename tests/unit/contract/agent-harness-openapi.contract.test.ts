@@ -12,6 +12,12 @@
  *    channel id (WhatsApp `wamid.…`), never a UUID; the harness must accept
  *    and preserve it.
  *
+ *  - channel vocabulary: `conversation` is an opaque object in the spec; its
+ *    only channel values (examples) use the meta-api long form
+ *    ("whatsapp" | "instagram"), never bevox-backend's stored short form
+ *    ("wa" | "ig"). The harness does not translate channels: it preserves
+ *    `conversation` as sent (the backend sends `{id, channel_account_id}`).
+ *
  * The YAML is the source of truth: each assertion reads it first, then checks
  * the runtime against it.
  */
@@ -42,6 +48,7 @@ const SPEC_PATH = fileURLToPath(new URL("../../../openapi/agent-harness-v1.yaml"
 const spec = yaml.load(readFileSync(SPEC_PATH, "utf8")) as {
   paths: Record<string, Record<string, unknown>>;
   components: { schemas: Record<string, Schema> };
+  "x-webhooks": Record<string, unknown>;
 };
 
 const WAMID = "wamid.HBgNNTUxMTk4ODg4Nzc3NxUCABIYFjNFQjBGNDY4QzJBRTE5NkU5RDcwOEEA";
@@ -160,4 +167,44 @@ describe("contract: callback HTTP methods (paths)", () => {
       expect((init as RequestInit).method).toBe(declared!.toUpperCase());
     },
   );
+});
+
+describe("contract: channel vocabulary (DispatchPayload.conversation)", () => {
+  /** Every `conversation.channel` value anywhere in the spec (examples included). */
+  function channelValuesInSpec(): string[] {
+    const found: string[] = [];
+    const walk = (node: unknown, parentKey: string | null): void => {
+      if (Array.isArray(node)) {
+        node.forEach((n) => walk(n, parentKey));
+        return;
+      }
+      if (node && typeof node === "object") {
+        const obj = node as Record<string, unknown>;
+        if (parentKey === "conversation" && typeof obj["channel"] === "string") {
+          found.push(obj["channel"]);
+        }
+        for (const [k, v] of Object.entries(obj)) {
+          walk(v, k === "example" || k === "value" ? parentKey : k);
+        }
+      }
+    };
+    walk(spec, null);
+    return found;
+  }
+
+  it("the spec keeps conversation opaque and documents channels in the meta-api long form", () => {
+    const conversation = spec.components.schemas["DispatchPayload"]!.properties?.["conversation"];
+    expect(conversation?.additionalProperties).toBe(true);
+    const channels = channelValuesInSpec();
+    expect(channels.length).toBeGreaterThan(0);
+    for (const c of channels) expect(["whatsapp", "instagram"]).toContain(c);
+  });
+
+  it.each([
+    ["backend shape", { id: "019acd2e-0000-7000-8000-000000000001", channel_account_id: "x" }],
+    ["spec example shape", { id: 101, channel: "whatsapp" }],
+  ])("preserves conversation untouched (%s)", (_label, conversation) => {
+    const parsed = parseExecutionPayload({ ...backendDispatchPayload(), conversation });
+    expect(parsed.conversation).toEqual(conversation);
+  });
 });
