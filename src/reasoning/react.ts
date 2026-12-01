@@ -1,4 +1,5 @@
 import type { AgentExecutionContext } from "../agents/execution-context.js";
+import { estimateTokens } from "../context/tokenizer.js";
 import type { ToolDefinition } from "../tools/types.js";
 
 import type {
@@ -20,6 +21,25 @@ export interface ReactEngineConfig {
   maxSteps?: number;
   /** Tool names that signal the end of execution. Default: ['send-message', 'request-human']. */
   stopTools?: string[];
+  /**
+   * Token budget for the transcript of previous tool calls injected into each
+   * step prompt. The most recent entries are kept; older ones are dropped.
+   * Default: 2000.
+   */
+  historyTokenBudget?: number;
+  /** Per-observation cap (characters) before truncation. Default: 4000. */
+  maxObservationChars?: number;
+}
+
+const DEFAULT_HISTORY_TOKEN_BUDGET = 2_000;
+const DEFAULT_MAX_OBSERVATION_CHARS = 4_000;
+const MAX_PARAMS_CHARS = 300;
+const TRUNCATION_MARKER = " …[truncated]";
+
+/** One past tool call as the model will see it in later step prompts. */
+interface TranscriptEntry {
+  stepIndex: number;
+  text: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -45,10 +65,21 @@ export class ReactEngine implements ReasoningEngine {
 
   private readonly maxSteps: number;
   private readonly stopTools: string[];
+  private readonly historyTokenBudget: number;
+  private readonly maxObservationChars: number;
+  /**
+   * Past tool calls of the current run, keyed by stepIndex: a retried step
+   * (ReflexionWrapper re-runs the same index) replaces its entry instead of
+   * duplicating it. Reset by plan(). Engines are built per execution by the
+   * StrategyRouter, so this never spans executions.
+   */
+  private readonly transcript = new Map<number, TranscriptEntry>();
 
   constructor(config: ReactEngineConfig = {}) {
     this.maxSteps = config.maxSteps ?? 10;
     this.stopTools = config.stopTools ?? ["send-message", "request-human"];
+    this.historyTokenBudget = config.historyTokenBudget ?? DEFAULT_HISTORY_TOKEN_BUDGET;
+    this.maxObservationChars = config.maxObservationChars ?? DEFAULT_MAX_OBSERVATION_CHARS;
   }
 
   // -------------------------------------------------------------------------
@@ -56,6 +87,7 @@ export class ReactEngine implements ReasoningEngine {
   // -------------------------------------------------------------------------
 
   async plan(input: string, _context: AgentExecutionContext): Promise<Plan> {
+    this.transcript.clear();
     return {
       goal: input,
       steps: [{ index: 0, description: "react-loop" }],
@@ -85,7 +117,8 @@ export class ReactEngine implements ReasoningEngine {
     const systemPrompt = this.buildSystemPrompt(plan.goal, toolsDescription);
 
     // Build conversation: show previously accumulated observations as context
-    // We pass the goal as the user turn; the LLM must choose a tool or respond
+    // (results of earlier tool calls, truncated and within a token budget).
+    // The goal is in the system prompt; the LLM must choose a tool or respond.
     const userContent = this.buildUserContent(plan, stepIndex);
 
     let toolName: string | undefined;
@@ -147,6 +180,11 @@ export class ReactEngine implements ReasoningEngine {
       durationMs: Date.now() - startMs,
     };
 
+    // Record the tool call and its observation so the next steps see it.
+    if (result.toolName !== undefined) {
+      this.transcript.set(stepIndex, { stepIndex, text: this.formatTranscriptEntry(result) });
+    }
+
     if (traceCallback) {
       const obs = await this.observe(result, context);
       traceCallback({
@@ -185,11 +223,7 @@ export class ReactEngine implements ReasoningEngine {
     const stopSignal =
       stepResult.toolName !== undefined && this.stopTools.includes(stepResult.toolName);
 
-    const summary = stepResult.errorMessage
-      ? `[Error] ${stepResult.errorMessage}`
-      : typeof stepResult.toolOutput === "object"
-        ? JSON.stringify(stepResult.toolOutput)
-        : String(stepResult.toolOutput ?? "");
+    const summary = this.summarize(stepResult);
 
     return {
       stepIndex: stepResult.stepIndex,
@@ -317,8 +351,47 @@ If you have a final answer (no more tools needed):
 Return ONLY the JSON object. No markdown.`;
   }
 
+  private summarize(stepResult: StepResult): string {
+    return stepResult.errorMessage
+      ? `[Error] ${stepResult.errorMessage}`
+      : typeof stepResult.toolOutput === "object"
+        ? JSON.stringify(stepResult.toolOutput)
+        : String(stepResult.toolOutput ?? "");
+  }
+
+  private formatTranscriptEntry(result: StepResult): string {
+    const params = truncate(JSON.stringify(result.toolParams ?? {}), MAX_PARAMS_CHARS);
+    const observation = truncate(this.summarize(result), this.maxObservationChars);
+    return `[step ${result.stepIndex}] ${result.toolName} ${params}\n→ ${observation}`;
+  }
+
   private buildUserContent(_plan: Plan, stepIndex: number): string {
-    return `Step ${stepIndex}: continue executing the goal. Choose the next action.`;
+    const header = `Step ${stepIndex}: continue executing the goal. Choose the next action.`;
+
+    const previous = [...this.transcript.values()]
+      .filter((e) => e.stepIndex < stepIndex)
+      .sort((a, b) => a.stepIndex - b.stepIndex);
+    if (previous.length === 0) return header;
+
+    // Keep the most recent entries that fit the budget (always at least one).
+    const kept: string[] = [];
+    let used = 0;
+    for (let i = previous.length - 1; i >= 0; i--) {
+      const { text } = previous[i];
+      const cost = approxTokens(text);
+      if (kept.length > 0 && used + cost > this.historyTokenBudget) break;
+      kept.unshift(text);
+      used += cost;
+    }
+    const omitted = previous.length - kept.length;
+
+    return [
+      header,
+      "",
+      "Results of your previous actions (oldest first). Base your next action on them and do not repeat a call whose result is already here:",
+      ...(omitted > 0 ? [`(${omitted} earlier step(s) omitted to fit the context budget)`] : []),
+      ...kept,
+    ].join("\n");
   }
 
   private parseAction(content: string): {
@@ -340,6 +413,19 @@ Return ONLY the JSON object. No markdown.`;
       return { text: content };
     }
   }
+}
+
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}${TRUNCATION_MARKER}` : text;
+}
+
+/**
+ * Conservative token estimate: the tokenizer's word-based fallback (used until
+ * the BPE encoder loads) badly undercounts JSON, which has few spaces, so take
+ * the larger of it and ~4 chars per token.
+ */
+function approxTokens(text: string): number {
+  return Math.max(estimateTokens(text), Math.ceil(text.length / 4));
 }
 
 // Export ChatMessage for potential re-use in other engines
