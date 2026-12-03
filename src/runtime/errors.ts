@@ -40,3 +40,16 @@ export class ExecutionAbortError extends Error {
     this.name = "ExecutionAbortError";
   }
 }
+
+/**
+ * The run finished with nothing usable for the customer: no reply text and
+ * no handoff. Terminal, like an abort: the boundary emits /complete(failed)
+ * and ACKs the job. Re-running would only spend another LLM call on the same
+ * dead end, and the backend has already handed the conversation to a human.
+ */
+export class NoUsableAnswerError extends Error {
+  constructor(readonly engineStrategy: string) {
+    super(`Run produced no usable answer (engine: ${engineStrategy})`);
+    this.name = "NoUsableAnswerError";
+  }
+}
