@@ -11,6 +11,10 @@ const envSchema = z
     BEVOX_DB_URL: z.string().url().optional(),
     CALENDAR_SERVICE_URL: z.string().url(),
     OPENAI_API_KEY: z.string().optional(),
+    // Base URL of the OpenAI chat-completions protocol used by the "openai"
+    // provider. Override to reach an OpenAI-compatible endpoint (OpenRouter,
+    // a proxy, a local stub). It applies to the whole process.
+    OPENAI_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
     GEMINI_API_KEY: z.string().optional(),
     ANTHROPIC_API_KEY: z.string().optional(),
     // Plural variants — comma-separated lists, consumed by CredentialPool
