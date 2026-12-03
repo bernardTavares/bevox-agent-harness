@@ -23,6 +23,8 @@ export interface ToolProposal<P = unknown> {
   proposal: {
     action: string;
     params: P;
+    /** Same key the call would use if executed, so approve → execute dedups. */
+    idempotency_key: string;
   };
 }
 
@@ -153,6 +155,7 @@ export abstract class MutationTool<Params, Result> {
       proposal: {
         action: this.action,
         params,
+        idempotency_key: this.deriveIdempotencyKey(context, params),
       },
     };
   }
@@ -340,13 +343,52 @@ export function mutationExecute<P, R>(
  */
 export function extractProposal(
   result: ToolDefResult,
-): { action: string; params: unknown } | undefined {
+): { action: string; params: unknown; idempotency_key?: string } | undefined {
   if (!result.success || result.data === null || typeof result.data !== "object") {
     return undefined;
   }
   const proposal = (result.data as { proposal?: unknown }).proposal;
   if (proposal === null || typeof proposal !== "object") return undefined;
-  const p = proposal as { action?: unknown; params?: unknown };
+  const p = proposal as { action?: unknown; params?: unknown; idempotency_key?: unknown };
   if (typeof p.action !== "string") return undefined;
-  return { action: p.action, params: p.params };
+  return {
+    action: p.action,
+    params: p.params,
+    ...(typeof p.idempotency_key === "string" && p.idempotency_key.length > 0
+      ? { idempotency_key: p.idempotency_key }
+      : {}),
+  };
+}
+
+/** A proposal as it leaves in `/complete.proposals[]`: the key is mandatory. */
+export interface HoistedProposal {
+  action: string;
+  params: unknown;
+  idempotency_key: string;
+}
+
+/**
+ * Guarantees the key on a proposal about to be hoisted into `/complete`.
+ * Tools built on MutationTool already set it; for any other tool the key is
+ * derived here with the same formula, from the proposal's action and params.
+ */
+export function withProposalKey(
+  proposal: { action: string; params: unknown; idempotency_key?: string },
+  context: Pick<AgentExecutionContext, "executionId" | "organizationId" | "originalExecutionId">,
+): HoistedProposal {
+  return {
+    action: proposal.action,
+    params: proposal.params,
+    idempotency_key:
+      proposal.idempotency_key ??
+      MutationTool.deriveIdempotencyKey(
+        {
+          execution_id: context.executionId,
+          organization_id: context.organizationId,
+          original_execution_id: context.originalExecutionId,
+        },
+        proposal.action,
+        proposal.params,
+      ),
+  };
 }

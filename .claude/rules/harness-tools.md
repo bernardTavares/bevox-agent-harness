@@ -37,7 +37,7 @@ abstract executeOrPropose(
 ```
 
 - `autonomous_supervised` → executar; retorna `ToolResult`.
-- `manual_assisted` / `copilot` → retornar `{ proposal: { action, params } }`, sem efeito.
+- `manual_assisted` / `copilot` → retornar `{ proposal: { action, params, idempotency_key } }`, sem efeito. A chave é a mesma que a chamada usaria se fosse executada.
 
 ## EM-03 wiring (issue #44 POC, 2026-06-02) — LIVE
 
@@ -49,7 +49,8 @@ abstract executeOrPropose(
 - Bridge `mutationExecute` (em `src/tools/_shared/mutation-tool.ts`)
   converte o context do agent em `ToolContext` e chama `executeOrPropose`.
   Cada skill `index.ts` registra `execute: mutationExecute(<mutation>)`.
-- Tool em draft → retorna `{ success: true, data: { proposal } }`.
+- Tool em draft → retorna `{ success: true, data: { proposal } }`, com `proposal.idempotency_key`.
+- No hoist, o handler garante a chave (`withProposalKey`): proposta sem `idempotency_key` leva 400 no backend.
 - Handler usa `extractProposal()` para hoist o proposal no acumulador
   per-execução, serializado em `/complete.proposals[]`.
 

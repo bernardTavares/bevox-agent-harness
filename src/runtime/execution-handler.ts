@@ -50,7 +50,12 @@ import { calculateCostCents } from "../observability/cost-calculator.js";
 import { SessionStore } from "../session/session-store.js";
 import { UnifiedToolRegistry } from "../tools/unified-registry.js";
 import type { ToolDefinition } from "../tools/types.js";
-import { extractProposal, MutationTool } from "../tools/_shared/mutation-tool.js";
+import {
+  extractProposal,
+  MutationTool,
+  withProposalKey,
+  type HoistedProposal,
+} from "../tools/_shared/mutation-tool.js";
 import { runWorkflow, resumeWorkflow, type RunWorkflowResult } from "../workflow/engine.js";
 import { WorkflowRegistry } from "../workflow/registry.js";
 import { WorkflowStateStore } from "../workflow/state-store.js";
@@ -401,7 +406,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
   // §4.6: Model-C precisa do mesmo hoist de propostas que o caminho main.
   // Sem isto, uma mutation tool em draft mode roteada por Model-C perderia
   // sua proposta (nunca chegaria a /complete.proposals[]).
-  const mcProposals: Array<{ action: string; params: unknown }> = [];
+  const mcProposals: HoistedProposal[] = [];
 
   // Build executeTool (no devBus instrumentation needed in Model-C path)
   const executeTool: ToolExecutor = async (toolName, params, toolContext) => {
@@ -421,7 +426,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
     if (MUTATION_TOOL_NAMES.has(toolName)) {
       const proposal = extractProposal(result);
       if (proposal !== undefined) {
-        mcProposals.push(proposal);
+        mcProposals.push(withProposalKey(proposal, toolContext));
         logger.info(
           { executionId: agentContext.executionId, toolName, action: proposal.action },
           "EM-03 (Model-C): proposal captured (draft mode) — emitting in /complete.proposals[]",
@@ -1888,7 +1893,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // empurra aqui; o `/complete` final (linha ~1370) serializa o
         // array como `proposals[]` (consumido pelo seam
         // `executeProposals()` do bevox-backend, ADR-007).
-        const proposalsAccumulator: Array<{ action: string; params: unknown }> = [];
+        const proposalsAccumulator: HoistedProposal[] = [];
         const executeTool: ToolExecutor = async (toolName, params, toolContext) => {
           const tool = toolRegistry.resolve(toolName);
           if (!tool) {
@@ -2001,7 +2006,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           const proposal =
             MUTATION_TOOL_NAMES.has(tool.name) ? extractProposal(result) : undefined;
           if (proposal !== undefined) {
-            proposalsAccumulator.push(proposal);
+            proposalsAccumulator.push(withProposalKey(proposal, toolContext));
             logger.info(
               { execution_id, toolName: tool.name, action: proposal.action },
               "EM-03: proposal captured (draft mode) — will be emitted in /complete.proposals[]",

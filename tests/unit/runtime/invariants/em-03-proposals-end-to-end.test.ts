@@ -273,10 +273,15 @@ describe("EM-03 proposals end-to-end invariant — tool propose reaches /complet
     // undefined here and this trips.
     expect(payload.proposals).toBeDefined();
     expect(payload.proposals).toHaveLength(1);
-    expect(payload.proposals?.[0]).toEqual({
+    expect(payload.proposals?.[0]).toMatchObject({
       action: "waitlist-add",
       params: { calendar_id: "cal-1", customer_name: "Alice" },
     });
+    // The synthetic tool returns a proposal without a key; the handler must
+    // never let one leave without it (bevox-backend answers 400 otherwise).
+    expect(
+      (payload.proposals?.[0] as { idempotency_key?: string } | undefined)?.idempotency_key,
+    ).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("no proposals when only read-only tool runs", async () => {
