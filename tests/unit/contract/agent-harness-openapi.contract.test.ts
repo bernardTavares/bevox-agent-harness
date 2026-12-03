@@ -42,6 +42,9 @@ type Schema = {
   properties?: Record<string, Schema>;
   items?: Schema | { $ref: string };
   maxItems?: number;
+  enum?: string[];
+  maxLength?: number;
+  minLength?: number;
 };
 
 const SPEC_PATH = fileURLToPath(new URL("../../../openapi/agent-harness-v1.yaml", import.meta.url));
@@ -206,5 +209,37 @@ describe("contract: channel vocabulary (DispatchPayload.conversation)", () => {
   ])("preserves conversation untouched (%s)", (_label, conversation) => {
     const parsed = parseExecutionPayload({ ...backendDispatchPayload(), conversation });
     expect(parsed.conversation).toEqual(conversation);
+  });
+});
+
+describe("contract: /complete payload (components.schemas.CompletePayload)", () => {
+  const complete = spec.components.schemas["CompletePayload"]!;
+
+  it("strategy enum lists every value the harness emits", () => {
+    expect(complete.properties!["strategy"]!.enum).toEqual([
+      "direct",
+      "react",
+      "plan-execute",
+      "rewoo",
+      "workflow",
+      "request-human",
+      "failed",
+      "aborted_timeout",
+      "aborted_cost",
+    ]);
+  });
+
+  it("handoff_reason is an optional string capped at 500 characters", () => {
+    const reason = complete.properties!["handoff_reason"]!;
+    expect(reason.type).toBe("string");
+    expect(reason.maxLength).toBe(500);
+    expect(complete.required).not.toContain("handoff_reason");
+  });
+
+  it("every proposal requires action, params and idempotency_key", () => {
+    const item = complete.properties!["proposals"]!.items as Schema;
+    expect(item.required).toEqual(["action", "params", "idempotency_key"]);
+    expect(item.properties!["idempotency_key"]!.type).toBe("string");
+    expect(item.properties!["idempotency_key"]!.minLength).toBe(1);
   });
 });

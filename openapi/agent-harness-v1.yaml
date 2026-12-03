@@ -358,6 +358,9 @@ paths:
         - `rewoo` — planejamento paralelo com dependências
         - `request-human` — escalado para atendente humano (sem execução de tools)
         - `failed` — falha não recuperável durante a execução
+        - `workflow` — workflow declarativo do agente
+        - `aborted_timeout` — abortada por tempo
+        - `aborted_cost` — abortada pelo teto de custo
 
         ### Sentimentos possíveis (do MessageAnalyzerAgent)
         - `positive`, `negative`, `neutral`
@@ -402,12 +405,14 @@ paths:
                         service_id: "consulta-30min"
                         date: "2026-06-04"
                         start_time: "14:00"
+                      idempotency_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
               escalado_humano:
                 summary: Escalado para humano
                 value:
                   response_text: ""
                   sentiment: "neutral"
                   strategy: "request-human"
+                  handoff_reason: "Cliente pediu para falar com uma pessoa sobre um reembolso."
                   usage:
                     prompt_tokens: 0
                     completion_tokens: 0
@@ -1338,16 +1343,32 @@ components:
             - `react` — loop ReAct (thought → action → observation)
             - `plan-execute` — planejamento seguido de execução sequencial de steps
             - `rewoo` — planejamento com execução paralela e dependências entre steps
-            - `request-human` — escalado para atendente humano (sem tools)
-            - `failed` — falha não recuperável; `response_text` estará vazia
+            - `workflow` — workflow declarativo do agente (sem reasoning engine)
+            - `request-human` — escalado para atendente humano; `response_text` vazia
+              e `handoff_reason` com o motivo, quando o agente informou um
+            - `failed` — falha não recuperável ou execução sem resposta utilizável;
+              `response_text` estará vazia
+            - `aborted_timeout` — abortada por tempo (deadline da execução)
+            - `aborted_cost` — abortada pelo teto de custo
           enum:
             - direct
             - react
             - plan-execute
             - rewoo
+            - workflow
             - request-human
             - failed
+            - aborted_timeout
+            - aborted_cost
           example: "react"
+        handoff_reason:
+          type: string
+          maxLength: 500
+          description: |
+            Motivo do pedido de atendimento humano, como o agente informou na
+            tool `request-human`. Opcional. Presente apenas com
+            `strategy: "request-human"`.
+          example: "Cliente pediu para falar com uma pessoa sobre um reembolso."
         usage:
           type: object
           required:
@@ -1374,6 +1395,10 @@ components:
             parâmetros, sem efeito externo até aprovação humana (EM-03).
           items:
             type: object
+            required:
+              - action
+              - params
+              - idempotency_key
             additionalProperties: true
             properties:
               action:
@@ -1384,6 +1409,14 @@ components:
                 type: object
                 additionalProperties: true
                 description: Parâmetros que seriam aplicados se a proposta fosse aprovada.
+              idempotency_key:
+                type: string
+                minLength: 1
+                description: |
+                  Chave de idempotência da proposta: sha256 em hexadecimal de
+                  `linhagem:passo:ação:params canônicos`, a mesma fórmula das
+                  mutações executadas. Obrigatória: o backend recusa proposta sem chave.
+                example: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
     # ------------------------------------------------------------------
     # Tool Definition
