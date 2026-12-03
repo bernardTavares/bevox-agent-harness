@@ -16,7 +16,8 @@ import { StreamPublisher } from "./stream-publisher.js";
 import { AgentRegistry } from "../agents/registry.js";
 import type { AgentDefinition } from "../agents/types.js";
 import { getHarnessConfig } from "../config/harness-config.js";
-import { ExecutionAbortError } from "./errors.js";
+import { completeFromResponse } from "./complete-from-response.js";
+import { ExecutionAbortError, NoUsableAnswerError } from "./errors.js";
 import { createLogger } from "../config/logger.js";
 import { getDevEventBus, isDevModeEnabled } from "../dev/event-bus.js";
 import { updateStatus, sendComplete, buildCompletePayload } from "../integration/bevox-callback.js";
@@ -519,17 +520,18 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
 
     agentResponseAnswer = agentResponse.answer;
 
-    // 5a. Send reply (ONCE — no double-respond).
+    // 5a. Send reply (ONCE — no double-respond). Same outcome rule as the
+    // main path: a run with nothing usable throws NoUsableAnswerError here,
+    // before any callback, and the caller's boundary emits /complete(failed).
+    const completion = completeFromResponse(agentResponse, {
+      sentiment: "neutral",
+      proposals: mcProposals,
+    });
     await sendComplete(
       executionId,
       executionToken,
-      buildCompletePayload({
-        responseText: agentResponse.answer,
-        sentiment: "neutral",
-        strategy: agentResponse.strategy,
-        proposals: mcProposals,
-      }),
-      completeKey(executionId, organizationId, "success"),
+      buildCompletePayload(completion.options),
+      completeKey(executionId, organizationId, completion.keyKind),
     );
 
     // C.8 — Mark the reply as sent AFTER confirmed sendComplete.
@@ -2094,28 +2096,24 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           completion_tokens: usageAccumulator.completionTokens,
         };
 
-        // 13. Send completion callback
-        // EM-03 POC (issue #44): `proposalsAccumulator` é populado durante
-        // o surface loop quando tools de mutação retornam `data.proposal`
-        // (modos manual_assisted / copilot). `buildCompletePayload` omite
-        // o campo se o array estiver vazio (autonomous_supervised path
-        // permanece byte-idêntico ao V0).
+        // 13. Send completion callback. `completeFromResponse` decides what
+        // the run produced: an answer (with the proposals captured in draft
+        // modes, EM-03) or a human handoff. A run with nothing usable throws
+        // NoUsableAnswerError, so the boundary below emits the single
+        // terminal /complete(failed).
+        const completion = completeFromResponse(agentResponse, {
+          sentiment: analyzerOutput.sentiment,
+          usage: finalUsage,
+          proposals: proposalsAccumulator,
+        });
         await withSpan("execution.callback.complete", { "execution.id": execution_id }, async () =>
           sendComplete(
             execution_id,
             execution_token,
-            buildCompletePayload({
-              responseText: agentResponse.answer,
-              sentiment: analyzerOutput.sentiment,
-              strategy: agentResponse.strategy,
-              usage: finalUsage,
-              proposals: proposalsAccumulator,
-            }),
-            // §4.2b / C10: chave determinística por DESFECHO terminal. O helper
-            // `completeKey` (J8/J9 landed) encapsula a forma viva de
-            // deriveIdempotencyKey discriminada por `complete:<kind>` — um
-            // retry do MESMO desfecho dedup, `success` nunca colide com `failed`.
-            completeKey(execution_id, organizationId, "success"),
+            buildCompletePayload(completion.options),
+            // C10: key discriminated by terminal outcome (`success` |
+            // `request-human`); it never collides with `failed`.
+            completeKey(execution_id, organizationId, completion.keyKind),
           ),
         );
         // §4.2b: o backend já viu SUCCESS. Qualquer throw nos passos
@@ -2314,7 +2312,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         //     bate no SET NX ⇒ return silencioso (§4.10), defesa em profundidade.
         // Erro NÃO-abort (genuinamente transiente, ex.: backend unreachable):
         // limpa a dedup key e RETHROW ⇒ attempts:7 do producer ainda aplica.
-        if (abort) {
+        // NoUsableAnswerError is terminal for the same reason: the
+        // /complete(failed) above already told the backend, which hands the
+        // conversation to a human. A retry would only re-run the LLM.
+        if (abort || err instanceof NoUsableAnswerError) {
           return;
         }
 
