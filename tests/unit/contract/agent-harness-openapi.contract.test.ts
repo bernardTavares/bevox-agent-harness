@@ -28,6 +28,7 @@ import yaml from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  buildCompletePayload,
   sendComplete,
   sendStream,
   sendTrace,
@@ -241,5 +242,34 @@ describe("contract: /complete payload (components.schemas.CompletePayload)", () 
     expect(item.required).toEqual(["action", "params", "idempotency_key"]);
     expect(item.properties!["idempotency_key"]!.type).toBe("string");
     expect(item.properties!["idempotency_key"]!.minLength).toBe(1);
+  });
+
+  it("buildCompletePayload emits handoff_reason only when a reason is given", () => {
+    const withReason = buildCompletePayload({
+      responseText: "",
+      strategy: "request-human",
+      handoffReason: "wants a person",
+    });
+    expect(withReason.handoff_reason).toBe("wants a person");
+
+    const without = buildCompletePayload({ responseText: "", strategy: "request-human" });
+    expect("handoff_reason" in without).toBe(false);
+
+    const empty = buildCompletePayload({
+      responseText: "",
+      strategy: "request-human",
+      handoffReason: "",
+    });
+    expect("handoff_reason" in empty).toBe(false);
+  });
+
+  it("buildCompletePayload cuts handoff_reason at the maxLength the spec declares", () => {
+    const max = complete.properties!["handoff_reason"]!.maxLength!;
+    const payload = buildCompletePayload({
+      responseText: "",
+      strategy: "request-human",
+      handoffReason: "x".repeat(max + 50),
+    });
+    expect(payload.handoff_reason).toHaveLength(max);
   });
 });

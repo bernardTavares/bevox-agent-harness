@@ -66,6 +66,8 @@ export interface CompletePayload {
   strategy: string;
   usage: { prompt_tokens: number; completion_tokens: number };
   proposals?: unknown[];
+  /** Reason for a human handoff. Only sent with `strategy: "request-human"`. */
+  handoff_reason?: string;
 }
 
 export interface BuildCompleteOptions {
@@ -74,7 +76,11 @@ export interface BuildCompleteOptions {
   strategy?: string;
   usage?: { prompt_tokens: number; completion_tokens: number };
   proposals?: unknown[];
+  handoffReason?: string;
 }
+
+/** `CompletePayload.handoff_reason.maxLength` in openapi/agent-harness-v1.yaml. */
+const HANDOFF_REASON_MAX_LENGTH = 500;
 
 /**
  * Helper canônico que SEMPRE preenche os 4 campos obrigatórios com
@@ -92,6 +98,9 @@ export function buildCompletePayload(opts: BuildCompleteOptions): CompletePayloa
     strategy: opts.strategy ?? "direct",
     usage: opts.usage ?? { prompt_tokens: 0, completion_tokens: 0 },
     ...(opts.proposals && opts.proposals.length > 0 ? { proposals: opts.proposals } : {}),
+    ...(opts.handoffReason
+      ? { handoff_reason: opts.handoffReason.slice(0, HANDOFF_REASON_MAX_LENGTH) }
+      : {}),
   };
 }
 
