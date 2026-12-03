@@ -82,6 +82,14 @@ export interface AgentResponse {
   strategy: "direct" | "react" | "plan-execute" | "rewoo" | "workflow";
   escalated: boolean;
   retriesUsed: number;
+  /**
+   * What the run produced for the customer. Absent means "answer" (engines
+   * that predate the field: direct, workflow). "none" means nothing usable;
+   * the handler reports it as `strategy: "failed"`.
+   */
+  outcome?: "answer" | "handoff" | "none";
+  /** Reason given by the agent when `outcome` is "handoff". */
+  handoffReason?: string;
 }
 
 // ---------------------------------------------------------------------------
