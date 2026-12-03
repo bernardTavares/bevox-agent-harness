@@ -11,6 +11,7 @@ import type {
   ToolExecutor,
   TraceCallback,
 } from "./engine.js";
+import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -268,58 +269,13 @@ export class ReactEngine implements ReasoningEngine {
     _plan: Plan,
     _context: AgentExecutionContext,
   ): Promise<AgentResponse> {
-    // Find the best final answer: last stop-signal observation, or last successful
-    const stopObs = [...observations].reverse().find((o) => o.stopSignal);
-    const lastSuccessful = [...observations].reverse().find((o) => o.success);
-    const final = stopObs ?? lastSuccessful ?? observations[observations.length - 1];
-
-    // STOP tools (send-message, request-human) emitem `data.{message,reason}`
-    // que deve virar o `response_text` do `/complete`. Sem isto, o handler
-    // mandaria o envelope JSON cru (`'{"sent":true,"message":"..."}'`) ao
-    // backend, corrompendo a resposta visível ao cliente — auditoria
-    // CRÍT #6. `summary` é o fallback para tools não-STOP (que não
-    // declaram um campo message canônico).
-    let answer = "";
-    // `resolved` marca que uma STOP tool já forneceu o response_text canônico
-    // (inclusive o handoff vazio do request-human). Sem este flag, o fallback
-    // `final.summary` abaixo sobrescreveria o "" deliberado do handoff com o
-    // envelope JSON cru — §2.1.
-    let resolved = false;
-    if (stopObs && stopObs.raw && typeof stopObs.raw === "object") {
-      const out = (stopObs.raw as { toolOutput?: unknown }).toolOutput;
-      if (out && typeof out === "object") {
-        // O executor entrega o ToolResult COMPLETO `{success, data}`; os
-        // campos canônicos das STOP tools (message/handoff/proposal) ficam
-        // sob `.data`. Tolera também o shape desembrulhado (mocks legados)
-        // via `?? out`. Sem isto, `response_text` saía como envelope JSON
-        // cru — auditoria CRÍT #6 / §2.1.
-        const payload = ((out as { data?: unknown }).data ?? out) as {
-          message?: unknown;
-          handoff?: unknown;
-          proposal?: { params?: { message?: unknown } };
-        };
-        if (typeof payload.message === "string" && payload.message.length > 0) {
-          answer = payload.message; // send-message executado (autonomous)
-          resolved = true;
-        } else if (payload.handoff === true) {
-          answer = ""; // request-human → response_text vazio (semântica no strategy)
-          resolved = true;
-        } else if (typeof payload.proposal?.params?.message === "string") {
-          answer = payload.proposal.params.message; // send-message PROPOSTO (draft)
-          resolved = true;
-        }
-      }
-    }
-    if (!resolved && !answer) answer = final?.summary ?? "";
-
-    return {
-      answer,
-      observations,
-      totalSteps: observations.length,
+    // The answer is only what the model wrote as a reply (send-message or a
+    // final text); see resolveFinalAnswer. An observation summary is never
+    // used as the answer: it is the JSON of a tool output or an "[Error]".
+    return toAgentResponse(resolveFinalAnswer(observations), observations, {
       strategy: "react",
       escalated: false,
-      retriesUsed: 0,
-    };
+    });
   }
 
   // -------------------------------------------------------------------------

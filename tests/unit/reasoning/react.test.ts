@@ -162,17 +162,47 @@ describe('ReactEngine', () => {
     expect(await engine.shouldContinue([obs], plan, makeContext())).toBe(false);
   });
 
-  it('synthesize() prefers stopSignal observation, falls back to last successful', async () => {
+  it("synthesize() uses the stop observation even when later observations exist", async () => {
     const engine = new ReactEngine();
-    const plan = await engine.plan('g', makeContext());
+    const plan = await engine.plan("g", makeContext());
     const obs: Observation[] = [
-    { stepIndex: 0, summary: 'a', success: true, raw: { stepIndex: 0, success: true, durationMs: 1 } },
-    { stepIndex: 1, summary: 'STOP', success: true, raw: { stepIndex: 1, success: true, durationMs: 1 }, stopSignal: true },
-    { stepIndex: 2, summary: 'after', success: true, raw: { stepIndex: 2, success: true, durationMs: 1 } }];
+      {
+        stepIndex: 0,
+        summary: "search",
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "search-faq",
+          toolOutput: { success: true, data: { items: [] } },
+          durationMs: 1,
+        },
+      },
+      {
+        stepIndex: 1,
+        summary: "stop",
+        success: true,
+        raw: {
+          stepIndex: 1,
+          success: true,
+          toolName: "send-message",
+          toolOutput: { success: true, data: { sent: true, message: "STOP" } },
+          durationMs: 1,
+        },
+        stopSignal: true,
+      },
+      {
+        stepIndex: 2,
+        summary: "after",
+        success: true,
+        raw: { stepIndex: 2, success: true, toolOutput: { text: "after" }, durationMs: 1 },
+      },
+    ];
 
     const resp = await engine.synthesize(obs, plan, makeContext());
-    expect(resp.answer).toBe('STOP');
-    expect(resp.strategy).toBe('react');
+    expect(resp.answer).toBe("STOP");
+    expect(resp.outcome).toBe("answer");
+    expect(resp.strategy).toBe("react");
     expect(resp.totalSteps).toBe(3);
     expect(resp.escalated).toBe(false);
   });
@@ -182,6 +212,7 @@ describe('ReactEngine', () => {
     const plan = await engine.plan('g', makeContext());
     const resp = await engine.synthesize([], plan, makeContext());
     expect(resp.answer).toBe('');
+    expect(resp.outcome).toBe("none");
   });
 
   it('makeContext sets systemPrompt when provided', () => {
@@ -261,7 +292,7 @@ describe('ReactEngine', () => {
           stepIndex: 0,
           success: true,
           toolName: "request-human",
-          toolOutput: { success: true, data: { handoff: true } },
+          toolOutput: { success: true, data: { handoff: true, reason: "wants a person" } },
           durationMs: 1,
         },
         stopSignal: true,
@@ -269,6 +300,8 @@ describe('ReactEngine', () => {
     ];
     const resp = await engine.synthesize(obs, plan, makeContext());
     expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("handoff");
+    expect(resp.handoffReason).toBe("wants a person");
   });
 
   it("synthesize() tolerates legacy unwrapped shape (data.* absent → top-level message)", async () => {
@@ -291,6 +324,57 @@ describe('ReactEngine', () => {
     ];
     const resp = await engine.synthesize(obs, plan, makeContext());
     expect(resp.answer).toBe("legacy unwrapped");
+  });
+
+  it("a final text answer reaches synthesize() as plain text, not as a JSON envelope", async () => {
+    const llm = new FakeLlmClient({
+      responses: [llmJson({ thinking: "done", text: "We open at 10am." })],
+    });
+    const ctx = makeContext(llm);
+    const engine = new ReactEngine();
+    const plan = await engine.plan("goal", ctx);
+    const result = await engine.step(plan, 0, [], ctx, async () => "unused");
+    const observation = await engine.observe(result, ctx);
+
+    const resp = await engine.synthesize([observation], plan, ctx);
+    expect(resp.answer).toBe("We open at 10am.");
+    expect(resp.outcome).toBe("answer");
+  });
+
+  it("an LLM error in the last step never becomes the answer", async () => {
+    const llm = new FakeLlmClient({ responses: [new Error("llm down")] });
+    const ctx = makeContext(llm);
+    const engine = new ReactEngine();
+    const plan = await engine.plan("goal", ctx);
+    const result = await engine.step(plan, 0, [], ctx, async () => undefined);
+    const observation = await engine.observe(result, ctx);
+    expect(observation.summary).toBe("[Error] llm down");
+
+    const resp = await engine.synthesize([observation], plan, ctx);
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
+  });
+
+  it("raw tool output never becomes the answer when the run ends without a reply", async () => {
+    const engine = new ReactEngine();
+    const plan = await engine.plan("g", makeContext());
+    const obs: Observation[] = [
+      {
+        stepIndex: 0,
+        summary: '{"success":true,"data":{"items":["faq-1"]}}',
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "search-faq",
+          toolOutput: { success: true, data: { items: ["faq-1"] } },
+          durationMs: 1,
+        },
+      },
+    ];
+    const resp = await engine.synthesize(obs, plan, makeContext());
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
   });
 
   it("step() prepends reflexionNotes to the doctrine (retry sees the lesson)", async () => {
