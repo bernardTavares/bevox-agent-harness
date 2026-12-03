@@ -25,3 +25,6 @@ playground/tsconfig.tsbuildinfo
 # Local secret material
 secrets/
 *.secret.env
+
+# Local, per-developer assistant settings (may hold local paths)
+.claude/settings.local.json
