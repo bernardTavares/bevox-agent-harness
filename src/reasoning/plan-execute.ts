@@ -11,6 +11,7 @@ import type {
   ToolExecutor,
   TraceCallback,
 } from "./engine.js";
+import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -348,17 +349,10 @@ Return ONLY the JSON.`;
     _plan: Plan,
     _context: AgentExecutionContext,
   ): Promise<AgentResponse> {
-    const lastSuccessful = [...observations].reverse().find((o) => o.success);
-    const answer = lastSuccessful?.summary ?? observations[observations.length - 1]?.summary ?? "";
-
-    return {
-      answer,
-      observations,
-      totalSteps: observations.length,
+    return toAgentResponse(resolveFinalAnswer(observations), observations, {
       strategy: "plan-execute",
       escalated: this.replanOccurred,
-      retriesUsed: 0,
-    };
+    });
   }
 
   // -------------------------------------------------------------------------

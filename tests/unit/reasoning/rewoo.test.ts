@@ -156,17 +156,52 @@ describe('ReWOOEngine', () => {
     expect(await engine.shouldContinue([], plan, makeContext())).toBe(true);
   });
 
-  it('synthesize() returns last successful summary with rewoo strategy', async () => {
+  it("synthesize() returns the final text of the last step with rewoo strategy", async () => {
     const engine = new ReWOOEngine();
-    const plan: Plan = { goal: 'g', steps: [], estimatedComplexity: 'low' };
+    const plan: Plan = { goal: "g", steps: [], estimatedComplexity: "low" };
     const obs: Observation[] = [
-    { stepIndex: 0, summary: 'a', success: true, raw: { stepIndex: 0, success: true, durationMs: 1 } },
-    { stepIndex: 1, summary: 'b', success: true, raw: { stepIndex: 1, success: true, durationMs: 1 } }];
+      {
+        stepIndex: 0,
+        summary: '{"text":"a"}',
+        success: true,
+        raw: { stepIndex: 0, success: true, toolOutput: { text: "a" }, durationMs: 1 },
+      },
+      {
+        stepIndex: 1,
+        summary: '{"text":"b"}',
+        success: true,
+        raw: { stepIndex: 1, success: true, toolOutput: { text: "b" }, durationMs: 1 },
+      },
+    ];
 
     const resp = await engine.synthesize(obs, plan, makeContext());
-    expect(resp.strategy).toBe('rewoo');
-    expect(resp.answer).toBe('b');
+    expect(resp.strategy).toBe("rewoo");
+    expect(resp.answer).toBe("b");
+    expect(resp.outcome).toBe("answer");
     expect(resp.totalSteps).toBe(2);
+  });
+
+  it("synthesize() resolves to outcome none when the run ends on raw tool output", async () => {
+    const engine = new ReWOOEngine();
+    const plan: Plan = { goal: "g", steps: [], estimatedComplexity: "low" };
+    const obs: Observation[] = [
+      {
+        stepIndex: 0,
+        summary: '{"success":true,"data":{"slots":[]}}',
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "check-availability",
+          toolOutput: { success: true, data: { slots: [] } },
+          durationMs: 1,
+        },
+      },
+    ];
+
+    const resp = await engine.synthesize(obs, plan, makeContext());
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
   });
 
   it('executeWaves() runs independent steps in parallel waves and respects dependencies', async () => {
