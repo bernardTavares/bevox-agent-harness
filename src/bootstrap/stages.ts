@@ -296,6 +296,10 @@ export function buildStages(ctx: BootstrapContext): BootstrapStage[] {
           `[bootstrap] Pipeline warmup: LLM provider=${provider} model=${harnessConfig.llm.model} ` +
             `pool_size=${pool.size(provider)}`,
         );
+        // Parsed here so an invalid LLM_MODEL_ROUTING stops the boot.
+        const { describeModelRouting, getModelRouting } =
+          await import("../integration/llm/model-routing.js");
+        console.log(`[bootstrap] Model routing: ${describeModelRouting(getModelRouting())}`);
       },
     },
     {

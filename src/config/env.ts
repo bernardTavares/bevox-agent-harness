@@ -24,6 +24,11 @@ const envSchema = z
     ANTHROPIC_API_KEYS: z.string().optional(),
     DEFAULT_LLM_PROVIDER: z.enum(["openai", "gemini", "anthropic"]).default("openai"),
     DEFAULT_LLM_MODEL: z.string().default("gpt-4o-mini"),
+    // JSON that sends each kind of LLM call (role) to a model, with an
+    // optional reasoning effort and output token limit. Absent = one model
+    // per execution, as before. Parsed and validated at boot by
+    // src/integration/llm/model-routing.ts.
+    LLM_MODEL_ROUTING: z.string().optional(),
     HARNESS_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]).default("info"),
     HARNESS_MAX_EXECUTION_TIME_MS: z.coerce.number().default(90000),
     // J9 — teto de custo default (USD) por execução. 0 = sem teto (legacy /
