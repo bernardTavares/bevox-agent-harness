@@ -25,7 +25,16 @@ import type { LLMGateway, LLMRequestOptions, LLMResponse } from "../llm-gateway.
 import type { CompleteStreamOptions, StreamChunk } from "./streaming/types.js";
 
 export interface UsageCallback {
-  (usage: LLMResponse["usage"], meta: { model: string; provider: string; latencyMs: number }): void;
+  (
+    usage: LLMResponse["usage"],
+    meta: {
+      model: string;
+      provider: string;
+      latencyMs: number;
+      /** What the call was for (the caller's `meta.purpose`), when it said so. */
+      purpose?: string;
+    },
+  ): void;
 }
 
 export class UsageDecorator implements LLMGateway {
@@ -38,10 +47,12 @@ export class UsageDecorator implements LLMGateway {
     const response = await this.inner.complete(options);
     // Best-effort — qualquer throw no callback é engolido.
     try {
+      const purpose = options.meta?.purpose;
       this.onUsage(response.usage, {
         model: response.model,
         provider: response.provider,
         latencyMs: response.latency_ms,
+        ...(purpose !== undefined ? { purpose } : {}),
       });
     } catch {
       // intencionalmente silencioso — tracker não pode quebrar a chamada LLM

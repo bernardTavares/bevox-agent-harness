@@ -41,7 +41,10 @@ import { createEvalSamplingHook, runPostExecutionHooks } from "./hooks/index.js"
 
 import { buildPermissionContext } from "../permissions/permission-context.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
+import type { LLMGateway } from "../integration/llm-gateway.js";
 import { isValidModelString } from "../integration/llm/model-id.js";
+import { getModelRouting } from "../integration/llm/model-routing.js";
+import type { UsageCallback } from "../integration/llm/usage-decorator.js";
 import { enqueueCondense } from "../integration/condense-queue.js";
 import { getCondenseQueue, getMessageIndexer } from "../memory/registry.js";
 import { withSpan } from "../observability/spans.js";
@@ -1266,34 +1269,51 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
       // the closure reads it on the first LLM response to compare our estimate
       // against the provider's real `input_tokens`. 0 until the gate runs.
       let estimatedPromptTokens = 0;
-      const gateway = createLLMGateway(
-        { default_model: defaultModel },
-        {
-          onUsage: (usage, meta) => {
-            usageAccumulator.promptTokens += usage.input_tokens ?? 0;
-            usageAccumulator.completionTokens += usage.output_tokens ?? 0;
-            // J9 — custo via o model EFETIVAMENTE usado (pós-failover) reportado
-            // pelo adapter. Modelos sem pricing → 0 (teto não dispara, gap §8).
-            // ⚠️ Math.ceil por-chamada (cost-calculator.ts:53) over-conta ao
-            // somar — fail-safe (gate dispara cedo), aceitável p/ teto de
-            // segurança. Streaming sub-conta (completeStream pass-through, §8).
-            costAccumulator.costCents += calculateCostCents(
-              meta.model,
-              usage.input_tokens ?? 0,
-              usage.output_tokens ?? 0,
-              logger,
-            );
-            // CTX-04 Option C: best-effort calibration telemetry (UsageDecorator
-            // already swallows throws). null ratio -> no signal -> skip attrs.
-            const ratio = computeCalibrationRatio(estimatedPromptTokens, usage.input_tokens);
-            if (ratio !== null) {
-              rootSpan.setAttribute("context.token_estimate_ratio", ratio);
-              rootSpan.setAttribute("context.tokenizer_fallback", isUsingFallbackTokenizer());
-            }
+      const onUsage: UsageCallback = (usage, meta) => {
+        usageAccumulator.promptTokens += usage.input_tokens ?? 0;
+        usageAccumulator.completionTokens += usage.output_tokens ?? 0;
+        // J9 — custo via o model EFETIVAMENTE usado (pós-failover) reportado
+        // pelo adapter. Modelos sem pricing → 0 (teto não dispara, gap §8).
+        // ⚠️ Math.ceil por-chamada (cost-calculator.ts:53) over-conta ao
+        // somar — fail-safe (gate dispara cedo), aceitável p/ teto de
+        // segurança. Streaming sub-conta (completeStream pass-through, §8).
+        costAccumulator.costCents += calculateCostCents(
+          meta.model,
+          usage.input_tokens ?? 0,
+          usage.output_tokens ?? 0,
+          logger,
+        );
+        // One line per LLM call: which role went to which model. No message
+        // content.
+        logger.info(
+          {
+            execution_id,
+            llm_role: meta.purpose ?? "unspecified",
+            llm_model: meta.model,
+            llm_provider: meta.provider,
+            input_tokens: usage.input_tokens ?? 0,
+            output_tokens: usage.output_tokens ?? 0,
+            latency_ms: meta.latencyMs,
           },
-        },
-      );
-      const llmClient = new LlmClientBridge(gateway);
+          "LLM call",
+        );
+        // CTX-04 Option C: best-effort calibration telemetry (UsageDecorator
+        // already swallows throws). null ratio -> no signal -> skip attrs.
+        const ratio = computeCalibrationRatio(estimatedPromptTokens, usage.input_tokens);
+        if (ratio !== null) {
+          rootSpan.setAttribute("context.token_estimate_ratio", ratio);
+          rootSpan.setAttribute("context.tokenizer_fallback", isUsingFallbackTokenizer());
+        }
+      };
+      // One gateway per model of the execution: the organization's default
+      // model plus the routed ones. All report usage to the same accumulators.
+      const gatewayFor = (model: string | undefined): LLMGateway =>
+        createLLMGateway({ default_model: model }, { onUsage });
+      const gateway = gatewayFor(defaultModel);
+      const llmClient = new LlmClientBridge(gateway, {
+        routing: getModelRouting(),
+        gatewayFor,
+      });
 
       // Build base agent context (shared by pipeline agents)
       const conversationKey =

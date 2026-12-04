@@ -161,3 +161,30 @@ describe("UsageDecorator drives a cost accumulator via meta.model (J9)", () => {
     expect(costAccumulator.costCents).toBe(0);
   });
 });
+
+describe("UsageDecorator — purpose of the call", () => {
+  it("forwards the purpose to the usage callback", async () => {
+    const seen: Array<string | undefined> = [];
+    const decorated = new UsageDecorator(new FakeGateway([buildResponse()]), (_usage, meta) => {
+      seen.push(meta.purpose);
+    });
+
+    await decorated.complete({
+      messages: [{ role: "user", content: "x" }],
+      meta: { purpose: "plan" },
+    });
+
+    expect(seen).toEqual(["plan"]);
+  });
+
+  it("leaves the purpose out when the call has none", async () => {
+    const metas: object[] = [];
+    const decorated = new UsageDecorator(new FakeGateway([buildResponse()]), (_usage, meta) => {
+      metas.push(meta);
+    });
+
+    await decorated.complete({ messages: [{ role: "user", content: "x" }] });
+
+    expect(metas[0]).not.toHaveProperty("purpose");
+  });
+});
