@@ -100,6 +100,7 @@ Return ONLY the JSON. No markdown.`;
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "plan",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },
@@ -189,6 +190,7 @@ Return ONLY the JSON.`;
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "execute",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },
@@ -381,6 +383,7 @@ Return ONLY the JSON.`;
 
       const response = await context.llmClient.complete({
         model,
+        role: "evaluate",
         system:
           'You are a divergence scorer. Respond with ONLY a JSON object: { "score": <number 0 to 1> }. ' +
           "0 = result matches expectation exactly, 1 = completely diverged.",
@@ -436,6 +439,7 @@ Produce revised remaining steps starting from index ${currentIndex}.`;
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "plan",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },

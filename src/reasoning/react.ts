@@ -147,6 +147,7 @@ export class ReactEngine implements ReasoningEngine {
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "reason",
         system: systemPrompt,
         user: userContent,
         responseFormat: { type: "json_object" },

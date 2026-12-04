@@ -74,6 +74,7 @@ Return ONLY the JSON. No markdown.`;
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "plan",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },
@@ -164,6 +165,7 @@ Return ONLY the JSON.`;
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "execute",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },
