@@ -46,6 +46,7 @@ import { createEvalSamplingHook, runPostExecutionHooks } from "./hooks/index.js"
 
 import { buildPermissionContext } from "../permissions/permission-context.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
+import { isValidModelString } from "../integration/llm/model-id.js";
 import { enqueueCondense } from "../integration/condense-queue.js";
 import { getCondenseQueue, getMessageIndexer } from "../memory/registry.js";
 import { withSpan } from "../observability/spans.js";
@@ -616,21 +617,6 @@ export function __setDispatchModelCForTests(
 export const MAX_MESSAGES = 100;
 export const MAX_MESSAGE_LENGTH = 8_000;
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
-
-// Allowlist of LLM model providers we recognize (Task 3 INDEX correction).
-// `default_model` must match a regex AND its provider prefix (when present) must
-// be in this set.
-const MODEL_REGEX = /^[a-z0-9.\-_/]+$/i;
-const MODEL_PROVIDER_ALLOWLIST = new Set(["openai", "gemini", "anthropic"]);
-
-function isValidModelString(model: string): boolean {
-  if (model.length === 0 || model.length > 64) return false;
-  if (!MODEL_REGEX.test(model)) return false;
-  const slash = model.indexOf("/");
-  if (slash === -1) return true; // bare model name (e.g. "gpt-4o-mini")
-  const provider = model.slice(0, slash).toLowerCase();
-  return MODEL_PROVIDER_ALLOWLIST.has(provider);
-}
 
 const messageSchema = z
   .object({
