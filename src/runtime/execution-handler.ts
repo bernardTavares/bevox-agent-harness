@@ -6,12 +6,7 @@ import { UnrecoverableError } from "bullmq";
 import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
-import type {
-  AgentStreamCallback,
-  LlmClient,
-  LlmCompletionRequest,
-  LlmCompletionResponse,
-} from "../agents/execution-context.js";
+import type { AgentStreamCallback } from "../agents/execution-context.js";
 import { getEnv } from "../config/env.js";
 import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
 import { StreamPublisher } from "./stream-publisher.js";
@@ -20,10 +15,10 @@ import type { AgentDefinition } from "../agents/types.js";
 import { getHarnessConfig } from "../config/harness-config.js";
 import { completeFromResponse } from "./complete-from-response.js";
 import { ExecutionAbortError, NoUsableAnswerError } from "./errors.js";
+import { LlmClientBridge } from "./llm-client-bridge.js";
 import { createLogger } from "../config/logger.js";
 import { getDevEventBus, isDevModeEnabled } from "../dev/event-bus.js";
 import { updateStatus, sendComplete, buildCompletePayload } from "../integration/bevox-callback.js";
-import type { LLMGateway, LLMMessage } from "../integration/llm-gateway.js";
 import { filterPermittedTools } from "../permissions/evaluator.js";
 import { emitExecutionAudit, sanitizeAuditDetails } from "../security/execution-audit.js";
 import type {
@@ -777,39 +772,6 @@ export interface ExecutionContext {
   agentRegistry?: AgentRegistry;
   toolRegistry?: UnifiedToolRegistry;
   agentRouter?: AgentRouter;
-}
-
-// ---------------------------------------------------------------------------
-// LLM bridge — adapts LLMGateway → LlmClient used by pipeline agents
-// ---------------------------------------------------------------------------
-
-class LlmClientBridge implements LlmClient {
-  constructor(private readonly gateway: LLMGateway) {}
-
-  async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
-    const messages: LLMMessage[] = [
-      ...(req.doctrine ? [{ role: "system" as const, content: req.doctrine }] : []),
-      { role: "system" as const, content: req.system },
-      { role: "user" as const, content: req.user },
-    ];
-
-    // For json_object format: pass a simple schema hint (no strict schema)
-    const responseSchema: Record<string, unknown> | undefined =
-      req.responseFormat?.type === "json_object" ? { type: "object" } : undefined;
-
-    const response = await this.gateway.complete({
-      messages,
-      responseSchema,
-      maxTokens: req.maxTokens,
-    });
-
-    return {
-      content: response.content ?? "",
-      model: response.model,
-      promptTokens: response.usage.input_tokens,
-      completionTokens: response.usage.output_tokens,
-    };
-  }
 }
 
 // ---------------------------------------------------------------------------
