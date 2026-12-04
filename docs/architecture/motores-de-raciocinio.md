@@ -503,6 +503,35 @@ O diagrama abaixo mostra como um agente pode progredir pelos motores durante uma
 
 ---
 
+## Roteamento de modelos por papel
+
+Cada chamada ao LLM feita por um motor declara para que serve. Com
+`LLM_MODEL_ROUTING` configurado, o papel escolhe o modelo, o esforço de
+raciocínio e o limite de saída da chamada.
+
+| Motor | Chamada | Papel |
+|---|---|---|
+| `ReactEngine` | `step` | `reason` |
+| `DirectEngine` | `step` | `reason` |
+| `PlanExecuteEngine` | `plan`, `_replan` | `plan` |
+| `PlanExecuteEngine` | `step` | `execute` |
+| `PlanExecuteEngine` | `scoreDivergence` | `evaluate` |
+| `ReWOOEngine` | `plan` | `plan` |
+| `ReWOOEngine` | `step` | `execute` |
+
+O `ReflexionWrapper` não faz chamada própria: a nova tentativa é uma chamada
+do motor interno, com o papel dele.
+
+A escalada de estratégia troca o modelo junto: uma pergunta resolvida em um
+passo de ReAct só usa o modelo do papel `reason`; quando o laço passa para
+Plan-and-Execute, a primeira chamada é de papel `plan`, e os passos seguintes
+são `execute`.
+
+Depois de uma escalada, as observações feitas pelo motor anterior continuam
+disponíveis para a síntese final, mas não contam como passos do plano novo nem
+para o limite de passos. O laço não escala para a estratégia que já está em
+curso, nem quando o passo que cruzou o limite encerrou a execução.
+
 ## Localização dos Arquivos
 
 | Arquivo | Descrição |
@@ -515,3 +544,6 @@ O diagrama abaixo mostra como um agente pode progredir pelos motores durante uma
 | `src/reasoning/reflexion.ts` | `ReflexionWrapper` |
 | `src/reasoning/strategy-router.ts` | `StrategyRouter` + singleton `strategyRouter` |
 | `src/reasoning/step-evaluator.ts` | `StepEvaluator` + singleton `stepEvaluator` |
+| `src/integration/llm/llm-call.ts` | Papéis e esforços de raciocínio |
+| `src/integration/llm/model-routing.ts` | Configuração de rotas por papel |
+| `src/runtime/llm-client-bridge.ts` | Ponte entre motores e gateway, com roteamento |

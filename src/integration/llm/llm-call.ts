@@ -13,7 +13,7 @@
  *   reason    one think-and-act step of ReAct; the single call of Direct
  *   plan      writing or revising a plan (Plan-and-Execute, ReWOO)
  *   execute   carrying out one step of a plan
- *   evaluate  judging a step: divergence score, failure analysis
+ *   evaluate  judging a step: the divergence score of Plan-and-Execute
  */
 export const LLM_ROLES = ["classify", "extract", "reason", "plan", "execute", "evaluate"] as const;
 export type LlmRole = (typeof LLM_ROLES)[number];
