@@ -41,6 +41,11 @@ describe("parseModelRouting", () => {
     ["a role that does not exist", JSON.stringify({ summarize: { model: LIGHT } }), /is invalid/],
     ["a model in the default route", JSON.stringify({ default: { model: LIGHT } }), /is invalid/],
     ["a model id outside the policy", JSON.stringify({ plan: { model: "x:free" } }), /is invalid/],
+    [
+      "a model with no provider prefix",
+      JSON.stringify({ plan: { model: "strong-model" } }),
+      /needs a provider prefix/,
+    ],
     ["an effort that does not exist", JSON.stringify({ plan: { reasoning_effort: "huge" } }), /is invalid/],
     ["an empty route", JSON.stringify({ plan: {} }), /is invalid/],
     ["a limit that is not positive", JSON.stringify({ plan: { max_tokens: 0 } }), /is invalid/],

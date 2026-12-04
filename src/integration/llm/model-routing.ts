@@ -25,6 +25,12 @@ const roleRouteSchema = z
     model: z
       .string()
       .refine(isValidModelString, "model does not match the model id policy")
+      // The gateway reads the provider from the prefix. With no prefix it
+      // falls back to the default model, so the route would be ignored.
+      .refine(
+        (model) => model.includes("/"),
+        "model needs a provider prefix (openai/, gemini/ or anthropic/)",
+      )
       .optional(),
     reasoning_effort: reasoningEffort,
     max_tokens: maxTokens,
