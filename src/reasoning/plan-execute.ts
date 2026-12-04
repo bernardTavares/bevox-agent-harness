@@ -12,6 +12,7 @@ import type {
   TraceCallback,
 } from "./engine.js";
 import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
+import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -154,7 +155,7 @@ Return ONLY the JSON. No markdown.`;
     }
 
     const model = context.accountConfig?.llmModel ?? "gpt-4o-mini";
-    const toolsDescription = tools.map((t) => `- ${t.name}: ${t.description}`).join("\n");
+    const toolsDescription = describeTools(tools);
 
     const systemPrompt = `You are executing step ${stepIndex} of a plan.
 Goal: ${plan.goal}

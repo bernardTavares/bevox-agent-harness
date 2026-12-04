@@ -12,6 +12,7 @@ import type {
   TraceCallback,
 } from "./engine.js";
 import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
+import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -113,7 +114,7 @@ export class ReactEngine implements ReasoningEngine {
     const model = context.accountConfig?.llmModel ?? "gpt-4o-mini";
 
     // Build tool-list description for the prompt
-    const toolsDescription = tools.map((t) => `- ${t.name}: ${t.description}`).join("\n");
+    const toolsDescription = describeTools(tools);
 
     const systemPrompt = this.buildSystemPrompt(plan.goal, toolsDescription);
 
