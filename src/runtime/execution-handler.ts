@@ -875,12 +875,17 @@ export async function runSurfaceAgentLoop(
   let plan: Plan = await engine.plan(input, agentContext);
   const allObservations: Observation[] = [];
   let stepIndex = 0;
+  // Index in allObservations where the current engine started. What came
+  // before an escalation belongs to the previous strategy: it stays in
+  // allObservations for the final synthesis, but it is neither a step of
+  // the new plan nor a reason to escalate again.
+  let engineStart = 0;
   // R02 — cadeia de estratégias para telemetria. Inicia com a estratégia do
   // engine construído pelo router (o scheduler entra como ReflexionWrapper,
   // cujo `.strategy` delega ao inner React → "react").
   const escalationChain: string[] = [engine.strategy];
 
-  while (await engine.shouldContinue(allObservations, plan, agentContext)) {
+  while (await engine.shouldContinue(allObservations.slice(engineStart), plan, agentContext)) {
     // J8 — gate cooperativo de deadline ABSOLUTO no topo de cada step.
     //
     // No caso de FALLBACK (`deadlineMs = devStartTs + maxExecutionTimeMs`) o
@@ -936,7 +941,19 @@ export async function runSurfaceAgentLoop(
     allObservations.push(observation);
 
     // Evaluate escalation
-    const decision = stepEvaluator.evaluate(allObservations, plan, escalationConfig);
+    const currentObservations = allObservations.slice(engineStart);
+    let decision = stepEvaluator.evaluate(currentObservations, plan, escalationConfig);
+    // Escalating to Plan-and-Execute only makes sense while another strategy
+    // is in charge and the run goes on. Asking the engine whether it would
+    // continue has no side effect for any engine but Plan-and-Execute, which
+    // the first condition excludes.
+    if (
+      decision.action === "escalate-to-plan-execute" &&
+      (engine.strategy === "plan-execute" ||
+        !(await engine.shouldContinue(currentObservations, plan, agentContext)))
+    ) {
+      decision = { action: "continue" };
+    }
 
     if (decision.action !== "continue") {
       logger.info(
@@ -992,6 +1009,7 @@ export async function runSurfaceAgentLoop(
         // do not bleed into the new plan's shouldContinue() checks.
         engine.reset?.();
         stepIndex = 0;
+        engineStart = allObservations.length;
         continue;
       } else if (decision.action === "escalate-to-rewoo") {
         // R03 (a-reasoning-03) — dirige ReWOO pelo path PARALELO real

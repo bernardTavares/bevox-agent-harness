@@ -265,8 +265,8 @@ describe("engine-swap mid-loop invariant — observations preserved across escal
     // SECOND engine — instantiated by the handler via `new PlanExecuteEngine()`
     // on the escalate-to-plan-execute branch. Queue stub instance #1.
     // `plan()` captures the `remainingInput` for the load-bearing assertion;
-    // `step` increments our counter; the observation it emits MUST stop the
-    // outer evaluator from looping forever — see the queue-#2 comment below.
+    // `step` increments our counter, and `shouldContinue` lets exactly one
+    // step run.
     planExecuteMock.queued.push({
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       __tag: planExecuteInstanceTag as any,
@@ -311,48 +311,6 @@ describe("engine-swap mid-loop invariant — observations preserved across escal
       reset() {},
     });
 
-    // CHAINED-ESCALATION DRAIN. After the first swap engine runs one step,
-    // `allObservations.length` becomes 3 (2 direct + 1 plan-execute).
-    // StepEvaluator sees `3 > stepThreshold(1)` and returns
-    // `escalate-to-plan-execute` AGAIN — at execution-handler.ts ~924 the
-    // handler then calls `new PlanExecuteEngine()` a SECOND time. Without a
-    // queued stub the constructor would throw and we'd never reach the
-    // assertions. The second stub is a "drain" — its `shouldContinue` is
-    // `false` so the loop exits cleanly at the top of the next iteration,
-    // BEFORE its step/observe runs. The drain's `__tag` is intentionally
-    // a fresh symbol so a future regression that double-swaps and reuses
-    // the SAME instance still fails the identity check.
-    const drainInstanceTag = Symbol("drain-engine-instance");
-    planExecuteMock.queued.push({
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      __tag: drainInstanceTag as any,
-      strategy: "plan-execute" as const,
-      async plan() {
-        return { goal: "g3", steps: [], estimatedComplexity: "low" as const };
-      },
-      async step() {
-        // Should never run: shouldContinue returns false first.
-        throw new Error("drain engine step should not run");
-      },
-      async observe(sr: { stepIndex: number; success: boolean; durationMs: number }) {
-        return { stepIndex: 0, summary: "drain", success: true, raw: sr, stopSignal: true };
-      },
-      async shouldContinue() {
-        return false;
-      },
-      async synthesize() {
-        return {
-          answer: "drain",
-          observations: [],
-          totalSteps: 0,
-          strategy: "plan-execute" as const,
-          escalated: true,
-          retriesUsed: 0,
-        };
-      },
-      reset() {},
-    });
-
     redis = createFakeRedis();
     await redis.flushall();
     db = { query: vi.fn(), connect: vi.fn() } as unknown as Pool;
@@ -381,16 +339,10 @@ describe("engine-swap mid-loop invariant — observations preserved across escal
     // drove the loop to completion).
     expect(callbackMock.sendComplete).toHaveBeenCalledTimes(1);
 
-    // The handler instantiated PlanExecuteEngine TWICE — once for the
-    // original escalate-to-plan-execute (after direct's 2 obs > threshold 1),
-    // and once again after the swap engine's first step pushed length to
-    // 3 (still > threshold 1, evaluator re-fires). The second instance is
-    // the "drain" stub whose `shouldContinue` returns false so the loop
-    // exits cleanly. If a future refactor changes the escalation chain
-    // semantics (e.g. memoises the engine after first swap, or short-circuits
-    // re-escalation when already at the target strategy), this trips and
-    // points the maintainer at execution-handler.ts ~923 / step-evaluator.
-    expect(planExecuteMock.calls).toHaveLength(2);
+    // The handler instantiated PlanExecuteEngine ONCE. The step threshold is
+    // counted over the steps of the engine in charge, and the strategy that
+    // is already running is not escalated to again.
+    expect(planExecuteMock.calls).toHaveLength(1);
 
     // Identity check — the two engines really ARE different instances. If
     // both tags collide (e.g. someone reuses one stub), this fails before
