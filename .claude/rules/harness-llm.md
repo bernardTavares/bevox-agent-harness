@@ -23,7 +23,9 @@ id do modelo como veio (com OpenRouter, `default_model` =
 `openai/<id do modelo no OpenRouter>`, por exemplo `openai/openai/gpt-4o-mini`).
 
 Vale também para embeddings (`<base>/embeddings`): a chave do provedor
-`openai` só é enviada para a URL base configurada.
+`openai` só é enviada para a URL base configurada. O custo de um id com
+prefixo de fornecedor (`openai/gpt-4o-mini`) é calculado pelo modelo depois
+da última barra.
 
 ## Adapter pattern
 
