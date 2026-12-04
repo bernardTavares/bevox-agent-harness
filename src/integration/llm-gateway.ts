@@ -10,6 +10,7 @@ import { CircuitBreakerDecorator } from "./llm/circuit-breaker.js";
 import { getCredentialPool } from "./llm/credential-pool.js";
 import { DevEmitterLLM } from "./llm/dev-emitter-decorator.js";
 import type { Provider } from "./llm/internal.js";
+import type { ReasoningEffort } from "./llm/llm-call.js";
 import { LLMRecorder } from "./llm/recorder.js";
 import { LLMReplayer } from "./llm/replay.js";
 import { RetryDecorator } from "./llm/retry-decorator.js";
@@ -64,6 +65,13 @@ export interface LLMRequestOptions {
   responseSchema?: Record<string, unknown>;
   maxTokens?: number;
   temperature?: number;
+  /**
+   * Reasoning effort for models that reason before answering. Absent = the
+   * model's own default. Honoured by complete() of the OpenAI-protocol
+   * adapter; streaming and the native Anthropic and Gemini adapters ignore
+   * it for now.
+   */
+  reasoningEffort?: ReasoningEffort;
   /**
    * Optional telemetry metadata propagated to decorators (dev emitter, OTEL
    * spans). Never sent to the underlying provider. Adding fields here is

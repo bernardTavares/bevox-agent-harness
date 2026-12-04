@@ -6,6 +6,7 @@ import {
 } from "../../llm-gateway.js";
 import type { CredentialPool } from "../credential-pool.js";
 import type { LLMAdapter } from "../internal.js";
+import type { ReasoningEffort } from "../llm-call.js";
 import { openaiCompleteStream } from "../streaming/openai-stream.js";
 import type { CompleteStreamOptions, StreamChunk } from "../streaming/types.js";
 
@@ -58,6 +59,8 @@ export class OpenAIAdapter implements LLMAdapter {
   readonly provider = "openai" as const;
   /** `<baseUrl>/chat/completions`, with no trailing slash in the base. */
   private readonly chatCompletionsUrl: string;
+  /** True when the base URL is OpenAI's own endpoint. */
+  private readonly nativeEndpoint: boolean;
 
   /**
    * @param baseUrl Base URL of an endpoint that speaks the OpenAI
@@ -72,7 +75,18 @@ export class OpenAIAdapter implements LLMAdapter {
     private readonly timeoutMs: number = 30_000,
     baseUrl: string = OPENAI_DEFAULT_BASE_URL,
   ) {
-    this.chatCompletionsUrl = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
+    const base = baseUrl.replace(/\/+$/, "");
+    this.chatCompletionsUrl = `${base}/chat/completions`;
+    this.nativeEndpoint = base === OPENAI_DEFAULT_BASE_URL;
+  }
+
+  /**
+   * The native OpenAI endpoint takes `reasoning_effort`. OpenAI-compatible
+   * routers take a `reasoning` object, which is also the only form that can
+   * turn reasoning off.
+   */
+  private reasoningParams(effort: ReasoningEffort): Record<string, unknown> {
+    return this.nativeEndpoint ? { reasoning_effort: effort } : { reasoning: { effort } };
   }
 
   supportsModel(model: string): boolean {
@@ -116,6 +130,10 @@ export class OpenAIAdapter implements LLMAdapter {
           strict: false,
         },
       };
+    }
+
+    if (options.reasoningEffort !== undefined) {
+      Object.assign(body, this.reasoningParams(options.reasoningEffort));
     }
 
     try {
