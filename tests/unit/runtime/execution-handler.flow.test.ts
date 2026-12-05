@@ -277,6 +277,70 @@ describe("handleExecution", () => {
     expect(completePayload.response_text).toBeDefined();
   });
 
+  it("gives the surface agent the conversation in order and what is left to answer", async () => {
+    const goals: string[] = [];
+    routerMock.strategyRouter.build.mockImplementation(() => ({
+      strategy: "direct" as const,
+      async plan(input: string) {
+        goals.push(input);
+        return { goal: input, steps: [], estimatedComplexity: "low" as const };
+      },
+      async step() {
+        return { stepIndex: 0, success: true, durationMs: 1 };
+      },
+      async observe(stepResult: { stepIndex: number; success: boolean; durationMs: number }) {
+        return { stepIndex: 0, summary: "ok", success: true, raw: stepResult, stopSignal: true };
+      },
+      async shouldContinue() {
+        return false;
+      },
+      async synthesize() {
+        return {
+          answer: "done",
+          observations: [],
+          totalSteps: 1,
+          strategy: "direct" as const,
+          escalated: false,
+          retriesUsed: 0,
+        };
+      },
+    }));
+    agentRegistry.register(new StubMessageAnalyzer());
+    agentRegistry.register(new StubSurfaceAgent());
+
+    await handleExecution(
+      basePayload({
+        messages: [
+          { role: "user", content: "Quero falar com um atendente humano, por favor." },
+          {
+            role: "system",
+            content: "The AI assistant handed the conversation to the human team.",
+          },
+          { role: "user", content: "Alguém aí?" },
+          {
+            role: "system",
+            content: "The human team returned the conversation to the AI assistant.",
+          },
+          { role: "user", content: "Voltei. Vocês abrem aos sábados?" },
+        ],
+      }),
+      ctx(),
+    );
+
+    expect(goals).toEqual([
+      [
+        "Conversation so far, oldest first. These messages are context: they were already handled.",
+        "- customer: Quero falar com um atendente humano, por favor.",
+        "- event: The AI assistant handed the conversation to the human team.",
+        "- customer: Alguém aí?",
+        "- event: The human team returned the conversation to the AI assistant.",
+        "",
+        "New customer message to answer now:",
+        "- customer: Voltei. Vocês abrem aos sábados?",
+      ].join("\n"),
+    ]);
+  });
+
   it("sends a failure complete callback when updateStatus throws (error boundary)", async () => {
     callbackMock.updateStatus.mockRejectedValueOnce(new Error("bevox unreachable"));
     agentRegistry.register(new StubMessageAnalyzer());

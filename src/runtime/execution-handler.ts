@@ -3,6 +3,7 @@ import type { Pool } from "pg";
 import { z } from "zod";
 import { UnrecoverableError } from "bullmq";
 
+import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
 import type {
@@ -129,7 +130,7 @@ export interface DispatchModelCArgs {
   agentContext: AgentExecutionContext;
   organizationId: string;
   contactKey: string;
-  messages: Array<{ role: string; content: string }>;
+  messages: ConversationTurn[];
   /** C.7: execution token needed by dispatchModelC to call sendComplete */
   executionToken: string;
   /**
@@ -398,12 +399,8 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
   );
   const permittedNamesMc = new Set(permittedTools.map((t) => t.name));
 
-  // Build user input from the inbound messages
-  const userMessages = messages
-    .filter((m) => m.role === "user")
-    .map((m) => m.content)
-    .join("\n");
-  const input = `User request:\n${userMessages}`;
+  // The conversation in order, then what is left to answer.
+  const input = renderConversation(messages);
 
   // §4.6: Model-C precisa do mesmo hoist de propostas que o caminho main.
   // Sem isto, uma mutation tool em draft mode roteada por Model-C perderia
@@ -1862,12 +1859,9 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // so the emitted ratio is informative, not exact, after turn 1.
         estimatedPromptTokens = enforced.finalTokens;
 
-        // 8. Build user input for surface agent
-        const userMessages = payload.messages
-          .filter((m) => m.role === "user")
-          .map((m) => m.content)
-          .join("\n");
-        const input = `User request:\n${userMessages}`;
+        // 8. Build the input for the surface agent: the conversation in
+        // order, then what is left to answer.
+        const input = renderConversation(payload.messages);
 
         // 9. Collect traces for callback
         const traces: Array<{ step: number; type: string; content: string; timestamp: string }> =

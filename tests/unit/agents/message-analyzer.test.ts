@@ -143,38 +143,6 @@ describe('MessageAnalyzerAgent', () => {
     expect(result.error).toMatch(/LLM call failed/);
   });
 
-  it('only processes incoming messages', async () => {
-    const llm = new FakeLlmClient({
-      responses: [
-      {
-        content: JSON.stringify({
-          sentiment: 'neutral',
-          sentimentConfidence: 0.5,
-          intent: 'unknown',
-          intentConfidence: 0.5,
-          topics: [],
-          urgency: 'medium'
-        }),
-        model: 'fake'
-      }]
-
-    });
-    const ctx = makeContext({
-      llmClient: llm,
-      db: pool,
-      messages: [
-      { direction: 'incoming', content: 'first' },
-      { direction: 'outgoing', content: 'IGNORED' },
-      { direction: 'incoming', content: 'second' }]
-
-    });
-    await agent.execute(ctx);
-    const userPrompt = llm.calls[0]?.user ?? '';
-    expect(userPrompt).toContain('first');
-    expect(userPrompt).toContain('second');
-    expect(userPrompt).not.toContain('IGNORED');
-  });
-
   function classification(intent: string) {
     return {
       content: JSON.stringify({
@@ -188,6 +156,78 @@ describe('MessageAnalyzerAgent', () => {
       model: 'fake'
     };
   }
+
+  it('sends only the customer message on a first contact', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('question')] });
+    const ctx = makeContext({
+      llmClient: llm,
+      db: pool,
+      messages: [{ direction: 'incoming', content: 'Oi, vocês atendem hoje?', role: 'user' }]
+    });
+    await agent.execute(ctx);
+    expect(llm.calls[0]?.user).toBe('Customer message:\nOi, vocês atendem hoje?');
+  });
+
+  it('classifies what is left to answer, with the conversation before it as context', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('scheduling_confirmation')] });
+    const ctx = makeContext({
+      llmClient: llm,
+      db: pool,
+      messages: [
+        { direction: 'incoming', content: 'Quero marcar para amanhã', role: 'user' },
+        { direction: 'outgoing', content: 'Pode ser às 14h?', role: 'assistant' },
+        { direction: 'incoming', content: 'Pode sim', role: 'user' }
+      ]
+    });
+    await agent.execute(ctx);
+    expect(llm.calls[0]?.user).toBe(
+      [
+        'Conversation so far, oldest first (context only):',
+        '- customer: Quero marcar para amanhã',
+        '- assistant: Pode ser às 14h?',
+        '',
+        'Customer message:',
+        'Pode sim'
+      ].join('\n')
+    );
+  });
+
+  it('does not classify again a request made before the team returned the conversation', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('question')] });
+    const ctx = makeContext({
+      llmClient: llm,
+      db: pool,
+      messages: [
+        { direction: 'incoming', content: 'Quero falar com um atendente humano.', role: 'user' },
+        {
+          direction: 'outgoing',
+          content: 'The human team returned the conversation to the AI assistant.',
+          role: 'system'
+        },
+        { direction: 'incoming', content: 'Vocês abrem aos sábados?', role: 'user' }
+      ]
+    });
+    await agent.execute(ctx);
+    const userPrompt = llm.calls[0]?.user ?? '';
+    expect(userPrompt.endsWith('Customer message:\nVocês abrem aos sábados?')).toBe(true);
+    expect(userPrompt).toContain(
+      '- event: The human team returned the conversation to the AI assistant.'
+    );
+  });
+
+  it('joins the customer messages sent in a row', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('question')] });
+    const ctx = makeContext({
+      llmClient: llm,
+      db: pool,
+      messages: [
+        { direction: 'incoming', content: 'Qual o endereço?' },
+        { direction: 'incoming', content: 'E o horário?' }
+      ]
+    });
+    await agent.execute(ctx);
+    expect(llm.calls[0]?.user).toBe('Customer message:\nQual o endereço?\nE o horário?');
+  });
 
   it('gives the classifier the closed vocabulary of intents', async () => {
     const llm = new FakeLlmClient({ responses: [classification('question')] });
