@@ -5,6 +5,7 @@ import {
   createAgentRouter,
   type RouteRule } from
 "../../../src/runtime/agent-router.js";
+import { INTENTS } from "../../../src/agents/intents.js";
 import type { AgentRegistry } from "../../../src/agents/registry.js";
 
 function makeRegistry(registered: string[]): AgentRegistry {
@@ -82,5 +83,35 @@ describe('AgentRouter', () => {
     const registry = makeRegistry(['special-agent', 'scheduler']);
     expect(router.resolve('special', registry)).toBe('special-agent');
     expect(router.resolve('scheduling', registry)).toBe('scheduler');
+  });
+
+  it('has a rule for every intent of the vocabulary', () => {
+    const routed = DEFAULT_ROUTE_RULES.flatMap((r) =>
+      Array.isArray(r.intent) ? r.intent : [r.intent],
+    );
+    expect([...routed].sort()).toEqual([...INTENTS].sort());
+  });
+
+  it('sends a complaint to a person by an explicit rule', () => {
+    const rule = DEFAULT_ROUTE_RULES.find((r) => r.intent === 'complaint');
+    expect(rule?.agent).toBe('request-human');
+    const router = createAgentRouter();
+    expect(router.resolve('complaint', makeRegistry(['scheduler']))).toBe('request-human');
+  });
+
+  it('sends every other intent of the vocabulary to the scheduler', () => {
+    const router = createAgentRouter();
+    const registry = makeRegistry(['scheduler']);
+    for (const intent of INTENTS.filter((i) => i !== 'complaint')) {
+      expect(router.resolve(intent, registry)).toBe('scheduler');
+    }
+  });
+
+  it('lets a rule send an intent straight to a person, whatever its fallback', () => {
+    const rules: RouteRule[] = [
+      { intent: 'x', agent: 'request-human', fallback: 'never-used', priority: 1 },
+    ];
+    const router = new AgentRouter({ rules });
+    expect(router.resolve('x', makeRegistry([]))).toBe('request-human');
   });
 });

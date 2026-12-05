@@ -4,6 +4,7 @@ import { z } from "zod";
 import { UnrecoverableError } from "bullmq";
 
 import type { AgentExecutionContext } from "../agents/execution-context.js";
+import { normalizeIntent } from "../agents/intents.js";
 import type {
   AgentStreamCallback,
   LlmClient,
@@ -1190,7 +1191,7 @@ export function extractAnalyzerOutput(agentResult: { success: boolean; output: u
   }
   const out = agentResult.output as Record<string, unknown>;
   return {
-    intent: typeof out["intent"] === "string" ? out["intent"] : "unknown",
+    intent: normalizeIntent(out["intent"]),
     sentiment: typeof out["sentiment"] === "string" ? out["sentiment"] : "neutral",
     sentimentConfidence:
       typeof out["sentimentConfidence"] === "number" ? out["sentimentConfidence"] : 0.5,

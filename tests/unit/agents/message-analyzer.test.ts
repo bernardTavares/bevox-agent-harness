@@ -3,6 +3,7 @@ import pino from 'pino';
 import type { Pool } from 'pg';
 import { MessageAnalyzerAgent } from "../../../src/agents/pipeline/message-analyzer.agent.js";
 import { FakeLlmClient } from "../../fakes/llm-client.fake.js";
+import { INTENTS, INTENT_MEANINGS } from "../../../src/agents/intents.js";
 import type { AgentExecutionContext } from "../../../src/agents/execution-context.js";
 
 function makeContext(over: Partial<AgentExecutionContext> = {}): AgentExecutionContext {
@@ -172,5 +173,37 @@ describe('MessageAnalyzerAgent', () => {
     expect(userPrompt).toContain('first');
     expect(userPrompt).toContain('second');
     expect(userPrompt).not.toContain('IGNORED');
+  });
+
+  function classification(intent: string) {
+    return {
+      content: JSON.stringify({
+        sentiment: 'neutral',
+        sentimentConfidence: 0.5,
+        intent,
+        intentConfidence: 0.5,
+        topics: [],
+        urgency: 'medium'
+      }),
+      model: 'fake'
+    };
+  }
+
+  it('gives the classifier the closed vocabulary of intents', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('question')] });
+    await agent.execute(makeContext({ llmClient: llm, db: pool }));
+    const system = llm.calls[0]?.system ?? '';
+    for (const intent of INTENTS) {
+      expect(system).toContain(`"${intent}": ${INTENT_MEANINGS[intent]}`);
+    }
+    expect(system).toContain('exactly one of these values');
+  });
+
+  it('turns an intent outside the vocabulary into unknown, in the output and in the record', async () => {
+    const llm = new FakeLlmClient({ responses: [classification('business_hours_inquiry')] });
+    const result = await agent.execute(makeContext({ llmClient: llm, db: pool }));
+    expect((result.output as { intent: string }).intent).toBe('unknown');
+    const params = dbQuery.mock.calls[0]?.[1] as unknown[];
+    expect(params[6]).toBe('unknown');
   });
 });
