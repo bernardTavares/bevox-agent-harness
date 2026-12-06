@@ -12,6 +12,7 @@ import type {
   TraceCallback,
 } from "./engine.js";
 import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
+import { parseStepAction } from "./step-action.js";
 import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
@@ -195,17 +196,15 @@ Return ONLY the JSON.`;
         doctrine: context.systemPrompt,
       });
 
-      const parsed = JSON.parse(response.content) as Record<string, unknown>;
-      thinkingTrace = typeof parsed["thinking"] === "string" ? parsed["thinking"] : undefined;
+      const action = parseStepAction(response.content);
+      thinkingTrace = action.thinking;
 
-      if (typeof parsed["toolName"] === "string") {
-        toolName = parsed["toolName"];
-        toolParams = parsed["toolParams"] ?? {};
+      if (action.kind === "tool") {
+        toolName = action.toolName;
+        toolParams = action.toolParams;
         toolOutput = await executeTool(toolName, toolParams, context);
       } else {
-        toolOutput = {
-          text: typeof parsed["text"] === "string" ? parsed["text"] : response.content,
-        };
+        toolOutput = { text: action.text };
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);

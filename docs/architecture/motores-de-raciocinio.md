@@ -226,6 +226,18 @@ Implementa o padrão clássico ReAct (Reasoning + Acting): a cada iteração o L
 
 ---
 
+### Leitura da resposta de um passo (`src/reasoning/step-action.ts`)
+
+ReAct, Plan-and-Execute e ReWOO pedem ao modelo, a cada passo, um objeto JSON em um de dois formatos: chamada de tool (`toolName`, `toolParams`) ou resposta final (`text`). Os três leem a resposta com `parseStepAction`:
+
+- Vale o primeiro objeto JSON completo. O que o modelo escreveu depois dele é ignorado, assim como cerca de markdown e texto antes do objeto.
+- Sem objeto completo (uma resposta cortada pelo limite de saída, por exemplo), ou com um objeto que não é nenhum dos dois formatos, o passo falha. O texto cru nunca vira resposta ao cliente.
+- Só no ReAct, uma resposta sem nenhum `{` é tratada como resposta final em texto.
+
+Um passo que falha segue o caminho de qualquer falha: nova tentativa pelo `ReflexionWrapper`, quando o agente o configura, e depois execução `failed`.
+
+---
+
 ### PlanExecuteEngine (`src/reasoning/plan-execute.ts`)
 
 Motor plan-first com execução sequencial. O LLM gera um plano numerado na chamada `plan()` e cada passo é executado em ordem. Após cada passo, uma micro-chamada de LLM calcula um `divergenceScore` (0–1) para avaliar se o resultado diverge da expectativa.

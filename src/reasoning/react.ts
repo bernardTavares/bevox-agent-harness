@@ -12,6 +12,7 @@ import type {
   TraceCallback,
 } from "./engine.js";
 import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
+import { parseStepAction, type StepAction } from "./step-action.js";
 import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
@@ -153,19 +154,17 @@ export class ReactEngine implements ReasoningEngine {
         doctrine,
       });
 
-      // Parse the structured action from the LLM
-      const parsed = this.parseAction(response.content);
-      thinkingTrace = parsed.thinking;
+      const action = this.parseAction(response.content);
+      thinkingTrace = action.thinking;
 
-      if (parsed.toolName) {
-        toolName = parsed.toolName;
-        toolParams = parsed.toolParams ?? {};
+      if (action.kind === "tool") {
+        toolName = action.toolName;
+        toolParams = action.toolParams;
 
         // Execute via callback
         toolOutput = await executeTool(toolName, toolParams, context);
       } else {
-        // LLM returned a plain text answer — treat as final answer
-        toolOutput = { text: parsed.text ?? response.content };
+        toolOutput = { text: action.text };
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -351,24 +350,14 @@ Return ONLY the JSON object. No markdown.`;
     ].join("\n");
   }
 
-  private parseAction(content: string): {
-    thinking?: string;
-    toolName?: string;
-    toolParams?: unknown;
-    text?: string;
-  } {
-    try {
-      const parsed = JSON.parse(content) as Record<string, unknown>;
-      return {
-        thinking: typeof parsed["thinking"] === "string" ? parsed["thinking"] : undefined,
-        toolName: typeof parsed["toolName"] === "string" ? parsed["toolName"] : undefined,
-        toolParams: parsed["toolParams"],
-        text: typeof parsed["text"] === "string" ? parsed["text"] : undefined,
-      };
-    } catch {
-      // If parse fails, treat entire content as plain text answer
-      return { text: content };
-    }
+  /**
+   * A reply without any JSON object is a model that answered in prose: the
+   * text is the answer. Anything else must be one readable action; a reply
+   * that tried to be JSON and is not fails the step.
+   */
+  private parseAction(content: string): StepAction {
+    if (!content.includes("{")) return { kind: "answer", thinking: undefined, text: content };
+    return parseStepAction(content);
   }
 }
 

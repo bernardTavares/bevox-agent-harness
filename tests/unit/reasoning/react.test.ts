@@ -407,3 +407,58 @@ describe('ReactEngine', () => {
     expect(llm.calls[0].doctrine).toBe("BASE DOCTRINE");
   });
 });
+
+describe("ReactEngine — a reply that is not one readable action", () => {
+  const TOOL_CALL = JSON.stringify({
+    thinking: "the customer asked for a person",
+    toolName: "request-human",
+    toolParams: { reason: "asked for a person" },
+  });
+
+  async function runStep(content: string) {
+    const llm = new FakeLlmClient({ responses: [llmText(content)] });
+    const ctx = makeContext(llm);
+    const engine = new ReactEngine();
+    const plan = await engine.plan("goal", ctx);
+    const calls: Array<{ name: string; params: unknown }> = [];
+    const result = await engine.step(plan, 0, [], ctx, async (name, params) => {
+      calls.push({ name, params });
+      return { success: true, data: { handoff: true, reason: "asked for a person" } };
+    });
+    return { engine, plan, ctx, result, calls };
+  }
+
+  it("runs the first JSON object once when the model keeps writing after it", async () => {
+    const { result, calls } = await runStep(
+      `${TOOL_CALL}\n}\n\n${TOOL_CALL}\n{"thinking": "the customer asked for a`,
+    );
+    expect(result.success).toBe(true);
+    expect(result.toolName).toBe("request-human");
+    expect(calls).toEqual([{ name: "request-human", params: { reason: "asked for a person" } }]);
+  });
+
+  it("fails the step when the JSON object was cut before its end", async () => {
+    const { result, calls } = await runStep('{"thinking":"about Saturdays","text":"Yes, we open on Sat');
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toContain("JSON object");
+    expect(result.toolOutput).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails the step when the JSON object has neither toolName nor text", async () => {
+    const { result } = await runStep('{"thinking":"done","answer":"We open at 10am."}');
+    expect(result.success).toBe(false);
+    expect(result.toolOutput).toBeUndefined();
+  });
+
+  it("never turns a reply it could not read into the answer", async () => {
+    const { engine, plan, ctx, result } = await runStep(
+      '{"thinking":"about Saturdays","text":"Yes, we open on Sat',
+    );
+    const observation = await engine.observe(result, ctx);
+
+    const resp = await engine.synthesize([observation], plan, ctx);
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
+  });
+});

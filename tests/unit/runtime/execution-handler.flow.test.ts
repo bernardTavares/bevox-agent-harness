@@ -78,6 +78,8 @@ import { createAgentRouter } from "../../../src/runtime/agent-router.js";
 import { BaseAgent } from "../../../src/agents/base-agent.js";
 import type { AgentDefinition, AgentResult } from "../../../src/agents/types.js";
 import type { AgentExecutionContext } from "../../../src/agents/execution-context.js";
+import { ReactEngine } from "../../../src/reasoning/react.js";
+import { ReflexionWrapper } from "../../../src/reasoning/reflexion.js";
 
 // ---------------------------------------------------------------------------
 // Test agent implementations — simple stubs registered into fresh registries
@@ -339,6 +341,77 @@ describe("handleExecution", () => {
         "- customer: Voltei. Vocês abrem aos sábados?",
       ].join("\n"),
     ]);
+  });
+
+  describe("a reply of the model that is not one readable action", () => {
+    const ANSWER = JSON.stringify({ thinking: "opening hours", text: "We open on Saturdays." });
+    const CUT = '{"thinking":"opening hours","text":"We open on Sat';
+
+    function llmReply(content: string) {
+      return {
+        content,
+        tool_calls: [],
+        usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 },
+        model: "fake-model",
+        provider: "fake",
+        latency_ms: 1,
+      };
+    }
+
+    // The engine the router builds for the scheduler: ReAct wrapped by Reflexion.
+    function runWithReplies(replies: string[], fallback: string) {
+      const llm = new FakeLLMGateway({
+        responses: replies.map(llmReply),
+        defaultResponse: llmReply(fallback),
+      });
+      gatewayMock.createLLMGateway.mockReturnValue(llm);
+      routerMock.strategyRouter.build.mockImplementation(
+        () => new ReflexionWrapper({ inner: new ReactEngine() }),
+      );
+      agentRegistry.register(new StubMessageAnalyzer());
+      agentRegistry.register(new StubSurfaceAgent());
+      return { llm, run: handleExecution(basePayload(), ctx()) };
+    }
+
+    function completed() {
+      expect(callbackMock.sendComplete).toHaveBeenCalledOnce();
+      return callbackMock.sendComplete.mock.calls[0]?.[2] as {
+        response_text: string;
+        strategy: string;
+      };
+    }
+
+    it("delivers the first JSON object when the model keeps writing after it", async () => {
+      const { run } = runWithReplies([`${ANSWER}\n}\n${ANSWER}\n{"thinking":"opening`], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+    });
+
+    it("asks again, saying why, when the reply was cut, and delivers the second reply", async () => {
+      const { llm, run } = runWithReplies([CUT, ANSWER], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+      expect(llm.calls).toHaveLength(2);
+      expect(JSON.stringify(llm.calls[0])).not.toContain("not one complete JSON object");
+      expect(JSON.stringify(llm.calls[1])).toContain("not one complete JSON object");
+    });
+
+    it("fails the run, with no text for the customer, when no reply can be read", async () => {
+      const { llm, run } = runWithReplies([], CUT);
+      await run;
+
+      expect(completed()).toMatchObject({ response_text: "", strategy: "failed" });
+      // First attempt and the two retries of the wrapper.
+      expect(llm.calls).toHaveLength(3);
+    });
   });
 
   it("sends a failure complete callback when updateStatus throws (error boundary)", async () => {
