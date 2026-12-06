@@ -42,7 +42,8 @@ const envSchema = z
     SKILLS_PATH: z.string().optional(),
     ALLOW_EXTERNAL_SKILLS: z.coerce.boolean().default(false),
     SKILLS_DISABLED: z.string().default(""),
-    // Phase 3 — rate limit defaults (per organizationId:toolName, sliding window).
+    // Phase 3 — rate limit defaults (sliding window). Per organizationId:toolName;
+    // request-human is counted per conversation of the organization.
     RATE_LIMIT_SEND_MESSAGE_PER_MINUTE: z.coerce.number().int().positive().default(20),
     RATE_LIMIT_CALENDAR_MUTATIONS_PER_MINUTE: z.coerce.number().int().positive().default(10),
     RATE_LIMIT_REQUEST_HUMAN_PER_HOUR: z.coerce.number().int().positive().default(5),

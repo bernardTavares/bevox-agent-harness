@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { getEnv } from "../../config/env.js";
 import { enforceRateLimit, RateLimitError } from "../../security/rate-limiter.js";
 import type { ToolResult } from "../types.js";
@@ -22,15 +24,23 @@ function policyConfig(policy: RateLimitPolicy): { limit: number; windowMs: numbe
 /**
  * Enforce the rate limit and convert RateLimitError into a structured
  * ToolResult that the reasoning engines already understand.
+ *
+ * The count is per organization. With `conversationKey` it is per
+ * conversation of that organization. The key is hashed before it reaches the
+ * limiter: it can carry the customer's number.
  */
 export async function checkRateLimit(
   organizationId: string,
   toolName: string,
   policy: RateLimitPolicy,
+  conversationKey?: string,
 ): Promise<ToolResult | null> {
   const { limit, windowMs } = policyConfig(policy);
+  const scope = conversationKey
+    ? createHash("sha256").update(conversationKey).digest("hex").slice(0, 32)
+    : undefined;
   try {
-    await enforceRateLimit(organizationId, toolName, limit, windowMs);
+    await enforceRateLimit(organizationId, toolName, limit, windowMs, scope);
     return null;
   } catch (err) {
     if (err instanceof RateLimitError) {
