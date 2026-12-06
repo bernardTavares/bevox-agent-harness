@@ -217,7 +217,7 @@ Implementa o padrão clássico ReAct (Reasoning + Acting): a cada iteração o L
 
 1. Uma stop-tool (`send-message`, `request-human`) foi chamada (`stopSignal = true`).
 2. `observations.length >= maxSteps` (padrão: 10).
-3. O LLM retornou resposta em texto (sem `toolName`) — resposta final implícita.
+3. O LLM retornou a resposta final (objeto com `text`, sem `toolName`).
 
 **Configuração (`ReactEngineConfig`):**
 
@@ -231,8 +231,7 @@ Implementa o padrão clássico ReAct (Reasoning + Acting): a cada iteração o L
 ReAct, Plan-and-Execute e ReWOO pedem ao modelo, a cada passo, um objeto JSON em um de dois formatos: chamada de tool (`toolName`, `toolParams`) ou resposta final (`text`). Os três leem a resposta com `parseStepAction`:
 
 - Vale o primeiro objeto JSON completo. O que o modelo escreveu depois dele é ignorado, assim como cerca de markdown e texto antes do objeto.
-- Sem objeto completo (uma resposta cortada pelo limite de saída, por exemplo), ou com um objeto que não é nenhum dos dois formatos, o passo falha. O texto cru nunca vira resposta ao cliente.
-- Só no ReAct, uma resposta sem nenhum `{` é tratada como resposta final em texto.
+- Sem objeto completo (uma resposta cortada pelo limite de saída ou escrita em prosa, por exemplo), ou com um objeto que não é nenhum dos dois formatos, o passo falha. O texto cru nunca vira resposta ao cliente.
 
 Um passo que falha segue o caminho de qualquer falha: nova tentativa pelo `ReflexionWrapper`, quando o agente o configura, e depois execução `failed`.
 

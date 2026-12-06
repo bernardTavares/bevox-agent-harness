@@ -27,8 +27,9 @@ const NO_ACTION =
  * (and `toolParams`) or with `text`.
  *
  * The first complete object is the action; what the model wrote after it is
- * ignored. A reply with no complete object, or with an object that is neither
- * format, throws: the raw reply is never used as an answer.
+ * ignored. A reply with no complete object (prose included), or with an
+ * object that is neither format, throws: the raw reply is never used as an
+ * answer.
  */
 export function parseStepAction(content: string): StepAction {
   let parsed: Record<string, unknown>;

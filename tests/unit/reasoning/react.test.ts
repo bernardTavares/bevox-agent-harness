@@ -47,14 +47,15 @@ describe('ReactEngine', () => {
     expect(result.toolOutput).toEqual({ text: 'final answer' });
   });
 
-  it('step() falls back to plain text when LLM content is non-JSON', async () => {
+  it('step() fails when the LLM answers in prose instead of JSON', async () => {
     const llm = new FakeLlmClient({ responses: [llmText('not json content')] });
     const ctx = makeContext(llm);
     const engine = new ReactEngine();
     const plan = await engine.plan('goal', ctx);
     const result = await engine.step(plan, 0, [], ctx, async () => undefined);
-    expect(result.success).toBe(true);
-    expect(result.toolOutput).toEqual({ text: 'not json content' });
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toContain('JSON object');
+    expect(result.toolOutput).toBeUndefined();
   });
 
   it('step() captures error when executeTool throws', async () => {
@@ -451,10 +452,11 @@ describe("ReactEngine — a reply that is not one readable action", () => {
     expect(result.toolOutput).toBeUndefined();
   });
 
-  it("never turns a reply it could not read into the answer", async () => {
-    const { engine, plan, ctx, result } = await runStep(
-      '{"thinking":"about Saturdays","text":"Yes, we open on Sat',
-    );
+  it.each([
+    ["a JSON object cut before its end", '{"thinking":"about Saturdays","text":"Yes, we open on Sat'],
+    ["prose about what it will do next", "I will look up the opening hours with the search tool."],
+  ])("never turns %s into the answer", async (_what, content) => {
+    const { engine, plan, ctx, result } = await runStep(content);
     const observation = await engine.observe(result, ctx);
 
     const resp = await engine.synthesize([observation], plan, ctx);

@@ -404,6 +404,28 @@ describe("handleExecution", () => {
       expect(JSON.stringify(llm.calls[1])).toContain("not one complete JSON object");
     });
 
+    const PROSE = "I will look up the opening hours with the search tool.";
+
+    it("asks again when the model answers in prose, and delivers the JSON reply", async () => {
+      const { llm, run } = runWithReplies([PROSE, ANSWER], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+      expect(llm.calls).toHaveLength(2);
+      expect(JSON.stringify(llm.calls[1])).toContain("not one complete JSON object");
+    });
+
+    it("fails the run, with no text for the customer, when the model only answers in prose", async () => {
+      const { llm, run } = runWithReplies([], PROSE);
+      await run;
+
+      expect(completed()).toMatchObject({ response_text: "", strategy: "failed" });
+      expect(llm.calls).toHaveLength(3);
+    });
+
     it("fails the run, with no text for the customer, when no reply can be read", async () => {
       const { llm, run } = runWithReplies([], CUT);
       await run;

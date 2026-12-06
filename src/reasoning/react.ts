@@ -12,7 +12,7 @@ import type {
   TraceCallback,
 } from "./engine.js";
 import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
-import { parseStepAction, type StepAction } from "./step-action.js";
+import { parseStepAction } from "./step-action.js";
 import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ export class ReactEngine implements ReasoningEngine {
         doctrine,
       });
 
-      const action = this.parseAction(response.content);
+      const action = parseStepAction(response.content);
       thinkingTrace = action.thinking;
 
       if (action.kind === "tool") {
@@ -348,16 +348,6 @@ Return ONLY the JSON object. No markdown.`;
       ...(omitted > 0 ? [`(${omitted} earlier step(s) omitted to fit the context budget)`] : []),
       ...kept,
     ].join("\n");
-  }
-
-  /**
-   * A reply without any JSON object is a model that answered in prose: the
-   * text is the answer. Anything else must be one readable action; a reply
-   * that tried to be JSON and is not fails the step.
-   */
-  private parseAction(content: string): StepAction {
-    if (!content.includes("{")) return { kind: "answer", thinking: undefined, text: content };
-    return parseStepAction(content);
   }
 }
 
