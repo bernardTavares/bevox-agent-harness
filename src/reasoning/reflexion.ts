@@ -30,10 +30,11 @@ export interface ReflexionWrapperConfig {
  * Decorator that wraps any ReasoningEngine.
  *
  * On step failure:
- *  1. LLM micro-call evaluates the error and produces learnedContext.
- *  2. learnedContext is injected into the context's reflexionNotes.
- *  3. The step is retried up to maxRetries times with the enriched context.
- *  4. If still failing after maxRetries, the failed StepResult is propagated.
+ *  1. The error of the failed step becomes a note in the context's
+ *     reflexionNotes. The wrapper makes no LLM call of its own.
+ *  2. The step is retried up to maxRetries times with the notes; an engine
+ *     that reads them (ReactEngine) shows them to the model.
+ *  3. If still failing after maxRetries, the failed StepResult is propagated.
  */
 export class ReflexionWrapper implements ReasoningEngine {
   private readonly inner: ReasoningEngine;
@@ -105,10 +106,7 @@ export class ReflexionWrapper implements ReasoningEngine {
 
     // Reflexion retry loop
     for (let attempt = 0; attempt < this.maxRetries; attempt++) {
-      const learnedContext = await this._evaluateFailure(result, context);
-
-      // Inject learned context into reflexionNotes
-      const augmented = this.augmentContext(context, learnedContext);
+      const augmented = this.augmentContext(context, failureNote(result));
 
       result = await this.tryStep(plan, stepIndex, tools, augmented, executeTool, traceCallback);
       this.retriesUsed++;
@@ -148,55 +146,19 @@ export class ReflexionWrapper implements ReasoningEngine {
   }
 
   /**
-   * LLM micro-call: evaluates the failure and returns a learnedContext string.
+   * Returns a shallow copy of the context with the note appended to
+   * reflexionNotes. Does not mutate the original context.
    */
-  private async _evaluateFailure(
-    stepResult: StepResult,
-    context: AgentExecutionContext,
-  ): Promise<string> {
-    const model = context.accountConfig?.llmModel ?? "gpt-4o-mini";
-
-    try {
-      const response = await context.llmClient.complete({
-        model,
-        system:
-          "You are a failure analyst. A step in an agentic workflow failed. " +
-          "Briefly explain what went wrong and how to fix it. " +
-          'Return JSON: { "learnedContext": "<brief actionable fix>" }',
-        user:
-          `Step ${stepResult.stepIndex} failed.\n` +
-          `Tool: ${stepResult.toolName ?? "none"}\n` +
-          `Error: ${stepResult.errorMessage ?? "unknown"}\n` +
-          `Output: ${JSON.stringify(stepResult.toolOutput).slice(0, 300)}`,
-        responseFormat: { type: "json_object" },
-        maxTokens: 128,
-      });
-
-      const parsed = JSON.parse(response.content) as { learnedContext?: unknown };
-      return typeof parsed.learnedContext === "string"
-        ? parsed.learnedContext
-        : `Step ${stepResult.stepIndex} failed: ${stepResult.errorMessage ?? "unknown error"}`;
-    } catch {
-      return `Step ${stepResult.stepIndex} failed: ${stepResult.errorMessage ?? "unknown error"}`;
-    }
-  }
-
-  /**
-   * Returns a shallow copy of the context with the learned context appended
-   * to reflexionNotes. Does not mutate the original context.
-   */
-  private augmentContext(
-    context: AgentExecutionContext,
-    learnedContext: string,
-  ): AgentExecutionContext {
-    // a-reasoning-01 — `reflexionNotes` agora é tipado em
-    // AgentExecutionContext, então o cast inseguro (`as unknown as object`)
-    // some. Cópia rasa: o original NÃO é mutado (coberto pelo teste
-    // "no mutation of original").
+  private augmentContext(context: AgentExecutionContext, note: string): AgentExecutionContext {
     const existingNotes = context.reflexionNotes ?? [];
     return {
       ...context,
-      reflexionNotes: [...existingNotes, learnedContext],
+      reflexionNotes: [...existingNotes, note],
     };
   }
+}
+
+/** What the retry is told about the attempt that failed. */
+function failureNote(stepResult: StepResult): string {
+  return `Step ${stepResult.stepIndex} failed: ${stepResult.errorMessage ?? "unknown error"}`;
 }

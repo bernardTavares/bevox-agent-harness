@@ -148,7 +148,7 @@ export interface AgentResponse {
 | `ReactEngine` | Agente conversacional com acesso a tools, fluxo imprevisível | Flexível, o LLM decide o próximo passo a cada iteração | Sem plano upfront, pode andar em círculos, custo por iteração |
 | `PlanExecuteEngine` | Tarefas complexas com sequência bem definida de etapas | Plano visível, suporte a re-planejamento dinâmico | Execução sequencial, micro-chamada de LLM por observação |
 | `ReWOOEngine` | Tarefas com muitas etapas independentes paralelizáveis | Execução paralela em waves, reduz latência total | Complexidade de dependências, risco de ciclos, experimental |
-| `ReflexionWrapper` | Qualquer cenário em que erros transitórios são esperados | Retry automático com aprendizado, transparente para o caller | Até 2 micro-chamadas extras por falha, aumenta latência em casos de erro |
+| `ReflexionWrapper` | Qualquer cenário em que erros transitórios são esperados | Retry automático que leva o erro como nota, transparente para o caller | Até 2 tentativas extras do passo por falha, aumenta latência em casos de erro |
 
 ---
 
@@ -340,7 +340,7 @@ Se um ciclo for detectado (em `validateNoCycles` via DFS ou durante `buildWaves`
 
 ### ReflexionWrapper (`src/reasoning/reflexion.ts`)
 
-Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de `plan`, `observe` ou `shouldContinue` — apenas intercepta `step` para adicionar retry com auto-reflexão em caso de falha.
+Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de `plan`, `observe` ou `shouldContinue` — apenas intercepta `step` para tentar de novo em caso de falha, levando o erro do passo como nota. O wrapper não faz chamada própria ao LLM; a nota chega ao modelo pelo engine interno (hoje só o `ReactEngine` a lê).
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -354,11 +354,11 @@ Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de
 │             └── falha ──► loop até maxRetries:           │
 │                   │                                      │
 │                   ▼                                      │
-│          _evaluateFailure() (micro-LLM)                  │
-│          ──► { learnedContext: "..." }                   │
+│          failureNote()                                   │
+│          ──► "Step N failed: <erro do passo>"            │
 │                   │                                      │
 │          augmentContext()                                │
-│          ──► context.reflexionNotes.push(learnedContext) │
+│          ──► context.reflexionNotes + nota               │
 │                   │                                      │
 │          inner.step() com contexto enriquecido           │
 │                   │                                      │

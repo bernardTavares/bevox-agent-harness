@@ -129,16 +129,16 @@ export interface AgentExecutionContext {
 
   /**
    * a-reasoning-01 — Notas de reflexão acumuladas pelo ReflexionWrapper. Em
-   * cada retry de falha o wrapper anexa o `learnedContext` derivado pela
-   * micro-call de `_evaluateFailure`. Engines que suportam reflexão (hoje só
-   * `ReactEngine`) prependem estas notas à doctrine do prompt do retry, para
-   * que a 2ª tentativa de fato se beneficie do insight. ABSENT (default) /
-   * vazio → comportamento byte-idêntico ao 1º attempt. Engines que não leem o
-   * campo (rewoo/plan-execute/direct hoje) o ignoram — follow-up.
+   * cada retry de falha o wrapper anexa uma nota com o erro do passo que
+   * falhou. Engines que suportam reflexão (hoje só `ReactEngine`) prependem
+   * estas notas à doctrine do prompt do retry, para que a 2ª tentativa saiba
+   * o que deu errado. ABSENT (default) / vazio → comportamento byte-idêntico
+   * ao 1º attempt. Engines que não leem o campo (rewoo/plan-execute/direct
+   * hoje) o ignoram — follow-up.
    *
-   * NB privacidade (harness-llm.md): as notas são derivadas de LLM sobre
-   * mensagens de erro/saída de tool; ficam dentro da mesma postura de
-   * redaction — nunca logar a doctrine montada.
+   * NB privacidade (harness-llm.md): as notas carregam mensagens de erro;
+   * ficam dentro da mesma postura de redaction — nunca logar a doctrine
+   * montada.
    */
   reflexionNotes?: string[];
 
