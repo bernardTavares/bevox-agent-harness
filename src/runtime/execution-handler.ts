@@ -76,7 +76,7 @@ import { resolveQualificationFramework } from "../sdr/tunables.js";
 import { enforceBudget } from "../context/budget-enforcer.js";
 import { createContextBuilder } from "../context/builder-factory.js";
 import { computeCalibrationRatio } from "../context/calibration.js";
-import { isUsingFallbackTokenizer } from "../context/tokenizer.js";
+import { estimateTokens, isUsingFallbackTokenizer } from "../context/tokenizer.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
 import { getRetriever } from "../rag/registry.js";
@@ -1784,6 +1784,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // when the profile asks for it, the knowledge consult before the
         // first step. Runs after the sales-state recompose above, so the
         // profile's prompt is what the agent reads.
+        let knowledgeBlock: string | undefined;
         if (resolution.kind === "profile") {
           agentContext.systemPrompt = composeSystemPrompt(resolution.systemPrompt, sdrProfile);
           if (builtContext) {
@@ -1841,6 +1842,25 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
 
           const nothingToUse = consult.status === "none" || consult.status === "unavailable";
           if (nothingToUse && resolution.knowledge.onNoMatch === "handoff") {
+            const handoffReason =
+              consult.status === "none" ? "no_knowledge_match" : "knowledge_unavailable";
+            // PERM-03 — audit the escalation BEFORE the callback, as the
+            // router's handoff does above. No excerpt or customer text.
+            emitExecutionAudit({
+              executionId: execution_id,
+              organizationId,
+              agentName: resolution.name,
+              toolName: "request-human",
+              actionType: "escalation",
+              actionDetails: {
+                escalation_reason: handoffReason,
+                path: "main",
+                strategy: "request-human",
+                intent: analyzerOutput.intent,
+                profile: resolution.name,
+              },
+              result: "pending_approval",
+            });
             await sendComplete(
               execution_id,
               execution_token,
@@ -1848,8 +1868,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
                 responseText: "",
                 sentiment: analyzerOutput.sentiment,
                 strategy: "request-human",
-                handoffReason:
-                  consult.status === "none" ? "no_knowledge_match" : "knowledge_unavailable",
+                handoffReason,
               }),
               completeKey(execution_id, organizationId, "request-human"),
             );
@@ -1867,7 +1886,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             return;
           }
           if (consult.status === "found") {
-            agentContext.systemPrompt = `${agentContext.systemPrompt}\n\n${consult.block}`;
+            knowledgeBlock = consult.block;
           }
         }
 
@@ -1969,6 +1988,12 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // the only one matching this prompt; later turns accumulate history,
         // so the emitted ratio is informative, not exact, after turn 1.
         estimatedPromptTokens = enforced.finalTokens;
+        // The knowledge excerpts go in after the budget: they have their own
+        // cap (knowledge.max_tokens), so the prompt budget does not cut them.
+        if (knowledgeBlock) {
+          agentContext.systemPrompt = `${agentContext.systemPrompt}\n\n${knowledgeBlock}`;
+          estimatedPromptTokens += estimateTokens(knowledgeBlock);
+        }
 
         // 8. Build the input for the surface agent: the conversation in
         // order, then what is left to answer.

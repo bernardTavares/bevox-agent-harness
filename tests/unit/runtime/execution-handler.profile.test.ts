@@ -33,7 +33,17 @@ const routerMock = vi.hoisted(() => ({
   strategyRouter: { build: vi.fn() },
 }));
 
+const auditMock = vi.hoisted(() => ({
+  emitExecutionAudit: vi.fn(),
+}));
+
 vi.mock("../../../src/integration/bevox-callback", () => callbackMock);
+vi.mock("../../../src/security/execution-audit", async () => {
+  const actual = await vi.importActual<typeof import("../../../src/security/execution-audit")>(
+    "../../../src/security/execution-audit",
+  );
+  return { ...actual, emitExecutionAudit: auditMock.emitExecutionAudit };
+});
 vi.mock("../../../src/integration/llm-gateway", async () => {
   const actual = await vi.importActual<typeof import("../../../src/integration/llm-gateway")>(
     "../../../src/integration/llm-gateway",
@@ -154,6 +164,7 @@ describe("handleExecution with agent profiles", () => {
   beforeEach(async () => {
     callbackMock.updateStatus.mockClear();
     callbackMock.sendComplete.mockClear();
+    auditMock.emitExecutionAudit.mockClear();
     gatewayMock.createLLMGateway.mockReset();
     gatewayMock.createLLMGateway.mockImplementation(() => new FakeLLMGateway());
 
@@ -348,6 +359,61 @@ describe("handleExecution with agent profiles", () => {
         strategy: "request-human",
         handoff_reason: "no_knowledge_match",
       });
+    });
+
+    it("audits the no-match handoff as an escalation before the /complete callback", async () => {
+      agentRegistry.register(new StubMessageAnalyzer("question"));
+      setRetriever({ retrieve: vi.fn().mockResolvedValue([]) });
+
+      await handleExecution(withProfile(AUTO), ctx());
+
+      expect(auditMock.emitExecutionAudit).toHaveBeenCalledTimes(1);
+      expect(auditMock.emitExecutionAudit).toHaveBeenCalledWith({
+        executionId: VALID_UUID,
+        organizationId: ORGANIZATION,
+        agentName: "attendant",
+        toolName: "request-human",
+        actionType: "escalation",
+        actionDetails: {
+          escalation_reason: "no_knowledge_match",
+          path: "main",
+          strategy: "request-human",
+          intent: "question",
+          profile: "attendant",
+        },
+        result: "pending_approval",
+      });
+      expect(completePayload()).toMatchObject({ handoff_reason: "no_knowledge_match" });
+      const audited = auditMock.emitExecutionAudit.mock.invocationCallOrder[0] ?? Infinity;
+      const completed = callbackMock.sendComplete.mock.invocationCallOrder[0] ?? -Infinity;
+      expect(audited).toBeLessThan(completed);
+    });
+
+    it("keeps the excerpts when a tight budget compresses the profile's prompt", async () => {
+      agentRegistry.register(new StubMessageAnalyzer("question"));
+      setRetriever({ retrieve: vi.fn().mockResolvedValue([CHUNK]) });
+      // 300 lines: the budget enforcer cuts whole lines, so the prompt needs
+      // many of them to be compressible.
+      const longPrompt = Array.from(
+        { length: 300 },
+        (_, i) => `Rule ${i}: answer politely and keep the reply short.`,
+      ).join("\n");
+
+      await handleExecution(
+        payload({
+          agents: { attendant: { ...ATTENDANT, ...AUTO, system_prompt: longPrompt } },
+          routing: { default: "attendant" },
+          max_context_tokens: 600,
+        }),
+        ctx(),
+      );
+
+      const prompt = seen.stepPrompts[0] ?? "";
+      expect(prompt).toContain("[1] Opening hours\nWe open at 10am, Monday to Saturday.");
+      expect(prompt.startsWith("Rule 0:")).toBe(true);
+      expect(prompt).not.toContain("Rule 299:");
+      expect(prompt.length).toBeLessThan(longPrompt.length);
+      expect(completePayload()["response_text"]).toBe("done");
     });
 
     it("hands off, saying why, when retrieval is not available", async () => {
