@@ -1,7 +1,9 @@
 import type { Pool } from "pg";
 
 import { BaseAgent } from "../base-agent.js";
+import { renderTurns, splitConversation, toTurns } from "../conversation.js";
 import type { AgentExecutionContext } from "../execution-context.js";
+import { INTENTS, INTENT_MEANINGS, normalizeIntent } from "../intents.js";
 import type { AgentDefinition, AgentResult } from "../types.js";
 import { extractJsonObject } from "./_shared/extract-json.js";
 
@@ -34,27 +36,42 @@ export class MessageAnalyzerAgent extends BaseAgent {
   async execute(context: AgentExecutionContext): Promise<AgentResult> {
     const startMs = Date.now();
 
-    // Extract the most recent incoming message text from context.
-    // Only processes client-side (incoming) messages.
-    const incomingText = this.extractIncomingText(context);
+    // What is classified is what the customer is waiting an answer for. The
+    // conversation before it is context.
+    const { history, pending } = splitConversation(toTurns(context.messages ?? []));
+    const incomingText = pending
+      .map((turn) => turn.content)
+      .join("\n")
+      .trim();
 
     if (!incomingText) {
       return { success: true, output: null }; // nothing to classify
     }
 
+    const intentList = INTENTS.map((intent) => `  - "${intent}": ${INTENT_MEANINGS[intent]}`).join(
+      "\n",
+    );
+
     const systemPrompt = `You are a message classification system for a customer service AI.
 Analyze the customer message and return a JSON object with these exact fields:
 - sentiment: one of "positive", "neutral", "negative", "frustrated", "angry", "confused"
 - sentimentConfidence: number between 0 and 1
-- intent: a short snake_case string describing the primary intent (e.g. "scheduling", "scheduling_cancellation", "scheduling_reschedule", "question", "complaint", "unknown")
+- intent: exactly one of these values, and no other:
+${intentList}
 - intentConfidence: number between 0 and 1
 - topics: array of relevant topic strings (e.g. ["appointment", "doctor", "date_change"])
 - urgency: one of "low", "medium", "high", "critical"
 - sdrSubMode (optional): SDR engagement sub-mode — one of "reativacao", "qualificacao", "nurture", "handoff-iminente"; omit if not applicable
 
+When a conversation comes before the customer message, it is context: classify only the customer message.
+
 Return ONLY valid JSON. No markdown, no explanation.`;
 
-    const userPrompt = `Customer message:\n${incomingText}`;
+    const historyBlock =
+      history.length > 0
+        ? `Conversation so far, oldest first (context only):\n${renderTurns(history)}\n\n`
+        : "";
+    const userPrompt = `${historyBlock}Customer message:\n${incomingText}`;
 
     let classification: ClassificationOutput;
     let modelUsed: string;
@@ -72,6 +89,14 @@ Return ONLY valid JSON. No markdown, no explanation.`;
 
       modelUsed = response.model;
       classification = extractJsonObject<ClassificationOutput>(response.content);
+      const intent = normalizeIntent(classification.intent);
+      if (intent !== classification.intent) {
+        context.logger.info(
+          { returned: classification.intent, intent },
+          "MessageAnalyzerAgent: intent outside the vocabulary",
+        );
+        classification.intent = intent;
+      }
     } catch (err) {
       return {
         success: false,
@@ -116,13 +141,5 @@ Return ONLY valid JSON. No markdown, no explanation.`;
       modelUsed,
       processingMs,
     };
-  }
-
-  private extractIncomingText(context: AgentExecutionContext): string {
-    const incomingMessages = (context.messages ?? [])
-      .filter((m) => m.direction === "incoming")
-      .map((m) => m.content)
-      .join("\n");
-    return incomingMessages.trim();
   }
 }

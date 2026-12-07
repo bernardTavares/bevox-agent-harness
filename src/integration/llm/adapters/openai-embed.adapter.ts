@@ -2,6 +2,8 @@ import { LLMProviderError } from "../../llm-gateway.js";
 import type { CredentialPool } from "../credential-pool.js";
 import type { EmbedRequest, EmbedResponse, LLMEmbedder } from "../embedder.js";
 
+import { OPENAI_DEFAULT_BASE_URL } from "./openai.adapter.js";
+
 interface OpenAIEmbedResponse {
   data: Array<{ embedding: number[]; index: number }>;
   model: string;
@@ -10,13 +12,23 @@ interface OpenAIEmbedResponse {
 
 export class OpenAIEmbedAdapter implements LLMEmbedder {
   readonly provider = "openai";
+  /** `<baseUrl>/embeddings`, with no trailing slash in the base. */
+  private readonly embeddingsUrl: string;
 
+  /**
+   * @param baseUrl Same base URL as the chat adapter. The factory passes
+   *   `OPENAI_BASE_URL`, so the "openai" key is only ever sent to the
+   *   endpoint the deployment configured.
+   */
   constructor(
     public readonly model: string,
     public readonly dim: number,
     private readonly pool: CredentialPool,
     private readonly timeoutMs: number = 30_000,
-  ) {}
+    baseUrl: string = OPENAI_DEFAULT_BASE_URL,
+  ) {
+    this.embeddingsUrl = `${baseUrl.replace(/\/+$/, "")}/embeddings`;
+  }
 
   async embed(req: EmbedRequest): Promise<EmbedResponse> {
     const t0 = Date.now();
@@ -38,7 +50,7 @@ export class OpenAIEmbedAdapter implements LLMEmbedder {
 
     let res: Response;
     try {
-      res = await fetch("https://api.openai.com/v1/embeddings", {
+      res = await fetch(this.embeddingsUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

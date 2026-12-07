@@ -40,6 +40,27 @@ describe("calculateCostCents", () => {
     expect(logger.warn).toHaveBeenCalledTimes(2);
   });
 
+  it("prices a vendor-prefixed id by the model after the last slash", () => {
+    // An OpenAI-compatible router names the model "openai/gpt-4o-mini".
+    const logger = { warn: vi.fn() };
+    expect(calculateCostCents("openai/gpt-4o-mini", 1_000_000, 1_000_000, logger)).toBe(75);
+    expect(calculateCostCents("google/gemini-2.0-flash", 1_000_000, 1_000_000, logger)).toBe(50);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("an exact entry wins over the model after the slash", () => {
+    expect(calculateCostCents("gpt-4o", 1_000_000, 0)).toBe(250);
+  });
+
+  it("returns 0 and warns with the full id when the prefixed model is unknown too", () => {
+    const logger = { warn: vi.fn() };
+    expect(calculateCostCents("openai/mystery-model", 1000, 1000, logger)).toBe(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { model: "openai/mystery-model" },
+      expect.stringContaining("unknown model"),
+    );
+  });
+
   it("summing per-call results is monotonic and matches arithmetic (accumulation)", () => {
     // 3 calls of 1M prompt tokens at gpt-4o-mini (15c/1M each) → 15 + 15 + 15 = 45
     let acc = 0;

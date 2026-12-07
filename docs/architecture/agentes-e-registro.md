@@ -80,7 +80,7 @@ export interface ReasoningConfig {
 | `escalation.stepThreshold` | Número de passos de raciocínio após o qual o motor escalona para `escalateTo`. |
 | `escalation.escalateTo` | Motor de destino na escalação por número de passos (`plan-execute` ou `rewoo`). |
 | `escalation.parallelThreshold` | Se o plano contiver N ou mais sub-tarefas independentes, usa ReWOO para execução paralela. |
-| `escalation.onFailure` | Motor de recuperação aplicado quando o raciocínio falha. `reflexion` implementa autocrítica iterativa. |
+| `escalation.onFailure` | Motor de recuperação aplicado quando o raciocínio falha. `reflexion` repete o passo que falhou, levando o erro como nota para a nova tentativa. |
 
 Para detalhes sobre cada motor, consulte [motores de raciocínio](./motores-de-raciocinio.md).
 

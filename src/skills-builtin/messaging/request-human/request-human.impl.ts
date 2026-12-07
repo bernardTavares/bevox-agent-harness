@@ -15,7 +15,14 @@ export async function execute(
   if (!p.reason) {
     return { success: false, error: "INVALID_PARAMS", detail: "reason is required" };
   }
-  const denied = await checkRateLimit(context.organizationId, "request-human", "request-human");
+  // Per conversation: the limit is there to stop one conversation in a loop,
+  // not to cap how many customers of an organization can ask for a person.
+  const denied = await checkRateLimit(
+    context.organizationId,
+    "request-human",
+    "request-human",
+    context.conversationKey,
+  );
   if (denied) return denied;
   return {
     success: true,

@@ -193,7 +193,7 @@ Nem toda tarefa exige o mesmo nível de planejamento. O `StrategyRouter` selecio
 | `ReactEngine` | Surface agents (padrão) | Loop Thought→Action→Observation; até 10 passos |
 | `PlanExecuteEngine` | Tarefas multi-etapa complexas | Planeja todos os passos; replana se divergência > 0.6 |
 | `ReWOOEngine` | Passos com dependências paralelas | Executa até 5 steps em paralelo |
-| `ReflexionWrapper` | Qualquer engine com `onFailure: reflexion` | Envolve o engine base com loop de autocrítica |
+| `ReflexionWrapper` | Qualquer engine com `onFailure: reflexion` | Envolve o engine base e repete o passo que falhou, com o erro como nota |
 
 O `StepEvaluator` pode **escalonar progressivamente** em runtime: se o número de steps ultrapassar `stepThreshold` ou ocorrer falha, o engine é substituído por um mais poderoso sem perder as observações acumuladas. Isso evita que tarefas simples paguem o custo de planejamento completo.
 

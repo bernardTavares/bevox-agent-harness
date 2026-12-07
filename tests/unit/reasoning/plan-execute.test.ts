@@ -516,7 +516,42 @@ describe("PlanExecuteEngine", () => {
     expect(cont).toBe(false);
   });
 
-  it("synthesize() returns last successful observation summary", async () => {
+  it("synthesize() returns the final text of the last step as plain text", async () => {
+    const engine = new PlanExecuteEngine();
+    const plan: Plan = {
+      goal: "g",
+      steps: [{ index: 0, description: "s" }],
+      estimatedComplexity: "low",
+    };
+    const obs: Observation[] = [
+      {
+        stepIndex: 0,
+        summary: '{"success":true,"data":{"items":[]}}',
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "search-faq",
+          toolOutput: { success: true, data: { items: [] } },
+          durationMs: 1,
+        },
+      },
+      {
+        stepIndex: 1,
+        summary: '{"text":"final reply"}',
+        success: true,
+        raw: { stepIndex: 1, success: true, toolOutput: { text: "final reply" }, durationMs: 1 },
+      },
+    ];
+
+    const resp = await engine.synthesize(obs, plan, makeContext());
+    expect(resp.answer).toBe("final reply");
+    expect(resp.outcome).toBe("answer");
+    expect(resp.strategy).toBe("plan-execute");
+    expect(resp.escalated).toBe(false);
+  });
+
+  it("synthesize() resolves to outcome none when the last step failed", async () => {
     const engine = new PlanExecuteEngine();
     const plan: Plan = {
       goal: "g",
@@ -528,19 +563,91 @@ describe("PlanExecuteEngine", () => {
         stepIndex: 0,
         summary: "first",
         success: true,
-        raw: { stepIndex: 0, success: true, durationMs: 1 },
+        raw: { stepIndex: 0, success: true, toolOutput: { text: "first" }, durationMs: 1 },
       },
       {
         stepIndex: 1,
-        summary: "fail",
+        summary: "[Error] fail",
         success: false,
-        raw: { stepIndex: 1, success: false, durationMs: 1 },
+        raw: { stepIndex: 1, success: false, errorMessage: "fail", durationMs: 1 },
       },
     ];
 
     const resp = await engine.synthesize(obs, plan, makeContext());
-    expect(resp.answer).toBe("first");
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
     expect(resp.strategy).toBe("plan-execute");
-    expect(resp.escalated).toBe(false);
+  });
+
+  it("synthesize() returns the send-message text even when it is not the last step", async () => {
+    const engine = new PlanExecuteEngine();
+    const plan: Plan = {
+      goal: "g",
+      steps: [{ index: 0, description: "s" }],
+      estimatedComplexity: "low",
+    };
+    const obs: Observation[] = [
+      {
+        stepIndex: 0,
+        summary: "sent",
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "send-message",
+          toolOutput: { success: true, data: { sent: true, message: "Booked for 2pm." } },
+          durationMs: 1,
+        },
+      },
+      {
+        stepIndex: 1,
+        summary: "noted",
+        success: true,
+        raw: {
+          stepIndex: 1,
+          success: true,
+          toolName: "log-note",
+          toolOutput: { success: true, data: { ok: true } },
+          durationMs: 1,
+        },
+      },
+    ];
+
+    const resp = await engine.synthesize(obs, plan, makeContext());
+    expect(resp.answer).toBe("Booked for 2pm.");
+    expect(resp.outcome).toBe("answer");
+  });
+});
+
+describe("PlanExecuteEngine — a reply that is not one readable action", () => {
+  const plan: Plan = {
+    goal: "g",
+    steps: [{ index: 0, description: "answer" }],
+    estimatedComplexity: "low",
+  };
+
+  it("step() runs the first JSON object when the model keeps writing after it", async () => {
+    const action = JSON.stringify({ thinking: "t", toolName: "search-faq", toolParams: { q: "hours" } });
+    const llm = new FakeLlmClient({ responses: [llmText(`${action}\n}\n${action}\n{"thinking": "t`)] });
+    const calls: string[] = [];
+    const result = await new PlanExecuteEngine().step(plan, 0, [], makeContext(llm), async (name) => {
+      calls.push(name);
+      return { items: [] };
+    });
+    expect(result.success).toBe(true);
+    expect(calls).toEqual(["search-faq"]);
+  });
+
+  it("step() fails when the JSON object has neither toolName nor text", async () => {
+    const llm = new FakeLlmClient({ responses: [llmJson({ thinking: "t", answer: "We open at 10am." })] });
+    const result = await new PlanExecuteEngine().step(plan, 0, [], makeContext(llm), async () => undefined);
+    expect(result.success).toBe(false);
+    expect(result.toolOutput).toBeUndefined();
+  });
+
+  it("step() fails when the reply is not JSON", async () => {
+    const llm = new FakeLlmClient({ responses: [llmText("We open at 10am.")] });
+    const result = await new PlanExecuteEngine().step(plan, 0, [], makeContext(llm), async () => undefined);
+    expect(result.success).toBe(false);
   });
 });

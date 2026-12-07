@@ -8,10 +8,13 @@ const logger = pino({ name: "agent-router" });
 // Types
 // ---------------------------------------------------------------------------
 
+/** Not an agent: the conversation goes to a person. */
+export const REQUEST_HUMAN = "request-human";
+
 export interface RouteRule {
   /** One or more intents that activate this route */
   intent: string | string[];
-  /** Registered surface agent name */
+  /** Registered surface agent name, or "request-human" to hand the conversation to a person */
   agent: string;
   /** What to do if the agent is not available */
   fallback: "request-human" | string;
@@ -24,7 +27,8 @@ export interface AgentRouterConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Default route table
+// Default route table — one rule per intent of the vocabulary
+// (src/agents/intents.ts). A test keeps the two lists in step.
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_ROUTE_RULES: RouteRule[] = [
@@ -43,6 +47,8 @@ export const DEFAULT_ROUTE_RULES: RouteRule[] = [
   },
   { intent: "scheduling_reschedule", agent: "scheduler", fallback: "request-human", priority: 10 },
   { intent: "question", agent: "scheduler", fallback: "request-human", priority: 5 },
+  // A complaint is for a person.
+  { intent: "complaint", agent: REQUEST_HUMAN, fallback: "request-human", priority: 5 },
   { intent: "unknown", agent: "scheduler", fallback: "request-human", priority: 1 },
 ];
 
@@ -66,6 +72,9 @@ export class AgentRouter {
     for (const rule of this.rules) {
       const intents = Array.isArray(rule.intent) ? rule.intent : [rule.intent];
       if (intents.includes(intent)) {
+        if (rule.agent === REQUEST_HUMAN) {
+          return REQUEST_HUMAN;
+        }
         if (agentRegistry.has(rule.agent)) {
           return rule.agent;
         }

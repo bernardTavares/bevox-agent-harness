@@ -100,10 +100,7 @@ describe('ReflexionWrapper', () => {
       { stepIndex: 0, success: true, toolOutput: 'recovered', durationMs: 1 }]
 
     });
-    const llm = new FakeLlmClient({
-      responses: [llmJson({ learnedContext: 'use param X' })]
-    });
-    const ctx = makeContext(llm);
+    const ctx = makeContext();
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 2 });
     const plan = await wrapper.plan('g', ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => undefined);
@@ -121,13 +118,7 @@ describe('ReflexionWrapper', () => {
       { stepIndex: 0, success: false, errorMessage: 'e3', durationMs: 1 }]
 
     });
-    const llm = new FakeLlmClient({
-      responses: [
-      llmJson({ learnedContext: 'try this' }),
-      llmJson({ learnedContext: 'try that' })]
-
-    });
-    const ctx = makeContext(llm);
+    const ctx = makeContext();
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 2 });
     const plan = await wrapper.plan('g', ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => undefined);
@@ -139,10 +130,7 @@ describe('ReflexionWrapper', () => {
 
   it('handles inner.step throwing as failure', async () => {
     const inner = makeStubEngine({ stepThrow: new Error('inner-blew-up') });
-    const llm = new FakeLlmClient({
-      responses: [llmJson({ learnedContext: 'guard for X' })]
-    });
-    const ctx = makeContext(llm);
+    const ctx = makeContext();
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 1 });
     const plan = await wrapper.plan('g', ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => undefined);
@@ -150,20 +138,21 @@ describe('ReflexionWrapper', () => {
     expect(result.errorMessage).toContain('Failed after 1 retries');
   });
 
-  it('uses fallback learnedContext when reflection LLM fails', async () => {
+  it('makes no LLM call of its own between attempts', async () => {
     const inner = makeStubEngine({
       stepResults: [
-      { stepIndex: 0, success: false, errorMessage: 'oops', durationMs: 1 },
+      { stepIndex: 0, success: false, errorMessage: 'oops', toolOutput: {}, durationMs: 1 },
       { stepIndex: 0, success: true, toolOutput: 'ok', durationMs: 1 }]
 
     });
-    const llm = new FakeLlmClient({ responses: [new Error('reflexion-llm-down')] });
+    const llm = new FakeLlmClient();
     const ctx = makeContext(llm);
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 1 });
     const plan = await wrapper.plan('g', ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => undefined);
     expect(result.success).toBe(true);
     expect(inner.stepCalls).toBe(2);
+    expect(llm.calls).toHaveLength(0);
   });
 
   it('synthesize() injects retriesUsed into inner response', async () => {
@@ -181,10 +170,7 @@ describe('ReflexionWrapper', () => {
         retriesUsed: 999 // should be overwritten
       }
     });
-    const llm = new FakeLlmClient({
-      responses: [llmJson({ learnedContext: 'note' })]
-    });
-    const ctx = makeContext(llm);
+    const ctx = makeContext();
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 2 });
     const plan = await wrapper.plan('g', ctx);
     await wrapper.step(plan, 0, [], ctx, async () => undefined);
@@ -193,7 +179,7 @@ describe('ReflexionWrapper', () => {
     expect(synth.retriesUsed).toBe(1);
   });
 
-  it('augments context with reflexionNotes across retries (no mutation of original)', async () => {
+  it('gives the retry the error of the failed step as a note (no mutation of original)', async () => {
     let observedNotes: string[] | undefined;
     const inner: ReasoningEngine = {
       strategy: 'react',
@@ -217,15 +203,12 @@ describe('ReflexionWrapper', () => {
         retriesUsed: 0
       })
     };
-    const llm = new FakeLlmClient({
-      responses: [llmJson({ learnedContext: 'fix-me-up' })]
-    });
-    const ctx = makeContext(llm);
+    const ctx = makeContext();
     const wrapper = new ReflexionWrapper({ inner, maxRetries: 2 });
     const plan = await wrapper.plan('g', ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => undefined);
     expect(result.success).toBe(true);
-    expect(observedNotes).toEqual(['fix-me-up']);
+    expect(observedNotes).toEqual(['Step 0 failed: first-try-fail']);
     // Original context must not be mutated
     expect((ctx as typeof ctx & {reflexionNotes?: string[];}).reflexionNotes).toBeUndefined();
   });
@@ -233,18 +216,9 @@ describe('ReflexionWrapper', () => {
   it("a-reasoning-01: retry through a REAL ReactEngine receives the reflexion note in its doctrine", async () => {
     const { ReactEngine } = await import("../../../src/reasoning/react.js");
     const inner = new ReactEngine();
-    // 1) ReAct step #1 fails (executeTool throws) → step result success=false,
-    //    toolOutput undefined.
-    // 2) ReflexionWrapper derives a learnedContext. NB: when the failed step's
-    //    `toolOutput` is undefined (the case for a thrown tool), the
-    //    `_evaluateFailure` micro-call never reaches its LLM `complete` (the
-    //    user-message builder short-circuits on the undefined output) and
-    //    returns the deterministic error-derived FALLBACK lesson
-    //    ("Step 0 failed: tool exploded"). That fallback IS a real reflexion
-    //    note — what matters for a-reasoning-01 is that it flows through
-    //    `augmentContext` into the RETRY's doctrine via the preamble, which is
-    //    exactly the wiring this case proves end-to-end on a real ReactEngine.
-    // 3) ReAct retry step succeeds (plain-text answer, no tool).
+    // ReAct step #1 fails (the tool throws). The wrapper turns the error into
+    // the note "Step 0 failed: tool exploded", which reaches the retry's
+    // doctrine. The retry answers in text, with no tool.
     const llm = new FakeLlmClient({
       responses: [
         llmJson({ thinking: "call tool", toolName: "boom", toolParams: {} }), // attempt 1 (tool throws)
@@ -261,12 +235,12 @@ describe('ReflexionWrapper', () => {
       return { ok: true };
     });
     expect(result.success).toBe(true);
-    // The retry ReAct call is the one whose `.system` is the ReAct prompt
-    // (contains "autonomous agent") — NOT the failure-analyst micro-call.
-    const reactCalls = llm.calls.filter((c) => c.system.includes("autonomous agent"));
+    // Two LLM calls only: the failed attempt and the retry.
+    expect(llm.calls).toHaveLength(2);
+    const reactCalls = llm.calls;
     const retryCall = reactCalls[reactCalls.length - 1];
-    // The retry doctrine carries the reflexion preamble + the derived lesson +
-    // the original base doctrine — i.e. the note reached the retry.
+    // The retry doctrine carries the reflexion preamble + the note + the
+    // original base doctrine.
     expect(retryCall.doctrine).toContain("Prior attempt(s) failed");
     expect(retryCall.doctrine).toContain("tool exploded");
     expect(retryCall.doctrine).toContain("BASE");
@@ -274,7 +248,7 @@ describe('ReflexionWrapper', () => {
     expect(reactCalls[0].doctrine).toBe("BASE");
   });
 
-  it("a-reasoning-01: success on first attempt → no _evaluateFailure micro-call", async () => {
+  it("a-reasoning-01: success on first attempt → a single LLM call", async () => {
     const { ReactEngine } = await import("../../../src/reasoning/react.js");
     const inner = new ReactEngine();
     const llm = new FakeLlmClient({
@@ -285,9 +259,6 @@ describe('ReflexionWrapper', () => {
     const plan = await wrapper.plan("g", ctx);
     const result = await wrapper.step(plan, 0, [], ctx, async () => ({ ok: true }));
     expect(result.success).toBe(true);
-    // Exactly one LLM call (the ReAct step). No failure-analyst micro-call,
-    // so no call carries a "failure analyst" system prompt.
-    expect(llm.calls.some((c) => c.system.includes("failure analyst"))).toBe(false);
     expect(llm.calls).toHaveLength(1);
   });
 });

@@ -11,6 +11,11 @@ const envSchema = z
     BEVOX_DB_URL: z.string().url().optional(),
     CALENDAR_SERVICE_URL: z.string().url(),
     OPENAI_API_KEY: z.string().optional(),
+    // Base URL of the OpenAI protocol used by the "openai" provider, for chat
+    // completions and for embeddings. Override to reach an OpenAI-compatible
+    // endpoint (OpenRouter, a proxy, a local stub). It applies to the whole
+    // process.
+    OPENAI_BASE_URL: z.string().url().default("https://api.openai.com/v1"),
     GEMINI_API_KEY: z.string().optional(),
     ANTHROPIC_API_KEY: z.string().optional(),
     // Plural variants — comma-separated lists, consumed by CredentialPool
@@ -37,7 +42,8 @@ const envSchema = z
     SKILLS_PATH: z.string().optional(),
     ALLOW_EXTERNAL_SKILLS: z.coerce.boolean().default(false),
     SKILLS_DISABLED: z.string().default(""),
-    // Phase 3 — rate limit defaults (per organizationId:toolName, sliding window).
+    // Phase 3 — rate limit defaults (sliding window). Per organizationId:toolName;
+    // request-human is counted per conversation of the organization.
     RATE_LIMIT_SEND_MESSAGE_PER_MINUTE: z.coerce.number().int().positive().default(20),
     RATE_LIMIT_CALENDAR_MUTATIONS_PER_MINUTE: z.coerce.number().int().positive().default(10),
     RATE_LIMIT_REQUEST_HUMAN_PER_HOUR: z.coerce.number().int().positive().default(5),

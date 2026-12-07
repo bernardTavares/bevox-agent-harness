@@ -3,7 +3,9 @@ import type { Pool } from "pg";
 import { z } from "zod";
 import { UnrecoverableError } from "bullmq";
 
+import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
+import { normalizeIntent } from "../agents/intents.js";
 import type {
   AgentStreamCallback,
   LlmClient,
@@ -16,7 +18,8 @@ import { StreamPublisher } from "./stream-publisher.js";
 import { AgentRegistry } from "../agents/registry.js";
 import type { AgentDefinition } from "../agents/types.js";
 import { getHarnessConfig } from "../config/harness-config.js";
-import { ExecutionAbortError } from "./errors.js";
+import { completeFromResponse } from "./complete-from-response.js";
+import { ExecutionAbortError, NoUsableAnswerError } from "./errors.js";
 import { createLogger } from "../config/logger.js";
 import { getDevEventBus, isDevModeEnabled } from "../dev/event-bus.js";
 import { updateStatus, sendComplete, buildCompletePayload } from "../integration/bevox-callback.js";
@@ -50,7 +53,12 @@ import { calculateCostCents } from "../observability/cost-calculator.js";
 import { SessionStore } from "../session/session-store.js";
 import { UnifiedToolRegistry } from "../tools/unified-registry.js";
 import type { ToolDefinition } from "../tools/types.js";
-import { extractProposal, MutationTool } from "../tools/_shared/mutation-tool.js";
+import {
+  extractProposal,
+  MutationTool,
+  withProposalKey,
+  type HoistedProposal,
+} from "../tools/_shared/mutation-tool.js";
 import { runWorkflow, resumeWorkflow, type RunWorkflowResult } from "../workflow/engine.js";
 import { WorkflowRegistry } from "../workflow/registry.js";
 import { WorkflowStateStore } from "../workflow/state-store.js";
@@ -122,7 +130,7 @@ export interface DispatchModelCArgs {
   agentContext: AgentExecutionContext;
   organizationId: string;
   contactKey: string;
-  messages: Array<{ role: string; content: string }>;
+  messages: ConversationTurn[];
   /** C.7: execution token needed by dispatchModelC to call sendComplete */
   executionToken: string;
   /**
@@ -391,17 +399,13 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
   );
   const permittedNamesMc = new Set(permittedTools.map((t) => t.name));
 
-  // Build user input from the inbound messages
-  const userMessages = messages
-    .filter((m) => m.role === "user")
-    .map((m) => m.content)
-    .join("\n");
-  const input = `User request:\n${userMessages}`;
+  // The conversation in order, then what is left to answer.
+  const input = renderConversation(messages);
 
   // §4.6: Model-C precisa do mesmo hoist de propostas que o caminho main.
   // Sem isto, uma mutation tool em draft mode roteada por Model-C perderia
   // sua proposta (nunca chegaria a /complete.proposals[]).
-  const mcProposals: Array<{ action: string; params: unknown }> = [];
+  const mcProposals: HoistedProposal[] = [];
 
   // Build executeTool (no devBus instrumentation needed in Model-C path)
   const executeTool: ToolExecutor = async (toolName, params, toolContext) => {
@@ -421,7 +425,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
     if (MUTATION_TOOL_NAMES.has(toolName)) {
       const proposal = extractProposal(result);
       if (proposal !== undefined) {
-        mcProposals.push(proposal);
+        mcProposals.push(withProposalKey(proposal, toolContext));
         logger.info(
           { executionId: agentContext.executionId, toolName, action: proposal.action },
           "EM-03 (Model-C): proposal captured (draft mode) — emitting in /complete.proposals[]",
@@ -514,17 +518,18 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
 
     agentResponseAnswer = agentResponse.answer;
 
-    // 5a. Send reply (ONCE — no double-respond).
+    // 5a. Send reply (ONCE — no double-respond). Same outcome rule as the
+    // main path: a run with nothing usable throws NoUsableAnswerError here,
+    // before any callback, and the caller's boundary emits /complete(failed).
+    const completion = completeFromResponse(agentResponse, {
+      sentiment: "neutral",
+      proposals: mcProposals,
+    });
     await sendComplete(
       executionId,
       executionToken,
-      buildCompletePayload({
-        responseText: agentResponse.answer,
-        sentiment: "neutral",
-        strategy: agentResponse.strategy,
-        proposals: mcProposals,
-      }),
-      completeKey(executionId, organizationId, "success"),
+      buildCompletePayload(completion.options),
+      completeKey(executionId, organizationId, completion.keyKind),
     );
 
     // C.8 — Mark the reply as sent AFTER confirmed sendComplete.
@@ -1183,7 +1188,7 @@ export function extractAnalyzerOutput(agentResult: { success: boolean; output: u
   }
   const out = agentResult.output as Record<string, unknown>;
   return {
-    intent: typeof out["intent"] === "string" ? out["intent"] : "unknown",
+    intent: normalizeIntent(out["intent"]),
     sentiment: typeof out["sentiment"] === "string" ? out["sentiment"] : "neutral",
     sentimentConfidence:
       typeof out["sentimentConfidence"] === "number" ? out["sentimentConfidence"] : 0.5,
@@ -1854,12 +1859,9 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // so the emitted ratio is informative, not exact, after turn 1.
         estimatedPromptTokens = enforced.finalTokens;
 
-        // 8. Build user input for surface agent
-        const userMessages = payload.messages
-          .filter((m) => m.role === "user")
-          .map((m) => m.content)
-          .join("\n");
-        const input = `User request:\n${userMessages}`;
+        // 8. Build the input for the surface agent: the conversation in
+        // order, then what is left to answer.
+        const input = renderConversation(payload.messages);
 
         // 9. Collect traces for callback
         const traces: Array<{ step: number; type: string; content: string; timestamp: string }> =
@@ -1888,7 +1890,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // empurra aqui; o `/complete` final (linha ~1370) serializa o
         // array como `proposals[]` (consumido pelo seam
         // `executeProposals()` do bevox-backend, ADR-007).
-        const proposalsAccumulator: Array<{ action: string; params: unknown }> = [];
+        const proposalsAccumulator: HoistedProposal[] = [];
         const executeTool: ToolExecutor = async (toolName, params, toolContext) => {
           const tool = toolRegistry.resolve(toolName);
           if (!tool) {
@@ -2001,7 +2003,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           const proposal =
             MUTATION_TOOL_NAMES.has(tool.name) ? extractProposal(result) : undefined;
           if (proposal !== undefined) {
-            proposalsAccumulator.push(proposal);
+            proposalsAccumulator.push(withProposalKey(proposal, toolContext));
             logger.info(
               { execution_id, toolName: tool.name, action: proposal.action },
               "EM-03: proposal captured (draft mode) — will be emitted in /complete.proposals[]",
@@ -2089,28 +2091,24 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           completion_tokens: usageAccumulator.completionTokens,
         };
 
-        // 13. Send completion callback
-        // EM-03 POC (issue #44): `proposalsAccumulator` é populado durante
-        // o surface loop quando tools de mutação retornam `data.proposal`
-        // (modos manual_assisted / copilot). `buildCompletePayload` omite
-        // o campo se o array estiver vazio (autonomous_supervised path
-        // permanece byte-idêntico ao V0).
+        // 13. Send completion callback. `completeFromResponse` decides what
+        // the run produced: an answer (with the proposals captured in draft
+        // modes, EM-03) or a human handoff. A run with nothing usable throws
+        // NoUsableAnswerError, so the boundary below emits the single
+        // terminal /complete(failed).
+        const completion = completeFromResponse(agentResponse, {
+          sentiment: analyzerOutput.sentiment,
+          usage: finalUsage,
+          proposals: proposalsAccumulator,
+        });
         await withSpan("execution.callback.complete", { "execution.id": execution_id }, async () =>
           sendComplete(
             execution_id,
             execution_token,
-            buildCompletePayload({
-              responseText: agentResponse.answer,
-              sentiment: analyzerOutput.sentiment,
-              strategy: agentResponse.strategy,
-              usage: finalUsage,
-              proposals: proposalsAccumulator,
-            }),
-            // §4.2b / C10: chave determinística por DESFECHO terminal. O helper
-            // `completeKey` (J8/J9 landed) encapsula a forma viva de
-            // deriveIdempotencyKey discriminada por `complete:<kind>` — um
-            // retry do MESMO desfecho dedup, `success` nunca colide com `failed`.
-            completeKey(execution_id, organizationId, "success"),
+            buildCompletePayload(completion.options),
+            // C10: key discriminated by terminal outcome (`success` |
+            // `request-human`); it never collides with `failed`.
+            completeKey(execution_id, organizationId, completion.keyKind),
           ),
         );
         // §4.2b: o backend já viu SUCCESS. Qualquer throw nos passos
@@ -2309,7 +2307,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         //     bate no SET NX ⇒ return silencioso (§4.10), defesa em profundidade.
         // Erro NÃO-abort (genuinamente transiente, ex.: backend unreachable):
         // limpa a dedup key e RETHROW ⇒ attempts:7 do producer ainda aplica.
-        if (abort) {
+        // NoUsableAnswerError is terminal for the same reason: the
+        // /complete(failed) above already told the backend, which hands the
+        // conversation to a human. A retry would only re-run the LLM.
+        if (abort || err instanceof NoUsableAnswerError) {
           return;
         }
 

@@ -137,7 +137,7 @@ export function createLLMGateway(
   let adapter: LLMGateway;
   switch (provider) {
     case "openai":
-      adapter = new OpenAIAdapter(model, pool, env.LLM_REQUEST_TIMEOUT_MS);
+      adapter = new OpenAIAdapter(model, pool, env.LLM_REQUEST_TIMEOUT_MS, env.OPENAI_BASE_URL);
       break;
     case "anthropic":
       adapter = new AnthropicAdapter(model, pool, env.LLM_REQUEST_TIMEOUT_MS);
@@ -147,7 +147,12 @@ export function createLLMGateway(
       break;
     default:
       logger.warn({ provider }, "Unknown LLM provider, falling back to OpenAI");
-      adapter = new OpenAIAdapter(env.DEFAULT_LLM_MODEL, pool, env.LLM_REQUEST_TIMEOUT_MS);
+      adapter = new OpenAIAdapter(
+        env.DEFAULT_LLM_MODEL,
+        pool,
+        env.LLM_REQUEST_TIMEOUT_MS,
+        env.OPENAI_BASE_URL,
+      );
   }
 
   // Composition order matters:

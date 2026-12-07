@@ -173,7 +173,7 @@ describe.skipIf(!RUN)("execution-handler (integration)", () => {
     const SP_UUID = "55555555-5555-5555-8555-555555555555";
     const fakeGateway = new FakeLLMGateway({
       defaultResponse: {
-        content: JSON.stringify({ output: "done", confidence: 0.9 }),
+        content: JSON.stringify({ thinking: "nothing to look up", text: "done" }),
         tool_calls: [],
         usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
         model: "fake",

@@ -5,6 +5,10 @@
  * by 1_000_000, then ceil to avoid undercounting fractional cents.
  *
  * Unknown models log once via the provided logger and report cost 0.
+ *
+ * An OpenAI-compatible router names a model "<vendor>/<model>" (for example
+ * "openai/gpt-4o-mini"). Such an id is priced by the model after the last
+ * slash, so the cost ceiling keeps working behind a router.
  */
 
 export interface ModelPricing {
@@ -27,6 +31,13 @@ export const PRICING_PER_1M_TOKENS_USD_CENTS: Readonly<Record<string, ModelPrici
 
 const warnedModels = new Set<string>();
 
+function pricingFor(model: string): ModelPricing | undefined {
+  return (
+    PRICING_PER_1M_TOKENS_USD_CENTS[model] ??
+    PRICING_PER_1M_TOKENS_USD_CENTS[model.slice(model.lastIndexOf("/") + 1)]
+  );
+}
+
 export interface CostLogger {
   warn(obj: object, msg: string): void;
 }
@@ -41,7 +52,7 @@ export function calculateCostCents(
   completionTokens: number,
   logger?: CostLogger,
 ): number {
-  const pricing = PRICING_PER_1M_TOKENS_USD_CENTS[model];
+  const pricing = pricingFor(model);
   if (!pricing) {
     if (logger && !warnedModels.has(model)) {
       warnedModels.add(model);

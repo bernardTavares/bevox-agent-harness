@@ -51,14 +51,29 @@ interface OpenAIResponse {
 // Adapter
 // ---------------------------------------------------------------------------
 
+/** Default base URL of the OpenAI chat-completions protocol. */
+export const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
+
 export class OpenAIAdapter implements LLMAdapter {
   readonly provider = "openai" as const;
+  /** `<baseUrl>/chat/completions`, with no trailing slash in the base. */
+  private readonly chatCompletionsUrl: string;
 
+  /**
+   * @param baseUrl Base URL of an endpoint that speaks the OpenAI
+   *   chat-completions protocol. Defaults to api.openai.com; the gateway
+   *   passes `OPENAI_BASE_URL`, which lets a deployment use an
+   *   OpenAI-compatible endpoint (OpenRouter, a proxy, a local stub) without
+   *   a new provider. The model id is sent as received.
+   */
   constructor(
     public readonly model: string,
     private readonly pool: CredentialPool,
     private readonly timeoutMs: number = 30_000,
-  ) {}
+    baseUrl: string = OPENAI_DEFAULT_BASE_URL,
+  ) {
+    this.chatCompletionsUrl = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  }
 
   supportsModel(model: string): boolean {
     return model.startsWith("gpt-") || model.startsWith("o1") || model.startsWith("o3");
@@ -104,7 +119,7 @@ export class OpenAIAdapter implements LLMAdapter {
     }
 
     try {
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      const res = await fetch(this.chatCompletionsUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -178,6 +193,7 @@ export class OpenAIAdapter implements LLMAdapter {
       model: this.model,
       pool: this.pool,
       timeoutMs: this.timeoutMs,
+      endpoint: this.chatCompletionsUrl,
     });
   }
 }

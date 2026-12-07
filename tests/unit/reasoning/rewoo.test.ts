@@ -156,17 +156,52 @@ describe('ReWOOEngine', () => {
     expect(await engine.shouldContinue([], plan, makeContext())).toBe(true);
   });
 
-  it('synthesize() returns last successful summary with rewoo strategy', async () => {
+  it("synthesize() returns the final text of the last step with rewoo strategy", async () => {
     const engine = new ReWOOEngine();
-    const plan: Plan = { goal: 'g', steps: [], estimatedComplexity: 'low' };
+    const plan: Plan = { goal: "g", steps: [], estimatedComplexity: "low" };
     const obs: Observation[] = [
-    { stepIndex: 0, summary: 'a', success: true, raw: { stepIndex: 0, success: true, durationMs: 1 } },
-    { stepIndex: 1, summary: 'b', success: true, raw: { stepIndex: 1, success: true, durationMs: 1 } }];
+      {
+        stepIndex: 0,
+        summary: '{"text":"a"}',
+        success: true,
+        raw: { stepIndex: 0, success: true, toolOutput: { text: "a" }, durationMs: 1 },
+      },
+      {
+        stepIndex: 1,
+        summary: '{"text":"b"}',
+        success: true,
+        raw: { stepIndex: 1, success: true, toolOutput: { text: "b" }, durationMs: 1 },
+      },
+    ];
 
     const resp = await engine.synthesize(obs, plan, makeContext());
-    expect(resp.strategy).toBe('rewoo');
-    expect(resp.answer).toBe('b');
+    expect(resp.strategy).toBe("rewoo");
+    expect(resp.answer).toBe("b");
+    expect(resp.outcome).toBe("answer");
     expect(resp.totalSteps).toBe(2);
+  });
+
+  it("synthesize() resolves to outcome none when the run ends on raw tool output", async () => {
+    const engine = new ReWOOEngine();
+    const plan: Plan = { goal: "g", steps: [], estimatedComplexity: "low" };
+    const obs: Observation[] = [
+      {
+        stepIndex: 0,
+        summary: '{"success":true,"data":{"slots":[]}}',
+        success: true,
+        raw: {
+          stepIndex: 0,
+          success: true,
+          toolName: "check-availability",
+          toolOutput: { success: true, data: { slots: [] } },
+          durationMs: 1,
+        },
+      },
+    ];
+
+    const resp = await engine.synthesize(obs, plan, makeContext());
+    expect(resp.answer).toBe("");
+    expect(resp.outcome).toBe("none");
   });
 
   it('executeWaves() runs independent steps in parallel waves and respects dependencies', async () => {
@@ -243,5 +278,38 @@ describe('ReWOOEngine', () => {
     const observations = await engine.executeWaves(plan, [], ctx, async () => ({ sent: true }));
     expect(observations).toHaveLength(1);
     expect(observations[0].stopSignal).toBe(true);
+  });
+});
+
+describe("ReWOOEngine — a reply that is not one readable action", () => {
+  const plan: Plan = {
+    goal: "g",
+    steps: [{ index: 0, description: "answer", dependsOn: [] }],
+    estimatedComplexity: "low",
+  };
+
+  it("step() runs the first JSON object when the model keeps writing after it", async () => {
+    const action = JSON.stringify({ thinking: "t", toolName: "search-faq", toolParams: { q: "hours" } });
+    const llm = new FakeLlmClient({ responses: [llmText(`${action}\n}\n${action}\n{"thinking": "t`)] });
+    const calls: string[] = [];
+    const result = await new ReWOOEngine().step(plan, 0, [], makeContext(llm), async (name) => {
+      calls.push(name);
+      return { items: [] };
+    });
+    expect(result.success).toBe(true);
+    expect(calls).toEqual(["search-faq"]);
+  });
+
+  it("step() fails when the JSON object has neither toolName nor text", async () => {
+    const llm = new FakeLlmClient({ responses: [llmJson({ thinking: "t", answer: "We open at 10am." })] });
+    const result = await new ReWOOEngine().step(plan, 0, [], makeContext(llm), async () => undefined);
+    expect(result.success).toBe(false);
+    expect(result.toolOutput).toBeUndefined();
+  });
+
+  it("step() fails when the reply is not JSON", async () => {
+    const llm = new FakeLlmClient({ responses: [llmText("We open at 10am.")] });
+    const result = await new ReWOOEngine().step(plan, 0, [], makeContext(llm), async () => undefined);
+    expect(result.success).toBe(false);
   });
 });

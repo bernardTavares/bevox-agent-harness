@@ -90,17 +90,23 @@ export function getRateLimiter(): RateLimiter | null {
  * Enforces a rate limit at the tool execution boundary. Throws RateLimitError
  * if the limit is exceeded. No-ops when no limiter is wired (tests / unit
  * runs without Redis).
+ *
+ * The count is per organization and tool. `scope` narrows it further, to one
+ * conversation for example; it becomes part of the Redis key, so it must not
+ * carry personal data.
  */
 export async function enforceRateLimit(
   organizationId: string,
   toolName: string,
   limit: number,
   windowMs: number,
+  scope?: string,
 ): Promise<void> {
   const limiter = _instance;
   if (!limiter) return;
+  const key = `${organizationId}:${toolName}`;
   const result = await limiter.check({
-    key: `${organizationId}:${toolName}`,
+    key: scope ? `${key}:${scope}` : key,
     limit,
     windowMs,
   });

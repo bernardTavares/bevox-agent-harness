@@ -101,7 +101,13 @@ export function createLLMEmbedder(opts: { model?: string } = {}): LLMEmbedder {
 
   switch (provider) {
     case "openai":
-      return new OpenAIEmbedAdapter(model, dim, pool, env.LLM_REQUEST_TIMEOUT_MS);
+      return new OpenAIEmbedAdapter(
+        model,
+        dim,
+        pool,
+        env.LLM_REQUEST_TIMEOUT_MS,
+        env.OPENAI_BASE_URL,
+      );
     case "gemini":
       return new GeminiEmbedAdapter(model, dim, pool, env.LLM_REQUEST_TIMEOUT_MS);
     case "anthropic":

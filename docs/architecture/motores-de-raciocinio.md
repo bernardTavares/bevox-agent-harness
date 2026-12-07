@@ -148,7 +148,7 @@ export interface AgentResponse {
 | `ReactEngine` | Agente conversacional com acesso a tools, fluxo imprevisível | Flexível, o LLM decide o próximo passo a cada iteração | Sem plano upfront, pode andar em círculos, custo por iteração |
 | `PlanExecuteEngine` | Tarefas complexas com sequência bem definida de etapas | Plano visível, suporte a re-planejamento dinâmico | Execução sequencial, micro-chamada de LLM por observação |
 | `ReWOOEngine` | Tarefas com muitas etapas independentes paralelizáveis | Execução paralela em waves, reduz latência total | Complexidade de dependências, risco de ciclos, experimental |
-| `ReflexionWrapper` | Qualquer cenário em que erros transitórios são esperados | Retry automático com aprendizado, transparente para o caller | Até 2 micro-chamadas extras por falha, aumenta latência em casos de erro |
+| `ReflexionWrapper` | Qualquer cenário em que erros transitórios são esperados | Retry automático que leva o erro como nota, transparente para o caller | Até 2 tentativas extras do passo por falha, aumenta latência em casos de erro |
 
 ---
 
@@ -217,12 +217,23 @@ Implementa o padrão clássico ReAct (Reasoning + Acting): a cada iteração o L
 
 1. Uma stop-tool (`send-message`, `request-human`) foi chamada (`stopSignal = true`).
 2. `observations.length >= maxSteps` (padrão: 10).
-3. O LLM retornou resposta em texto (sem `toolName`) — resposta final implícita.
+3. O LLM retornou a resposta final (objeto com `text`, sem `toolName`).
 
 **Configuração (`ReactEngineConfig`):**
 
 - `maxSteps` — padrão: `10`.
 - `stopTools` — padrão: `['send-message', 'request-human']`.
+
+---
+
+### Leitura da resposta de um passo (`src/reasoning/step-action.ts`)
+
+ReAct, Plan-and-Execute e ReWOO pedem ao modelo, a cada passo, um objeto JSON em um de dois formatos: chamada de tool (`toolName`, `toolParams`) ou resposta final (`text`). Os três leem a resposta com `parseStepAction`:
+
+- Vale o primeiro objeto JSON completo. O que o modelo escreveu depois dele é ignorado, assim como cerca de markdown e texto antes do objeto.
+- Sem objeto completo (uma resposta cortada pelo limite de saída ou escrita em prosa, por exemplo), ou com um objeto que não é nenhum dos dois formatos, o passo falha. O texto cru nunca vira resposta ao cliente.
+
+Um passo que falha segue o caminho de qualquer falha: nova tentativa pelo `ReflexionWrapper`, quando o agente o configura, e depois execução `failed`.
 
 ---
 
@@ -328,7 +339,7 @@ Se um ciclo for detectado (em `validateNoCycles` via DFS ou durante `buildWaves`
 
 ### ReflexionWrapper (`src/reasoning/reflexion.ts`)
 
-Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de `plan`, `observe` ou `shouldContinue` — apenas intercepta `step` para adicionar retry com auto-reflexão em caso de falha.
+Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de `plan`, `observe` ou `shouldContinue` — apenas intercepta `step` para tentar de novo em caso de falha, levando o erro do passo como nota. O wrapper não faz chamada própria ao LLM; a nota chega ao modelo pelo engine interno (hoje só o `ReactEngine` a lê).
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -342,11 +353,11 @@ Decorador que envolve qualquer `ReasoningEngine`. Não altera o comportamento de
 │             └── falha ──► loop até maxRetries:           │
 │                   │                                      │
 │                   ▼                                      │
-│          _evaluateFailure() (micro-LLM)                  │
-│          ──► { learnedContext: "..." }                   │
+│          failureNote()                                   │
+│          ──► "Step N failed: <erro do passo>"            │
 │                   │                                      │
 │          augmentContext()                                │
-│          ──► context.reflexionNotes.push(learnedContext) │
+│          ──► context.reflexionNotes + nota               │
 │                   │                                      │
 │          inner.step() com contexto enriquecido           │
 │                   │                                      │

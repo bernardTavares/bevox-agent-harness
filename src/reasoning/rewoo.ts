@@ -11,6 +11,9 @@ import type {
   ToolExecutor,
   TraceCallback,
 } from "./engine.js";
+import { resolveFinalAnswer, toAgentResponse } from "./final-answer.js";
+import { parseStepAction } from "./step-action.js";
+import { describeTools } from "./tool-prompt.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -134,7 +137,7 @@ Return ONLY the JSON. No markdown.`;
     }
 
     const model = context.accountConfig?.llmModel ?? "gpt-4o-mini";
-    const toolsDescription = tools.map((t) => `- ${t.name}: ${t.description}`).join("\n");
+    const toolsDescription = describeTools(tools);
 
     const systemPrompt = `You are executing a step in a parallel plan.
 Goal: ${plan.goal}
@@ -168,17 +171,15 @@ Return ONLY the JSON.`;
         doctrine: context.systemPrompt,
       });
 
-      const parsed = JSON.parse(response.content) as Record<string, unknown>;
-      thinkingTrace = typeof parsed["thinking"] === "string" ? parsed["thinking"] : undefined;
+      const action = parseStepAction(response.content);
+      thinkingTrace = action.thinking;
 
-      if (typeof parsed["toolName"] === "string") {
-        toolName = parsed["toolName"];
-        toolParams = parsed["toolParams"] ?? {};
+      if (action.kind === "tool") {
+        toolName = action.toolName;
+        toolParams = action.toolParams;
         toolOutput = await executeTool(toolName, toolParams, context);
       } else {
-        toolOutput = {
-          text: typeof parsed["text"] === "string" ? parsed["text"] : response.content,
-        };
+        toolOutput = { text: action.text };
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);
@@ -256,17 +257,10 @@ Return ONLY the JSON.`;
     _plan: Plan,
     _context: AgentExecutionContext,
   ): Promise<AgentResponse> {
-    const lastSuccessful = [...observations].reverse().find((o) => o.success);
-    const answer = lastSuccessful?.summary ?? observations[observations.length - 1]?.summary ?? "";
-
-    return {
-      answer,
-      observations,
-      totalSteps: observations.length,
+    return toAgentResponse(resolveFinalAnswer(observations), observations, {
       strategy: "rewoo",
       escalated: false,
-      retriesUsed: 0,
-    };
+    });
   }
 
   // -------------------------------------------------------------------------

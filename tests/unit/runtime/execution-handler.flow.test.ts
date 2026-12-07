@@ -78,6 +78,8 @@ import { createAgentRouter } from "../../../src/runtime/agent-router.js";
 import { BaseAgent } from "../../../src/agents/base-agent.js";
 import type { AgentDefinition, AgentResult } from "../../../src/agents/types.js";
 import type { AgentExecutionContext } from "../../../src/agents/execution-context.js";
+import { ReactEngine } from "../../../src/reasoning/react.js";
+import { ReflexionWrapper } from "../../../src/reasoning/reflexion.js";
 
 // ---------------------------------------------------------------------------
 // Test agent implementations — simple stubs registered into fresh registries
@@ -275,6 +277,163 @@ describe("handleExecution", () => {
     };
     expect(completePayload.sentiment).toBe("positive");
     expect(completePayload.response_text).toBeDefined();
+  });
+
+  it("gives the surface agent the conversation in order and what is left to answer", async () => {
+    const goals: string[] = [];
+    routerMock.strategyRouter.build.mockImplementation(() => ({
+      strategy: "direct" as const,
+      async plan(input: string) {
+        goals.push(input);
+        return { goal: input, steps: [], estimatedComplexity: "low" as const };
+      },
+      async step() {
+        return { stepIndex: 0, success: true, durationMs: 1 };
+      },
+      async observe(stepResult: { stepIndex: number; success: boolean; durationMs: number }) {
+        return { stepIndex: 0, summary: "ok", success: true, raw: stepResult, stopSignal: true };
+      },
+      async shouldContinue() {
+        return false;
+      },
+      async synthesize() {
+        return {
+          answer: "done",
+          observations: [],
+          totalSteps: 1,
+          strategy: "direct" as const,
+          escalated: false,
+          retriesUsed: 0,
+        };
+      },
+    }));
+    agentRegistry.register(new StubMessageAnalyzer());
+    agentRegistry.register(new StubSurfaceAgent());
+
+    await handleExecution(
+      basePayload({
+        messages: [
+          { role: "user", content: "Quero falar com um atendente humano, por favor." },
+          {
+            role: "system",
+            content: "The AI assistant handed the conversation to the human team.",
+          },
+          { role: "user", content: "Alguém aí?" },
+          {
+            role: "system",
+            content: "The human team returned the conversation to the AI assistant.",
+          },
+          { role: "user", content: "Voltei. Vocês abrem aos sábados?" },
+        ],
+      }),
+      ctx(),
+    );
+
+    expect(goals).toEqual([
+      [
+        "Conversation so far, oldest first. These messages are context: they were already handled.",
+        "- customer: Quero falar com um atendente humano, por favor.",
+        "- event: The AI assistant handed the conversation to the human team.",
+        "- customer: Alguém aí?",
+        "- event: The human team returned the conversation to the AI assistant.",
+        "",
+        "New customer message to answer now:",
+        "- customer: Voltei. Vocês abrem aos sábados?",
+      ].join("\n"),
+    ]);
+  });
+
+  describe("a reply of the model that is not one readable action", () => {
+    const ANSWER = JSON.stringify({ thinking: "opening hours", text: "We open on Saturdays." });
+    const CUT = '{"thinking":"opening hours","text":"We open on Sat';
+
+    function llmReply(content: string) {
+      return {
+        content,
+        tool_calls: [],
+        usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 },
+        model: "fake-model",
+        provider: "fake",
+        latency_ms: 1,
+      };
+    }
+
+    // The engine the router builds for the scheduler: ReAct wrapped by Reflexion.
+    function runWithReplies(replies: string[], fallback: string) {
+      const llm = new FakeLLMGateway({
+        responses: replies.map(llmReply),
+        defaultResponse: llmReply(fallback),
+      });
+      gatewayMock.createLLMGateway.mockReturnValue(llm);
+      routerMock.strategyRouter.build.mockImplementation(
+        () => new ReflexionWrapper({ inner: new ReactEngine() }),
+      );
+      agentRegistry.register(new StubMessageAnalyzer());
+      agentRegistry.register(new StubSurfaceAgent());
+      return { llm, run: handleExecution(basePayload(), ctx()) };
+    }
+
+    function completed() {
+      expect(callbackMock.sendComplete).toHaveBeenCalledOnce();
+      return callbackMock.sendComplete.mock.calls[0]?.[2] as {
+        response_text: string;
+        strategy: string;
+      };
+    }
+
+    it("delivers the first JSON object when the model keeps writing after it", async () => {
+      const { run } = runWithReplies([`${ANSWER}\n}\n${ANSWER}\n{"thinking":"opening`], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+    });
+
+    it("asks again, saying why, when the reply was cut, and delivers the second reply", async () => {
+      const { llm, run } = runWithReplies([CUT, ANSWER], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+      expect(llm.calls).toHaveLength(2);
+      expect(JSON.stringify(llm.calls[0])).not.toContain("not one complete JSON object");
+      expect(JSON.stringify(llm.calls[1])).toContain("not one complete JSON object");
+    });
+
+    const PROSE = "I will look up the opening hours with the search tool.";
+
+    it("asks again when the model answers in prose, and delivers the JSON reply", async () => {
+      const { llm, run } = runWithReplies([PROSE, ANSWER], ANSWER);
+      await run;
+
+      expect(completed()).toMatchObject({
+        response_text: "We open on Saturdays.",
+        strategy: "react",
+      });
+      expect(llm.calls).toHaveLength(2);
+      expect(JSON.stringify(llm.calls[1])).toContain("not one complete JSON object");
+    });
+
+    it("fails the run, with no text for the customer, when the model only answers in prose", async () => {
+      const { llm, run } = runWithReplies([], PROSE);
+      await run;
+
+      expect(completed()).toMatchObject({ response_text: "", strategy: "failed" });
+      expect(llm.calls).toHaveLength(3);
+    });
+
+    it("fails the run, with no text for the customer, when no reply can be read", async () => {
+      const { llm, run } = runWithReplies([], CUT);
+      await run;
+
+      expect(completed()).toMatchObject({ response_text: "", strategy: "failed" });
+      // First attempt and the two retries of the wrapper.
+      expect(llm.calls).toHaveLength(3);
+    });
   });
 
   it("sends a failure complete callback when updateStatus throws (error boundary)", async () => {

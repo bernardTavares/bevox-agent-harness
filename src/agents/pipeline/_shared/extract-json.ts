@@ -2,7 +2,9 @@
  * Robust JSON extraction for pipeline-agent LLM output (finding a-agents-03).
  *
  * Pipeline agents (MessageAnalyzer, MemoryExtractor) ask the model for a single
- * JSON object. In practice providers do not always honour "JSON only":
+ * JSON object, and so does each step of the reasoning engines
+ * (`src/reasoning/step-action.ts`). In practice providers do not always honour
+ * "JSON only":
  *   - some wrap the object in a ```json ... ``` (or bare ```) markdown fence,
  *   - some prepend a courtesy sentence ("Sure! Here is ..."),
  *   - some append trailing prose after the object.

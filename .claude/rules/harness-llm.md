@@ -13,6 +13,20 @@ priority: 2
 - **Gemini** — secundário; failover
 - **Anthropic Claude** — pós-V1 (avaliação)
 
+## Endpoint OpenAI-compatível
+
+`OPENAI_BASE_URL` (default `https://api.openai.com/v1`) troca a URL base do
+adaptador `openai`. Serve para apontar o provedor `openai` a um endpoint que
+fala o mesmo protocolo (OpenRouter, um proxy, um stub local em testes). Não é
+um provedor novo: vale para o processo inteiro, usa `OPENAI_API_KEY` e manda o
+id do modelo como veio (com OpenRouter, `default_model` =
+`openai/<id do modelo no OpenRouter>`, por exemplo `openai/openai/gpt-4o-mini`).
+
+Vale também para embeddings (`<base>/embeddings`): a chave do provedor
+`openai` só é enviada para a URL base configurada. O custo de um id com
+prefixo de fornecedor (`openai/gpt-4o-mini`) é calculado pelo modelo depois
+da última barra.
+
 ## Adapter pattern
 
 Não chamar SDK do provider direto em `reasoning/` ou `runtime/`. Sempre via
