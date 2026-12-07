@@ -6,6 +6,7 @@ import { UnrecoverableError } from "bullmq";
 import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
+import { readAgentProfiles } from "../agents/profile/schema.js";
 import type { AgentStreamCallback } from "../agents/execution-context.js";
 import { getEnv } from "../config/env.js";
 import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
@@ -639,7 +640,14 @@ const executionPayloadSchema = z
         const model = cfg["default_model"];
         if (model === undefined) return true;
         return typeof model === "string" && isValidModelString(model);
-      }, "default_model must match charset/length/allowlist policy"),
+      }, "default_model must match charset/length/allowlist policy")
+      // Agent profiles (contract 1.1.0). A set the contract rejects makes the
+      // whole dispatch unprocessable: no profile is run on a guess.
+      .superRefine((cfg, ctx) => {
+        for (const issue of readAgentProfiles(cfg).issues) {
+          ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
+        }
+      }),
     // PERM-05 (auditoria 2026-06-02, runtime-gap §PERM-05): per-execution
     // tool allowlist sent by bevox-backend Layer-2 policy. When non-empty,
     // any tool NOT in this list is denied at execution time via the derived

@@ -338,3 +338,44 @@ describe("contract: agent profiles (AgentConfig.agents / AgentConfig.routing, 1.
     expect(routing?.additionalProperties).toEqual({ type: "string" });
   });
 });
+
+describe("contract: a dispatch with agent profiles", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        reasoning: { default: "react" },
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+
+  function dispatchWith(agentConfig: Record<string, unknown>) {
+    const base = backendDispatchPayload();
+    return { ...base, agent_config: { ...base.agent_config, ...agentConfig } };
+  }
+
+  it("accepts a dispatch that carries valid profiles and keeps them as sent", () => {
+    const parsed = parseExecutionPayload(dispatchWith(PROFILES));
+    expect(parsed.agent_config?.["agents"]).toEqual(PROFILES.agents);
+    expect(parsed.agent_config?.["routing"]).toEqual(PROFILES.routing);
+  });
+
+  it("still accepts a dispatch with no profiles", () => {
+    expect(() => parseExecutionPayload(backendDispatchPayload())).not.toThrow();
+  });
+
+  it("refuses a routing table that points to a profile that was not sent", () => {
+    expect(() =>
+      parseExecutionPayload(dispatchWith({ ...PROFILES, routing: { default: "seller" } })),
+    ).toThrow(/destination must be \\"human\\" or the name of a profile in agents/);
+  });
+
+  it("refuses agents without routing", () => {
+    expect(() => parseExecutionPayload(dispatchWith({ agents: PROFILES.agents }))).toThrow(
+      /agents was sent without routing/,
+    );
+  });
+});
