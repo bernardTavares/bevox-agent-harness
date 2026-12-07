@@ -49,6 +49,16 @@ Conforme ADR-006 + ADR-001 + ADR-003.
   loop aborta com `ExecutionAbortError("cost_ceiling")` → `/complete` com
   `strategy:"aborted_cost"`. Opcional → minor change (regra "Ao adicionar
   campo novo"). Best-effort em streaming (usage não somado — gap conhecido).
+- `agent_config.agents` e `agent_config.routing` (contrato 1.1.0): perfis de
+  agente da organização e o destino de cada intenção, sempre enviados juntos.
+  `agents` é um mapa de 1 a 8 perfis (prompt, modelo, motor, ferramentas
+  permitidas e regra de consulta à base); `routing` aponta cada intenção, ou
+  `default`, para o nome de um perfil ou para `human`. Validados por
+  `src/agents/profile/schema.ts`; conjunto inválido torna o despacho
+  improcessável. Ausentes, a execução usa o agente registrado e o roteamento
+  global. Opcional → minor change. Esquema completo: `AgentProfile` e
+  `AgentRouting` em `openapi/agent-harness-v1.yaml`; comportamento em
+  `docs/architecture/agentes-e-registro.md`.
 
 ## Validação
 

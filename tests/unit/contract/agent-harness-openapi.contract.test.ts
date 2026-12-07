@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { INTENTS } from "../../../src/agents/intents.js";
 import {
   buildCompletePayload,
   sendComplete,
@@ -271,5 +272,110 @@ describe("contract: /complete payload (components.schemas.CompletePayload)", () 
       handoffReason: "x".repeat(max + 50),
     });
     expect(payload.handoff_reason).toHaveLength(max);
+  });
+});
+
+describe("contract: agent profiles (AgentConfig.agents / AgentConfig.routing, 1.1.0)", () => {
+  // The profile schemas use keywords the local `Schema` type does not list.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Loose = Record<string, any>;
+  const schemas = spec.components.schemas as unknown as Record<string, Loose>;
+
+  it("the contract is at version 1.1.0", () => {
+    expect((spec as unknown as { info: { version: string } }).info.version).toBe("1.1.0");
+  });
+
+  it("Intent lists the closed vocabulary of the harness, in the same order", () => {
+    expect(schemas["Intent"]?.enum).toEqual([...INTENTS]);
+  });
+
+  it("AgentConfig declares agents and routing, both optional", () => {
+    const cfg = schemas["AgentConfig"];
+    expect(cfg?.properties?.agents?.minProperties).toBe(1);
+    expect(cfg?.properties?.agents?.maxProperties).toBe(8);
+    expect(cfg?.properties?.agents?.additionalProperties).toEqual({
+      $ref: "#/components/schemas/AgentProfile",
+    });
+    expect(cfg?.properties?.routing).toEqual({ $ref: "#/components/schemas/AgentRouting" });
+    expect(cfg?.required ?? []).not.toContain("agents");
+    expect(cfg?.required ?? []).not.toContain("routing");
+  });
+
+  it("AgentProfile requires system_prompt and tools and forbids unknown keys", () => {
+    const profile = schemas["AgentProfile"];
+    expect(profile?.required).toEqual(["system_prompt", "tools"]);
+    expect(profile?.additionalProperties).toBe(false);
+    expect(profile?.properties?.system_prompt?.maxLength).toBe(20000);
+    expect(profile?.properties?.tools?.maxItems).toBe(50);
+  });
+
+  it("AgentProfile lists the reasoning and knowledge values the harness accepts", () => {
+    const { reasoning, knowledge } = schemas["AgentProfile"]?.properties ?? {};
+    expect(reasoning?.properties?.default?.enum).toEqual([
+      "react",
+      "direct",
+      "plan-execute",
+      "rewoo",
+    ]);
+    expect(reasoning?.properties?.escalation?.properties?.escalate_to?.enum).toEqual([
+      "plan-execute",
+      "rewoo",
+    ]);
+    expect(reasoning?.properties?.escalation?.properties?.on_failure?.enum).toEqual([
+      "reflexion",
+      "abort",
+    ]);
+    expect(knowledge?.properties?.mode?.enum).toEqual(["tool", "auto"]);
+    expect(knowledge?.properties?.on_no_match?.enum).toEqual(["answer", "handoff"]);
+    expect(knowledge?.properties?.intents?.items).toEqual({ $ref: "#/components/schemas/Intent" });
+    expect(knowledge?.properties?.top_k).toMatchObject({ minimum: 1, maximum: 20 });
+    expect(knowledge?.properties?.max_tokens).toMatchObject({ minimum: 100, maximum: 4000 });
+  });
+
+  it("AgentRouting requires default and maps each key to a string", () => {
+    const routing = schemas["AgentRouting"];
+    expect(routing?.required).toEqual(["default"]);
+    expect(routing?.additionalProperties).toEqual({ type: "string" });
+  });
+});
+
+describe("contract: a dispatch with agent profiles", () => {
+  const PROFILES = {
+    agents: {
+      attendant: {
+        system_prompt: "You are the assistant.",
+        reasoning: { default: "react" },
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+
+  function dispatchWith(agentConfig: Record<string, unknown>) {
+    const base = backendDispatchPayload();
+    return { ...base, agent_config: { ...base.agent_config, ...agentConfig } };
+  }
+
+  it("accepts a dispatch that carries valid profiles and keeps them as sent", () => {
+    const parsed = parseExecutionPayload(dispatchWith(PROFILES));
+    expect(parsed.agent_config?.["agents"]).toEqual(PROFILES.agents);
+    expect(parsed.agent_config?.["routing"]).toEqual(PROFILES.routing);
+  });
+
+  it("still accepts a dispatch with no profiles", () => {
+    expect(() => parseExecutionPayload(backendDispatchPayload())).not.toThrow();
+  });
+
+  it("refuses a routing table that points to a profile that was not sent", () => {
+    expect(() =>
+      parseExecutionPayload(dispatchWith({ ...PROFILES, routing: { default: "seller" } })),
+    ).toThrow(/destination must be \\"human\\" or the name of a profile in agents/);
+  });
+
+  it("refuses agents without routing", () => {
+    expect(() => parseExecutionPayload(dispatchWith({ agents: PROFILES.agents }))).toThrow(
+      /agents was sent without routing/,
+    );
   });
 });
