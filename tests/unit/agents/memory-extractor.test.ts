@@ -215,4 +215,20 @@ describe('MemoryExtractorAgent', () => {
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/llm bad/);
   });
+
+  it('declares the extract role on its LLM call', async () => {
+    const llm = new FakeLlmClient({
+      responses: [
+        {
+          content: JSON.stringify({ nothingFound: true, extracted: [] }),
+          model: 'fake-model',
+          promptTokens: 1,
+          completionTokens: 1
+        }
+      ]
+    });
+    await agent.execute(makeContext({ llmClient: llm }));
+    expect(llm.calls).toHaveLength(1);
+    expect(llm.calls[0]!.role).toBe('extract');
+  });
 });

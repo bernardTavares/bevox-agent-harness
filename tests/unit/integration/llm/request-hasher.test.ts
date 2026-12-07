@@ -85,3 +85,21 @@ describe("request-hasher", () => {
     expect(a).toBe(b);
   });
 });
+
+describe("hashRequest — reasoning effort", () => {
+  const messages = [{ role: "user" as const, content: "x" }];
+
+  it("does not change the hash of a request with no effort", () => {
+    expect(hashRequest({ messages, reasoningEffort: undefined }, "m")).toBe(
+      hashRequest({ messages }, "m"),
+    );
+  });
+
+  it("gives a different hash per effort", () => {
+    const plain = hashRequest({ messages }, "m");
+    const low = hashRequest({ messages, reasoningEffort: "low" }, "m");
+    const high = hashRequest({ messages, reasoningEffort: "high" }, "m");
+    expect(low).not.toBe(plain);
+    expect(high).not.toBe(low);
+  });
+});

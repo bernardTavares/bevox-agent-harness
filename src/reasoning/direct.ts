@@ -90,6 +90,7 @@ export class DirectEngine implements ReasoningEngine {
     try {
       const response = await context.llmClient.complete({
         model,
+        role: "reason",
         system: this.config.systemPrompt,
         user: plan.goal,
         responseFormat: { type: "json_object" },

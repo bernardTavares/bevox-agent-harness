@@ -27,6 +27,38 @@ Vale também para embeddings (`<base>/embeddings`): a chave do provedor
 prefixo de fornecedor (`openai/gpt-4o-mini`) é calculado pelo modelo depois
 da última barra.
 
+## Roteamento de modelos por papel
+
+Cada chamada ao LLM declara um papel (`role` no pedido à ponte):
+
+| Papel | Quem chama |
+|---|---|
+| `classify` | MessageAnalyzer |
+| `extract` | MemoryExtractor |
+| `reason` | passo do ReAct; chamada única do Direct |
+| `plan` | plano e replanejamento do Plan-and-Execute; plano do ReWOO |
+| `execute` | passo do Plan-and-Execute e do ReWOO |
+| `evaluate` | nota de divergência do Plan-and-Execute |
+
+`LLM_MODEL_ROUTING` é um JSON por papel, mais um `default` opcional. Cada rota
+pode definir `model`, `reasoning_effort` e `max_tokens`. Papel sem rota usa o
+`default_model` da organização. `default` vale para toda chamada e não aceita
+`model`. O `model` de uma rota leva o prefixo do provedor (`openai/...`): sem
+prefixo o gateway cairia no modelo padrão, então o valor é recusado.
+`max_tokens` da rota substitui o limite fixo da chamada. O valor é validado na
+subida do processo; inválido, o processo não sobe.
+
+Chamada nova ao LLM: declarar o papel. Se nenhum dos seis servir, acrescentar
+o papel em `src/integration/llm/llm-call.ts` e em
+`src/integration/llm/model-routing.ts`, com teste.
+
+O esforço de raciocínio só é enviado pelo adaptador do protocolo OpenAI, em
+`complete()`: como `reasoning_effort` no endpoint nativo e como objeto
+`reasoning` em endpoint compatível.
+
+Cada chamada gera uma linha de log `LLM call` com papel, modelo, tokens e
+latência, sem conteúdo de mensagem.
+
 ## Adapter pattern
 
 Não chamar SDK do provider direto em `reasoning/` ou `runtime/`. Sempre via

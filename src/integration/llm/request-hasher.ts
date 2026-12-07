@@ -37,6 +37,8 @@ export function canonicalizeRequest(options: LLMRequestOptions, model: string): 
     response_schema: options.responseSchema ?? null,
     temperature: options.temperature ?? null,
     max_tokens: options.maxTokens ?? null,
+    // Absent when no effort is requested, so existing cassettes keep their keys.
+    reasoning_effort: options.reasoningEffort,
   });
 }
 

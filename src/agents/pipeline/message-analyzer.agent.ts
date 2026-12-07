@@ -81,6 +81,7 @@ Return ONLY valid JSON. No markdown, no explanation.`;
       // LLM client will be wired in sub-project 4.
       const response = await context.llmClient.complete({
         model: context.accountConfig?.llmModel ?? "gpt-4o-mini",
+        role: "classify",
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },

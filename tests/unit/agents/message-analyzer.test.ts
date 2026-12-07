@@ -246,4 +246,11 @@ describe('MessageAnalyzerAgent', () => {
     const params = dbQuery.mock.calls[0]?.[1] as unknown[];
     expect(params[6]).toBe('unknown');
   });
+
+  it('declares the classify role on its LLM call', async () => {
+    const llm = new FakeLlmClient();
+    await agent.execute(makeContext({ llmClient: llm }));
+    expect(llm.calls).toHaveLength(1);
+    expect(llm.calls[0]!.role).toBe('classify');
+  });
 });

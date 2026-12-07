@@ -6,12 +6,7 @@ import { UnrecoverableError } from "bullmq";
 import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
-import type {
-  AgentStreamCallback,
-  LlmClient,
-  LlmCompletionRequest,
-  LlmCompletionResponse,
-} from "../agents/execution-context.js";
+import type { AgentStreamCallback } from "../agents/execution-context.js";
 import { getEnv } from "../config/env.js";
 import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
 import { StreamPublisher } from "./stream-publisher.js";
@@ -20,10 +15,10 @@ import type { AgentDefinition } from "../agents/types.js";
 import { getHarnessConfig } from "../config/harness-config.js";
 import { completeFromResponse } from "./complete-from-response.js";
 import { ExecutionAbortError, NoUsableAnswerError } from "./errors.js";
+import { LlmClientBridge } from "./llm-client-bridge.js";
 import { createLogger } from "../config/logger.js";
 import { getDevEventBus, isDevModeEnabled } from "../dev/event-bus.js";
 import { updateStatus, sendComplete, buildCompletePayload } from "../integration/bevox-callback.js";
-import type { LLMGateway, LLMMessage } from "../integration/llm-gateway.js";
 import { filterPermittedTools } from "../permissions/evaluator.js";
 import { emitExecutionAudit, sanitizeAuditDetails } from "../security/execution-audit.js";
 import type {
@@ -46,6 +41,10 @@ import { createEvalSamplingHook, runPostExecutionHooks } from "./hooks/index.js"
 
 import { buildPermissionContext } from "../permissions/permission-context.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
+import type { LLMGateway } from "../integration/llm-gateway.js";
+import { isValidModelString } from "../integration/llm/model-id.js";
+import { getModelRouting } from "../integration/llm/model-routing.js";
+import type { UsageCallback } from "../integration/llm/usage-decorator.js";
 import { enqueueCondense } from "../integration/condense-queue.js";
 import { getCondenseQueue, getMessageIndexer } from "../memory/registry.js";
 import { withSpan } from "../observability/spans.js";
@@ -617,21 +616,6 @@ export const MAX_MESSAGES = 100;
 export const MAX_MESSAGE_LENGTH = 8_000;
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
 
-// Allowlist of LLM model providers we recognize (Task 3 INDEX correction).
-// `default_model` must match a regex AND its provider prefix (when present) must
-// be in this set.
-const MODEL_REGEX = /^[a-z0-9.\-_/]+$/i;
-const MODEL_PROVIDER_ALLOWLIST = new Set(["openai", "gemini", "anthropic"]);
-
-function isValidModelString(model: string): boolean {
-  if (model.length === 0 || model.length > 64) return false;
-  if (!MODEL_REGEX.test(model)) return false;
-  const slash = model.indexOf("/");
-  if (slash === -1) return true; // bare model name (e.g. "gpt-4o-mini")
-  const provider = model.slice(0, slash).toLowerCase();
-  return MODEL_PROVIDER_ALLOWLIST.has(provider);
-}
-
 const messageSchema = z
   .object({
     role: z.enum(["user", "assistant", "system"]),
@@ -794,39 +778,6 @@ export interface ExecutionContext {
 }
 
 // ---------------------------------------------------------------------------
-// LLM bridge — adapts LLMGateway → LlmClient used by pipeline agents
-// ---------------------------------------------------------------------------
-
-class LlmClientBridge implements LlmClient {
-  constructor(private readonly gateway: LLMGateway) {}
-
-  async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
-    const messages: LLMMessage[] = [
-      ...(req.doctrine ? [{ role: "system" as const, content: req.doctrine }] : []),
-      { role: "system" as const, content: req.system },
-      { role: "user" as const, content: req.user },
-    ];
-
-    // For json_object format: pass a simple schema hint (no strict schema)
-    const responseSchema: Record<string, unknown> | undefined =
-      req.responseFormat?.type === "json_object" ? { type: "object" } : undefined;
-
-    const response = await this.gateway.complete({
-      messages,
-      responseSchema,
-      maxTokens: req.maxTokens,
-    });
-
-    return {
-      content: response.content ?? "",
-      model: response.model,
-      promptTokens: response.usage.input_tokens,
-      completionTokens: response.usage.output_tokens,
-    };
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Surface agent execution loop (step-level escalation)
 // ---------------------------------------------------------------------------
 
@@ -875,12 +826,17 @@ export async function runSurfaceAgentLoop(
   let plan: Plan = await engine.plan(input, agentContext);
   const allObservations: Observation[] = [];
   let stepIndex = 0;
+  // Index in allObservations where the current engine started. What came
+  // before an escalation belongs to the previous strategy: it stays in
+  // allObservations for the final synthesis, but it is neither a step of
+  // the new plan nor a reason to escalate again.
+  let engineStart = 0;
   // R02 — cadeia de estratégias para telemetria. Inicia com a estratégia do
   // engine construído pelo router (o scheduler entra como ReflexionWrapper,
   // cujo `.strategy` delega ao inner React → "react").
   const escalationChain: string[] = [engine.strategy];
 
-  while (await engine.shouldContinue(allObservations, plan, agentContext)) {
+  while (await engine.shouldContinue(allObservations.slice(engineStart), plan, agentContext)) {
     // J8 — gate cooperativo de deadline ABSOLUTO no topo de cada step.
     //
     // No caso de FALLBACK (`deadlineMs = devStartTs + maxExecutionTimeMs`) o
@@ -936,7 +892,19 @@ export async function runSurfaceAgentLoop(
     allObservations.push(observation);
 
     // Evaluate escalation
-    const decision = stepEvaluator.evaluate(allObservations, plan, escalationConfig);
+    const currentObservations = allObservations.slice(engineStart);
+    let decision = stepEvaluator.evaluate(currentObservations, plan, escalationConfig);
+    // Escalating to Plan-and-Execute only makes sense while another strategy
+    // is in charge and the run goes on. Asking the engine whether it would
+    // continue has no side effect for any engine but Plan-and-Execute, which
+    // the first condition excludes.
+    if (
+      decision.action === "escalate-to-plan-execute" &&
+      (engine.strategy === "plan-execute" ||
+        !(await engine.shouldContinue(currentObservations, plan, agentContext)))
+    ) {
+      decision = { action: "continue" };
+    }
 
     if (decision.action !== "continue") {
       logger.info(
@@ -992,6 +960,7 @@ export async function runSurfaceAgentLoop(
         // do not bleed into the new plan's shouldContinue() checks.
         engine.reset?.();
         stepIndex = 0;
+        engineStart = allObservations.length;
         continue;
       } else if (decision.action === "escalate-to-rewoo") {
         // R03 (a-reasoning-03) — dirige ReWOO pelo path PARALELO real
@@ -1300,34 +1269,51 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
       // the closure reads it on the first LLM response to compare our estimate
       // against the provider's real `input_tokens`. 0 until the gate runs.
       let estimatedPromptTokens = 0;
-      const gateway = createLLMGateway(
-        { default_model: defaultModel },
-        {
-          onUsage: (usage, meta) => {
-            usageAccumulator.promptTokens += usage.input_tokens ?? 0;
-            usageAccumulator.completionTokens += usage.output_tokens ?? 0;
-            // J9 — custo via o model EFETIVAMENTE usado (pós-failover) reportado
-            // pelo adapter. Modelos sem pricing → 0 (teto não dispara, gap §8).
-            // ⚠️ Math.ceil por-chamada (cost-calculator.ts:53) over-conta ao
-            // somar — fail-safe (gate dispara cedo), aceitável p/ teto de
-            // segurança. Streaming sub-conta (completeStream pass-through, §8).
-            costAccumulator.costCents += calculateCostCents(
-              meta.model,
-              usage.input_tokens ?? 0,
-              usage.output_tokens ?? 0,
-              logger,
-            );
-            // CTX-04 Option C: best-effort calibration telemetry (UsageDecorator
-            // already swallows throws). null ratio -> no signal -> skip attrs.
-            const ratio = computeCalibrationRatio(estimatedPromptTokens, usage.input_tokens);
-            if (ratio !== null) {
-              rootSpan.setAttribute("context.token_estimate_ratio", ratio);
-              rootSpan.setAttribute("context.tokenizer_fallback", isUsingFallbackTokenizer());
-            }
+      const onUsage: UsageCallback = (usage, meta) => {
+        usageAccumulator.promptTokens += usage.input_tokens ?? 0;
+        usageAccumulator.completionTokens += usage.output_tokens ?? 0;
+        // J9 — custo via o model EFETIVAMENTE usado (pós-failover) reportado
+        // pelo adapter. Modelos sem pricing → 0 (teto não dispara, gap §8).
+        // ⚠️ Math.ceil por-chamada (cost-calculator.ts:53) over-conta ao
+        // somar — fail-safe (gate dispara cedo), aceitável p/ teto de
+        // segurança. Streaming sub-conta (completeStream pass-through, §8).
+        costAccumulator.costCents += calculateCostCents(
+          meta.model,
+          usage.input_tokens ?? 0,
+          usage.output_tokens ?? 0,
+          logger,
+        );
+        // One line per LLM call: which role went to which model. No message
+        // content.
+        logger.info(
+          {
+            execution_id,
+            llm_role: meta.purpose ?? "unspecified",
+            llm_model: meta.model,
+            llm_provider: meta.provider,
+            input_tokens: usage.input_tokens ?? 0,
+            output_tokens: usage.output_tokens ?? 0,
+            latency_ms: meta.latencyMs,
           },
-        },
-      );
-      const llmClient = new LlmClientBridge(gateway);
+          "LLM call",
+        );
+        // CTX-04 Option C: best-effort calibration telemetry (UsageDecorator
+        // already swallows throws). null ratio -> no signal -> skip attrs.
+        const ratio = computeCalibrationRatio(estimatedPromptTokens, usage.input_tokens);
+        if (ratio !== null) {
+          rootSpan.setAttribute("context.token_estimate_ratio", ratio);
+          rootSpan.setAttribute("context.tokenizer_fallback", isUsingFallbackTokenizer());
+        }
+      };
+      // One gateway per model of the execution: the organization's default
+      // model plus the routed ones. All report usage to the same accumulators.
+      const gatewayFor = (model: string | undefined): LLMGateway =>
+        createLLMGateway({ default_model: model }, { onUsage });
+      const gateway = gatewayFor(defaultModel);
+      const llmClient = new LlmClientBridge(gateway, {
+        routing: getModelRouting(),
+        gatewayFor,
+      });
 
       // Build base agent context (shared by pipeline agents)
       const conversationKey =

@@ -2,6 +2,7 @@ import type { Pool } from "pg";
 import type { Logger } from "pino";
 
 import type { ExecutionMode } from "../integration/execution-payload.schema.js";
+import type { LlmRole } from "../integration/llm/llm-call.js";
 
 /**
  * LLM completion request/response shape used by pipeline agents (DirectEngine pattern).
@@ -11,6 +12,8 @@ import type { ExecutionMode } from "../integration/execution-payload.schema.js";
  */
 export interface LlmCompletionRequest {
   model: string;
+  /** What the call is for. Decides the model when routing is configured. */
+  role?: LlmRole;
   system: string;
   user: string;
   responseFormat?: { type: "json_object" | "text" };
