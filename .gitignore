@@ -6,3 +6,25 @@ coverage
 playground/dist
 playground/tsconfig.tsbuildinfo
 *.tsbuildinfo
+
+# Secrets. This repository is public: see .claude/rules/public-repo-secrets.md
+# Env files: all ignored, except the committed templates below, which hold
+# variable names with empty or dummy values only.
+.env*
+*.env
+!.env.example
+!.env.ci
+!.envrc
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local secret material
+secrets/
+*.secret.env
+
+# Local, per-developer assistant settings (may hold local paths)
+.claude/settings.local.json

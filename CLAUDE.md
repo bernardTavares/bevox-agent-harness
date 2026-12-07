@@ -168,6 +168,10 @@ HARNESS_MAX_EXECUTION_TIME_MS=90000
 HARNESS_LOG_LEVEL=info
 ```
 
+## Repositório público — segredos
+
+Este repositório é público e o histórico é permanente: nenhuma credencial, dado de cliente ou parceiro, dado pessoal ou caminho local entra em commit. Regras, hook `pre-commit` (gitleaks), job de CI e allowlist: `.claude/rules/public-repo-secrets.md`.
+
 ## Migrations
 
 ```bash

@@ -1,5 +1,16 @@
 #!/bin/sh
-# Disabled on Windows — husky/lint-staged unreliable in this env.
-# Run `npm run lint` and `npm test` manually before commit.
-# See G.6 in correções pós-review for context.
-exit 0
+# Secret scan on the staged changes. This repository is public: see
+# .claude/rules/public-repo-secrets.md.
+# Lint and tests are not run from this hook (husky/lint-staged proved
+# unreliable on Windows): run `npm run lint` and `npm test` before committing.
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed, local secret scan skipped (CI enforces it)."
+  exit 0
+fi
+
+if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose; then
+  echo "pre-commit: possible secret in the staged changes (values are redacted above)." >&2
+  echo "pre-commit: remove it, or see .claude/rules/public-repo-secrets.md for a fake test value. Never use --no-verify." >&2
+  exit 1
+fi
