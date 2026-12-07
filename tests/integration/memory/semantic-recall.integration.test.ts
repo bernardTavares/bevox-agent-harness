@@ -53,6 +53,8 @@ function makeStubEmbedder(): Embedder {
   };
 }
 
+const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b";
+
 describe.skipIf(!RUN)("D.3 semantic recall (integration)", () => {
   let teardown: () => Promise<void>;
   let pool: Pool;
@@ -95,7 +97,7 @@ describe.skipIf(!RUN)("D.3 semantic recall (integration)", () => {
         messageAt: new Date(baseDate.getTime() + i * 60_000),
       });
     }
-    const r = await indexer.index(1, 99n, messages);
+    const r = await indexer.index(ORGANIZATION_ID, 99n, messages);
     expect(r.indexed).toBe(12);
 
     const recall = new RagSemanticRecall(pool, embedder, {
@@ -105,7 +107,7 @@ describe.skipIf(!RUN)("D.3 semantic recall (integration)", () => {
     });
     const out = await recall.recall({
       query: "preciso remarcar o horario",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       contactId: 99n,
     });
 
@@ -118,9 +120,10 @@ describe.skipIf(!RUN)("D.3 semantic recall (integration)", () => {
 
     // Now supersede one of those messages; it must disappear from recall.
     const toSupersede = out[0]!.messageId;
-    await pool.query("INSERT INTO contact_facts (organization_id, contact_id, fact_key, fact_value, category, confidence, confirmed) VALUES (1, 99, 'summary:test', 'covered', 'summary', 0.7, false) RETURNING id");
+    await pool.query("INSERT INTO contact_facts (organization_id, contact_id, fact_key, fact_value, category, confidence, confirmed) VALUES ($1, 99, 'summary:test', 'covered', 'summary', 0.7, false) RETURNING id", [ORGANIZATION_ID]);
     const fact = await pool.query<{ id: string }>(
-      "SELECT id FROM contact_facts WHERE organization_id=1 AND contact_id=99 AND category='summary' ORDER BY id DESC LIMIT 1",
+      "SELECT id FROM contact_facts WHERE organization_id=$1 AND contact_id=99 AND category='summary' ORDER BY id DESC LIMIT 1",
+      [ORGANIZATION_ID],
     );
     await pool.query(
       "UPDATE message_embeddings SET superseded_by_summary_fact_id=$1 WHERE message_id=$2",
@@ -129,7 +132,7 @@ describe.skipIf(!RUN)("D.3 semantic recall (integration)", () => {
 
     const out2 = await recall.recall({
       query: "preciso remarcar o horario",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       contactId: 99n,
     });
     expect(out2.find((m) => m.messageId === toSupersede)).toBeUndefined();

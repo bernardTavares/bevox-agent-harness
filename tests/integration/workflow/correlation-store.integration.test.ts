@@ -25,6 +25,8 @@ import { CorrelationStore } from "../../../src/workflow/correlation-store.js";
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
+const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b";
+
 describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 regression guard)", () => {
   let pool: Pool;
   let store: CorrelationStore;
@@ -47,14 +49,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
     pool = new Pool({ connectionString: pg.getConnectionUri() });
     store = new CorrelationStore(pool);
 
-    // External `accounts` table (Bevox shared DB — not in migrations).
-    // Mirror sdr-account-state-migration.test.ts:39-42.
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS accounts (id SERIAL PRIMARY KEY, name TEXT);
-      INSERT INTO accounts (id, name) VALUES (1, 'corr-store-test') ON CONFLICT DO NOTHING;
-    `);
-
-    // Apply all migrations 001 → 010 against this fresh DB.
+    // Apply all migrations against this fresh DB.
     await applyMigrations(
       pg.getConnectionUri(),
       join(__dirname, "..", "..", "..", "migrations"),
@@ -62,12 +57,12 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
 
     // Insert parent workflow_executions rows.
     // Migration 005 columns: execution_id (UUID NOT NULL), workflow_id (TEXT NOT NULL),
-    // organization_id (BIGINT NOT NULL), status (TEXT NOT NULL CHECK), state (JSONB NOT NULL).
+    // organization_id (UUID NOT NULL), status (TEXT NOT NULL CHECK), state (JSONB NOT NULL).
     const res1 = await pool.query<{ id: string }>(`
       INSERT INTO workflow_executions
         (execution_id, workflow_id, organization_id, status, state)
       VALUES
-        (gen_random_uuid(), 'cadence-v1', 1, 'suspended', '{}')
+        (gen_random_uuid(), 'cadence-v1', '018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b', 'suspended', '{}')
       RETURNING id
     `);
     execId1 = res1.rows[0]!.id;
@@ -76,7 +71,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
       INSERT INTO workflow_executions
         (execution_id, workflow_id, organization_id, status, state)
       VALUES
-        (gen_random_uuid(), 'cadence-v1', 1, 'suspended', '{}')
+        (gen_random_uuid(), 'cadence-v1', '018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b', 'suspended', '{}')
       RETURNING id
     `);
     execId2 = res2.rows[0]!.id;
@@ -92,7 +87,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
     // First insert.
     await expect(
       store.upsertSuspended({
-        organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+        organizationId: ORGANIZATION_ID,
         contactKey: "contact:bug1",
         workflowExecutionId: execId1,
         suspendToken: "tok-v1",
@@ -106,7 +101,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
     // "no unique or exclusion constraint matching the ON CONFLICT specification".
     await expect(
       store.upsertSuspended({
-        organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+        organizationId: ORGANIZATION_ID,
         contactKey: "contact:bug1",
         workflowExecutionId: execId1,
         suspendToken: "tok-v2",
@@ -120,14 +115,14 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
 
   it("resolveActive returns the row including workflow_version (column exists proof)", async () => {
     // execId1 was upserted above with workflowVersion=2 (second upsert).
-    const row = await store.resolveActive("018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", "contact:bug1");
+    const row = await store.resolveActive(ORGANIZATION_ID, "contact:bug1");
 
     expect(row).not.toBeNull();
     expect(row!.workflowExecutionId).toBe(execId1);
     // workflow_version was last set to 2 by the second upsert.
     expect(row!.workflowVersion).toBe(2);
     // Proves Bug 2: SELECT + ORDER BY workflow_version executes without "column does not exist".
-    expect(row!.organizationId).toBe(1);
+    expect(row!.organizationId).toBe(ORGANIZATION_ID);
     expect(row!.contactKey).toBe("contact:bug1");
     expect(row!.status).toBe("suspended");
   });
@@ -137,7 +132,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
   it("markRunning transitions status → resolveActive returns null (no longer suspended)", async () => {
     await store.markRunning(execId1);
 
-    const row = await store.resolveActive("018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", "contact:bug1");
+    const row = await store.resolveActive(ORGANIZATION_ID, "contact:bug1");
     expect(row).toBeNull();
   });
 
@@ -147,7 +142,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
     // Insert first row via execId2 (execId1 is now 'running', so it won't conflict).
     // Use a fresh contact key to avoid any cross-test contamination.
     await store.upsertSuspended({
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       contactKey: "contact:collision",
       workflowExecutionId: execId2,
       suspendToken: "tok-a",
@@ -157,12 +152,12 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
 
     // Need a third execution row to trigger the collision (execId2 is already in the
     // table; a new execution_id will attempt to insert a second suspended+reply:inbound
-    // row for the same (organization_id=1, contact_key='contact:collision')).
+    // row for the same (organization_id, contact_key='contact:collision')).
     const res3 = await pool.query<{ id: string }>(`
       INSERT INTO workflow_executions
         (execution_id, workflow_id, organization_id, status, state)
       VALUES
-        (gen_random_uuid(), 'cadence-v1', 1, 'suspended', '{}')
+        (gen_random_uuid(), 'cadence-v1', '018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b', 'suspended', '{}')
       RETURNING id
     `);
     const execId3 = res3.rows[0]!.id;
@@ -174,7 +169,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
         `INSERT INTO workflow_correlation
            (organization_id, contact_key, workflow_execution_id, suspend_token, resume_event, status, workflow_version, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'suspended', 1, NOW())`,
-        [1, "contact:collision", execId3, "tok-b", "reply:inbound"],
+        [ORGANIZATION_ID, "contact:collision", execId3, "tok-b", "reply:inbound"],
       ),
     ).rejects.toThrow(/unique/i);
   });
@@ -185,7 +180,7 @@ describe.skipIf(!RUN)("CorrelationStore — real-DB integration (Bug 1 + Bug 2 r
     // Use execId2, which is still 'suspended' from the previous test.
     await store.markTerminal(execId2, "completed");
 
-    const row = await store.resolveActive("018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", "contact:collision");
+    const row = await store.resolveActive(ORGANIZATION_ID, "contact:collision");
     expect(row).toBeNull();
   });
 });

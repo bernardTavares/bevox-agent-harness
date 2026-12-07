@@ -162,7 +162,7 @@ describe.skipIf(!RUN)("execution-handler (integration)", () => {
     expect(raw).not.toBeNull();
     const session = JSON.parse(raw as string);
     expect(session.state.status).toBe("completed");
-    expect(session.state.organizationId).toBe(1);
+    expect(session.state.organizationId).toBe("018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b");
 
     // Dedup key set in real Redis
     const dedup = await redis.get(`harness:dedup:${VALID_UUID}`);

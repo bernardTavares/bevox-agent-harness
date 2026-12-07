@@ -28,11 +28,15 @@ import {
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
+// Every run and resume belongs to this organization: a resume under another
+// id does not find the suspended workflow.
+const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b";
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function makeCtx(organizationId = 1): AgentExecutionContext {
+function makeCtx(organizationId = ORGANIZATION_ID): AgentExecutionContext {
   const noop = () => {};
   const childLogger = {
     info: noop,
@@ -64,7 +68,7 @@ const noopTool = async () => ({ success: true });
 async function runUntilTerminal(
   store: WorkflowStateStore,
   payloads: unknown[],
-  organizationId: number,
+  organizationId: string,
 ): Promise<{ status: string; stepOutputs: Record<string, unknown>; suspend?: { resumeOn?: string; token?: string } | undefined }> {
   const ctx = makeCtx(organizationId);
   let result = await runWorkflow({
@@ -102,15 +106,15 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
   // -------------------------------------------------------------------------
   it("start → init → touch-1 → suspend with resumeOn=reply:inbound", async () => {
     const store = new FakeWorkflowStore() as unknown as WorkflowStateStore;
-    const ctx = makeCtx(1);
+    const ctx = makeCtx();
 
     const result = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-001" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-001" },
       context: ctx,
       store,
       executionId: "exec-lc-1",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -118,7 +122,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     expect(result.suspend?.resumeOn).toBe("reply:inbound");
     expect(REPLY_RESUMABLE).toContain(result.suspend!.resumeOn);
     // init step should have stashed contactKey + organizationId
-    expect(result.stepOutputs["init"]).toMatchObject({ organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-001" });
+    expect(result.stepOutputs["init"]).toMatchObject({ organizationId: ORGANIZATION_ID, contactKey: "c-001" });
   });
 
   // -------------------------------------------------------------------------
@@ -126,15 +130,15 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
   // -------------------------------------------------------------------------
   it("positive reply with full PACT evidence → qualify gate passes → AE handoff suspend", async () => {
     const store = new FakeWorkflowStore() as unknown as WorkflowStateStore;
-    const ctx = makeCtx(2);
+    const ctx = makeCtx();
 
     const first = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-002" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-002" },
       context: ctx,
       store,
       executionId: "exec-lc-2",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -145,7 +149,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const second = await resumeWorkflow(
       store,
       first.suspend!.token,
-      2,
+      ORGANIZATION_ID,
       {
         positive: true,
         replied: true,
@@ -168,15 +172,15 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
   // -------------------------------------------------------------------------
   it("opt-out reply → Nurture:Dead → workflow completes", async () => {
     const store = new FakeWorkflowStore() as unknown as WorkflowStateStore;
-    const ctx = makeCtx(3);
+    const ctx = makeCtx();
 
     const first = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-003" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-003" },
       context: ctx,
       store,
       executionId: "exec-lc-3",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -185,7 +189,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const second = await resumeWorkflow(
       store,
       first.suspend!.token,
-      3,
+      ORGANIZATION_ID,
       { optOut: true, replied: true },
       { definition: sdrCadenceWorkflow, context: ctx, toolExecutor: noopTool },
     );
@@ -205,7 +209,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const softNo = { replied: true, softNo: true };
     const payloads = Array(7).fill(softNo);
 
-    const result = await runUntilTerminal(store, payloads, 4);
+    const result = await runUntilTerminal(store, payloads, ORGANIZATION_ID);
 
     // After all 7 touches exhausted, workflow completes with Nurture:Quarterly
     expect(result.status).toBe("completed");
@@ -217,15 +221,15 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
   // -------------------------------------------------------------------------
   it("positive reply but PACT evidence insufficient → qualify gate fails → Nurture:Active", async () => {
     const store = new FakeWorkflowStore() as unknown as WorkflowStateStore;
-    const ctx = makeCtx(5);
+    const ctx = makeCtx();
 
     const first = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-005" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-005" },
       context: ctx,
       store,
       executionId: "exec-lc-5",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -235,7 +239,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const second = await resumeWorkflow(
       store,
       first.suspend!.token,
-      5,
+      ORGANIZATION_ID,
       { positive: true, replied: true /* no pain, no authority */ },
       { definition: sdrCadenceWorkflow, context: ctx, toolExecutor: noopTool },
     );
@@ -253,7 +257,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     let llmCalled = false;
     const ctx: AgentExecutionContext = {
       executionId: "exec-lc-6",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       conversationKey: "conv-6",
       db: {} as never,
       logger: {
@@ -273,11 +277,11 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
 
     const first = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-006" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-006" },
       context: ctx,
       store,
       executionId: "exec-lc-6",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -285,7 +289,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
       await resumeWorkflow(
         store,
         first.suspend!.token,
-        6,
+        ORGANIZATION_ID,
         {
           positive: true,
           replied: true,
@@ -317,16 +321,16 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
   // -------------------------------------------------------------------------
   it("AE requalification resume → workflow completes (no reply:inbound re-suspend)", async () => {
     const store = new FakeWorkflowStore() as unknown as WorkflowStateStore;
-    const ctx = makeCtx(8);
+    const ctx = makeCtx();
 
     // Step 1: start → touch-1 → suspend(reply:inbound)
     const first = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b", contactKey: "c-008" },
+      input: { organizationId: ORGANIZATION_ID, contactKey: "c-008" },
       context: ctx,
       store,
       executionId: "exec-lc-8",
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       toolExecutor: noopTool,
     });
 
@@ -337,7 +341,7 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const second = await resumeWorkflow(
       store,
       first.suspend!.token,
-      8,
+      ORGANIZATION_ID,
       {
         positive: true,
         replied: true,
@@ -358,8 +362,8 @@ describe.skipIf(!RUN)("sdr-cadence lifecycle integration", () => {
     const third = await resumeWorkflow(
       store,
       second.suspend!.token,
-      8,
-      { requalified: true, organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b" },
+      ORGANIZATION_ID,
+      { requalified: true, organizationId: ORGANIZATION_ID },
       { definition: sdrCadenceWorkflow, context: ctx, toolExecutor: noopTool },
     );
 

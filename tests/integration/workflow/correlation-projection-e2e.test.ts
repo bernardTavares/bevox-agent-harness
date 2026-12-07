@@ -36,7 +36,7 @@ import type { AgentExecutionContext } from "../../../src/agents/execution-contex
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
-const ACCOUNT_ID = 1;
+const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b";
 
 function makeCtx(contactId?: bigint): AgentExecutionContext {
   const noop = () => {};
@@ -49,7 +49,7 @@ function makeCtx(contactId?: bigint): AgentExecutionContext {
   };
   return {
     executionId: "exec-e2e-corr",
-    organizationId: ACCOUNT_ID,
+    organizationId: ORGANIZATION_ID,
     conversationKey: "conv-e2e-corr",
     contactId,
     db: {} as never,
@@ -82,13 +82,7 @@ describe.skipIf(!RUN)(
 
       pool = new Pool({ connectionString: pg.getConnectionUri() });
 
-      // Seed external `accounts` table (Bevox shared DB — mirrors correlation-store.integration.test.ts).
-      await pool.query(`
-        CREATE TABLE IF NOT EXISTS accounts (id SERIAL PRIMARY KEY, name TEXT);
-        INSERT INTO accounts (id, name) VALUES (${ACCOUNT_ID}, 'e2e-corr-test') ON CONFLICT DO NOTHING;
-      `);
-
-      // Apply all migrations (001 → 010, including 009_workflow_correlation.sql).
+      // Apply all migrations (including 009_workflow_correlation.sql).
       await applyMigrations(
         pg.getConnectionUri(),
         join(__dirname, "..", "..", "..", "migrations"),
@@ -134,7 +128,7 @@ describe.skipIf(!RUN)(
         context: makeCtx(contactId),
         store: stateStore,
         executionId: randomUUID(),
-        organizationId: ACCOUNT_ID,
+        organizationId: ORGANIZATION_ID,
         toolExecutor: noopTool,
       });
 
@@ -143,10 +137,10 @@ describe.skipIf(!RUN)(
 
       // The hook should have fired onSuspended → upsertSuspended.
       // contactKey = String(contactId) = "42"
-      const row = await correlationStore.resolveActive(ACCOUNT_ID, "42");
+      const row = await correlationStore.resolveActive(ORGANIZATION_ID, "42");
 
       expect(row).not.toBeNull();
-      expect(row!.organizationId).toBe(ACCOUNT_ID);
+      expect(row!.organizationId).toBe(ORGANIZATION_ID);
       expect(row!.contactKey).toBe("42");
       expect(row!.status).toBe("suspended");
       expect(row!.resumeEvent).toBe("reply:inbound");
@@ -173,13 +167,13 @@ describe.skipIf(!RUN)(
         context: makeCtx(contactId),
         store: stateStore,
         executionId: randomUUID(),
-        organizationId: ACCOUNT_ID,
+        organizationId: ORGANIZATION_ID,
         toolExecutor: noopTool,
       });
       expect(runResult.status).toBe("suspended");
 
       // Verify row is suspended before resume.
-      const before = await correlationStore.resolveActive(ACCOUNT_ID, "99");
+      const before = await correlationStore.resolveActive(ORGANIZATION_ID, "99");
       expect(before).not.toBeNull();
       expect(before!.status).toBe("suspended");
 
@@ -187,7 +181,7 @@ describe.skipIf(!RUN)(
       const resumed = await resumeWorkflow(
         stateStore,
         runResult.suspend!.token,
-        ACCOUNT_ID,
+        ORGANIZATION_ID,
         { reply: "hi" },
         {
           definition: wf,
@@ -199,7 +193,7 @@ describe.skipIf(!RUN)(
 
       // Row should no longer be suspended (partial-unique index only covers
       // status='suspended'; terminal row still exists but resolveActive returns null).
-      const after = await correlationStore.resolveActive(ACCOUNT_ID, "99");
+      const after = await correlationStore.resolveActive(ORGANIZATION_ID, "99");
       expect(after).toBeNull();
 
       // Confirm the row was written and is in a terminal/non-suspended state.
