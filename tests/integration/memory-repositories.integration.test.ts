@@ -9,6 +9,8 @@ import { ContactFactsRepository } from "../../src/memory/contact-facts.repositor
 
 const RUN = process.env.RUN_INTEGRATION === '1';
 
+const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b";
+
 describe.skipIf(!RUN)('memory repositories (integration)', () => {
   let teardown: () => Promise<void>;
   let pool: Pool;
@@ -35,31 +37,31 @@ describe.skipIf(!RUN)('memory repositories (integration)', () => {
 
   it('ContactProfileRepository.findOrCreate + update roundtrip', async () => {
     const repo = new ContactProfileRepository(pool);
-    const profile = await repo.findOrCreate(1, 1001n);
-    expect(profile.organizationId).toBe(1);
+    const profile = await repo.findOrCreate(ORGANIZATION_ID, 1001n);
+    expect(profile.organizationId).toBe(ORGANIZATION_ID);
     expect(profile.contactId).toBe(1001n);
     expect(profile.totalInteractions).toBe(1);
 
-    await repo.update(1, 1001n, { fullName: 'Ada Lovelace', email: 'ada@example.com' });
-    const updated = await repo.findByContact(1, 1001n);
+    await repo.update(ORGANIZATION_ID, 1001n, { fullName: 'Ada Lovelace', email: 'ada@example.com' });
+    const updated = await repo.findByContact(ORGANIZATION_ID, 1001n);
     expect(updated?.fullName).toBe('Ada Lovelace');
     expect(updated?.email).toBe('ada@example.com');
   });
 
   it('findOrCreate increments total_interactions on conflict', async () => {
     const repo = new ContactProfileRepository(pool);
-    await repo.findOrCreate(1, 1002n);
-    const p2 = await repo.findOrCreate(1, 1002n);
+    await repo.findOrCreate(ORGANIZATION_ID, 1002n);
+    const p2 = await repo.findOrCreate(ORGANIZATION_ID, 1002n);
     expect(p2.totalInteractions).toBe(2);
   });
 
   it('ContactFactsRepository insert + listActive + upsert supersede', async () => {
     const profileRepo = new ContactProfileRepository(pool);
-    await profileRepo.findOrCreate(1, 1003n);
+    await profileRepo.findOrCreate(ORGANIZATION_ID, 1003n);
 
     const factsRepo = new ContactFactsRepository(pool);
     const inserted = await factsRepo.insert({
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: ORGANIZATION_ID,
       contactId: 1003n,
       factKey: 'favourite_color',
       factValue: 'blue',
@@ -67,7 +69,7 @@ describe.skipIf(!RUN)('memory repositories (integration)', () => {
     });
     expect(inserted.confirmed).toBe(true);
 
-    let active = await factsRepo.listActive(1, 1003n);
+    let active = await factsRepo.listActive(ORGANIZATION_ID, 1003n);
     expect(active).toHaveLength(1);
     expect(active[0]!.factValue).toBe('blue');
 
@@ -77,7 +79,7 @@ describe.skipIf(!RUN)('memory repositories (integration)', () => {
       await client.query('BEGIN');
       await factsRepo.upsertFact(
         {
-          organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+          organizationId: ORGANIZATION_ID,
           contactId: 1003n,
           factKey: 'favourite_color',
           factValue: 'red',
@@ -90,7 +92,7 @@ describe.skipIf(!RUN)('memory repositories (integration)', () => {
       client.release();
     }
 
-    active = await factsRepo.listActive(1, 1003n);
+    active = await factsRepo.listActive(ORGANIZATION_ID, 1003n);
     expect(active).toHaveLength(1);
     expect(active[0]!.factValue).toBe('red');
   });

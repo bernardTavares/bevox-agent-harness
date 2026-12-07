@@ -64,7 +64,8 @@ export class PgVectorStore implements VectorStore {
     );
     const row = result.rows[0];
     if (!row) throw new Error("PgVectorStore.upsertDocument: no row returned");
-    return row.id;
+    // `id` is BIGSERIAL, which the driver returns as a string.
+    return Number(row.id);
   }
 
   /**

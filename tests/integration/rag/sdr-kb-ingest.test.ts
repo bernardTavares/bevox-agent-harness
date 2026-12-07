@@ -28,6 +28,7 @@ import { RecursiveChunker } from "../../../src/rag/chunker.js";
 import { RagRetriever } from "../../../src/rag/retriever.js";
 import type { Embedder } from "../../../src/rag/types.js";
 import { PgVectorStore } from "../../../src/rag/vector-store.js";
+import { applyMigrations } from "../../helpers/integration-setup.js";
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
@@ -60,8 +61,9 @@ class FakeEmbedder implements Embedder {
 // ---------------------------------------------------------------------------
 // Account constants
 // ---------------------------------------------------------------------------
-const TEST_ACCOUNT_ID = 900; // SDR test account
-const OTHER_ACCOUNT_ID = 901; // different account — must not see TEST_ACCOUNT_ID docs
+const TEST_ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7900"; // SDR test organization
+// A different organization: it must not see the documents of the first.
+const OTHER_ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7901";
 
 const SDR_KB_SOURCE = "sdr-icp";
 
@@ -77,23 +79,10 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
     const { PostgreSqlContainer } = await import("@testcontainers/postgresql");
     const pg = await new PostgreSqlContainer("pgvector/pgvector:pg16").start();
     const url = pg.getConnectionUri();
+    // The whole migration set: the RAG tables only get `organization_id` in
+    // the tenancy migration, which comes after the one that creates them.
+    await applyMigrations(url, join(__dirname, "..", "..", "..", "migrations"));
     pool = new Pool({ connectionString: url });
-
-    // Bootstrap accounts table (required by migration FK) and insert test accounts.
-    await pool.query("CREATE TABLE accounts (id SERIAL PRIMARY KEY, name TEXT)");
-    await pool.query(
-      "INSERT INTO accounts (id, name) VALUES ($1, $2), ($3, $4)",
-      [TEST_ACCOUNT_ID, "sdr-test-account", OTHER_ACCOUNT_ID, "other-account"],
-    );
-
-    // Apply only the RAG migration — no full migration set needed.
-    const migrationSql = await readFile(
-      join(__dirname, "..", "..", "..", "migrations", "006_rag_embeddings.sql"),
-      "utf8",
-    );
-    const downIdx = migrationSql.indexOf("-- DOWN");
-    const upSql = downIdx >= 0 ? migrationSql.slice(0, downIdx) : migrationSql;
-    await pool.query(upSql);
 
     store = new PgVectorStore(pool);
     retriever = new RagRetriever(new FakeEmbedder(), store);
@@ -115,7 +104,7 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
   // -------------------------------------------------------------------------
   async function ingestFixture(
     filename: string,
-    organizationId: number,
+    organizationId: string,
     source: string,
   ): Promise<number> {
     const content = await readFile(join(KB_DIR, filename), "utf8");
@@ -158,11 +147,11 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
   it(
     "ingests icp-personas.md and retrieves at least one hit for sdr-icp source",
     async () => {
-      await ingestFixture("icp-personas.md", TEST_ACCOUNT_ID, SDR_KB_SOURCE);
+      await ingestFixture("icp-personas.md", TEST_ORGANIZATION_ID, SDR_KB_SOURCE);
 
       const hits = await retriever.retrieve({
         query: "ICP persona 8-field schema target title objective",
-        organizationId: TEST_ACCOUNT_ID,
+        organizationId: TEST_ORGANIZATION_ID,
         source: SDR_KB_SOURCE,
         topK: 5,
         minScore: 0,
@@ -194,13 +183,13 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
         "red-flags.md",
         "exemplars.md",
       ]) {
-        await ingestFixture(filename, TEST_ACCOUNT_ID, SDR_KB_SOURCE);
+        await ingestFixture(filename, TEST_ORGANIZATION_ID, SDR_KB_SOURCE);
       }
 
       // Verify PACT-related query hits pact-rubric content.
       const pactHits = await retriever.retrieve({
         query: "PACT qualification Pain Authority Consequence Target profile",
-        organizationId: TEST_ACCOUNT_ID,
+        organizationId: TEST_ORGANIZATION_ID,
         source: SDR_KB_SOURCE,
         topK: 5,
         minScore: 0,
@@ -212,7 +201,7 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
       // Verify lead-type query hits lead-taxonomy content.
       const leadHits = await retriever.retrieve({
         query: "Seeds Nets Spears lead taxonomy ABCD segmentation",
-        organizationId: TEST_ACCOUNT_ID,
+        organizationId: TEST_ORGANIZATION_ID,
         source: SDR_KB_SOURCE,
         topK: 5,
         minScore: 0,
@@ -225,18 +214,18 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
   );
 
   // -------------------------------------------------------------------------
-  // Test 3: account isolation — OTHER_ACCOUNT_ID must not see TEST_ACCOUNT_ID docs.
+  // Test 3: account isolation — OTHER_ORGANIZATION_ID must not see TEST_ORGANIZATION_ID docs.
   // -------------------------------------------------------------------------
   it(
     "enforces account scoping — different organizationId returns no hits for sdr-icp",
     async () => {
       // Ensure test account has data (may already exist from test 2).
-      await ingestFixture("icp-personas.md", TEST_ACCOUNT_ID, SDR_KB_SOURCE);
+      await ingestFixture("icp-personas.md", TEST_ORGANIZATION_ID, SDR_KB_SOURCE);
 
-      // Retrieve as OTHER_ACCOUNT_ID — should return nothing.
+      // Retrieve as OTHER_ORGANIZATION_ID — should return nothing.
       const isolated = await retriever.retrieve({
         query: "ICP persona 8-field schema target title objective",
-        organizationId: OTHER_ACCOUNT_ID,
+        organizationId: OTHER_ORGANIZATION_ID,
         source: SDR_KB_SOURCE,
         topK: 10,
         minScore: 0,
@@ -256,7 +245,7 @@ describe.skipIf(!RUN)("SDR KB ingestion (integration)", () => {
     async () => {
       const wrongSourceHits = await retriever.retrieve({
         query: "ICP persona 8-field schema",
-        organizationId: TEST_ACCOUNT_ID,
+        organizationId: TEST_ORGANIZATION_ID,
         source: "faq", // different source tag
         topK: 10,
         minScore: 0,

@@ -6,7 +6,6 @@
  * RUN_INTEGRATION=1 (same convention as memory-repositories.integration).
  */
 
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +13,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { PgVectorStore } from "../../../src/rag/vector-store.js";
+import { applyMigrations } from "../../helpers/integration-setup.js";
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
@@ -29,18 +29,10 @@ describe.skipIf(!RUN)("PgVectorStore (integration)", () => {
     // `vector` extension.
     const pg = await new PostgreSqlContainer("pgvector/pgvector:pg16").start();
     const url = pg.getConnectionUri();
+    // The whole migration set: the RAG tables only get `organization_id` in
+    // the tenancy migration, which comes after the one that creates them.
+    await applyMigrations(url, join(__dirname, "..", "..", "..", "migrations"));
     pool = new Pool({ connectionString: url });
-
-    // Bootstrap accounts (referenced by other migrations) so applying our
-    // own migration in isolation doesn't require the full migration set.
-    await pool.query("CREATE TABLE accounts (id SERIAL PRIMARY KEY, name TEXT)");
-    await pool.query("INSERT INTO accounts (id, name) VALUES (1, 'test')");
-
-    const migrationPath = join(__dirname, "..", "..", "..", "migrations", "006_rag_embeddings.sql");
-    const sql = readFileSync(migrationPath, "utf8");
-    const downIdx = sql.indexOf("-- DOWN");
-    const upSql = downIdx >= 0 ? sql.slice(0, downIdx) : sql;
-    await pool.query(upSql);
 
     teardown = async () => {
       await pool.end();
@@ -103,9 +95,9 @@ describe.skipIf(!RUN)("PgVectorStore (integration)", () => {
 
   it("isolates by organization_id (tenant guard regression)", async () => {
     const store = new PgVectorStore(pool);
-    await pool.query("INSERT INTO accounts (id, name) VALUES (2, 'other')");
+    const otherOrganizationId = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8c";
     const docId = await store.upsertDocument({
-      organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+      organizationId: otherOrganizationId,
       source: "faq",
       externalId: "doc-other",
       content: "other tenant content",
@@ -113,7 +105,7 @@ describe.skipIf(!RUN)("PgVectorStore (integration)", () => {
     await store.replaceChunks(docId, [
       {
         documentId: docId,
-        organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+        organizationId: otherOrganizationId,
         chunkIndex: 0,
         content: "other-tenant secret",
         tokenCount: 3,
@@ -122,7 +114,7 @@ describe.skipIf(!RUN)("PgVectorStore (integration)", () => {
       },
     ]);
 
-    // Search as account 1 — should never see account 2's data.
+    // Search as the first organization: it must never see the other one's data.
     const results = await store.similaritySearch({
       queryEmbedding: fakeVec(1),
       organizationId: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",

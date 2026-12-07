@@ -25,14 +25,9 @@
 import { describe, it, expect, beforeAll, afterAll, vi, beforeEach } from "vitest";
 import IORedis from "ioredis";
 import { Pool } from "pg";
-import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
-import { setupInfra, applyMigrations } from "../../helpers/integration-setup.js";
+import { setupInfra } from "../../helpers/integration-setup.js";
 
-const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
 const RUN = process.env.RUN_INTEGRATION === "1";
 
@@ -51,7 +46,14 @@ const gatewayMock = vi.hoisted(() => ({
   createLLMGateway: vi.fn(),
 }));
 
-vi.mock("../../../src/integration/bevox-callback", () => callbackMock);
+// Only the calls that go over the network are replaced; the payload builders
+// stay the real ones.
+vi.mock("../../../src/integration/bevox-callback", async () => {
+  const actual = await vi.importActual<typeof import("../../../src/integration/bevox-callback")>(
+    "../../../src/integration/bevox-callback",
+  );
+  return { ...actual, ...callbackMock };
+});
 vi.mock("../../../src/integration/llm-gateway", async () => {
   const actual = await vi.importActual<typeof import("../../../src/integration/llm-gateway")>(
     "../../../src/integration/llm-gateway",
@@ -134,30 +136,17 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
   let teardown: () => Promise<void>;
   let pool: Pool;
   let redis: IORedis;
-  const ACCOUNT_ID = 77;
+  const ORGANIZATION_ID = "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a77";
   const CONTACT_ID = BigInt(77001);
   const CONTACT_KEY = String(CONTACT_ID);
 
   beforeAll(async () => {
-    // Use an empty migrations dir for setupInfra so it doesn't auto-apply migrations
-    // (migration 001 has FK references to accounts but doesn't create it).
-    // We create accounts first, then apply migrations manually — mirrors cert-gates.
-    const emptyDir = mkdtempSync(join(tmpdir(), "harness-model-c-bridge-"));
-    const infra = await setupInfra({ migrationsDir: emptyDir });
+    // setupInfra applies all migrations (session, eval, workflow_executions,
+    // workflow_correlation, sdr_account_state …).
+    const infra = await setupInfra();
     teardown = infra.teardown;
     pool = new Pool({ connectionString: infra.databaseUrl });
     redis = new IORedis(infra.redisUrl, { maxRetriesPerRequest: null });
-
-    // Create accounts table + seed BEFORE applying migrations (FK dependency).
-    // Split into two queries — pg-pool doesn't allow multi-statement prepared statements.
-    await pool.query(`CREATE TABLE IF NOT EXISTS accounts (id SERIAL PRIMARY KEY, name TEXT)`);
-    await pool.query(
-      `INSERT INTO accounts (id, name) VALUES ($1, 'model-c-test') ON CONFLICT DO NOTHING`,
-      [ACCOUNT_ID],
-    );
-
-    // Apply all migrations (session, eval, workflow_executions, workflow_correlation, sdr_account_state …)
-    await applyMigrations(infra.databaseUrl, join(__dirname, "..", "..", "..", "migrations"));
 
     // Register sdr-cadence workflow
     WorkflowRegistry.resetForTests();
@@ -190,9 +179,10 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
   }
 
   // ─── Helper: install fake LLM gateway ────────────────────────────────────
-  function installFakeLlm(content = "Obrigado pelo seu interesse! Vamos agendar uma conversa?") {
+  // The surface agent reads a step reply as one JSON action; `text` is the answer.
+  function installFakeLlm(text = "Obrigado pelo seu interesse! Vamos agendar uma conversa?") {
     const response: LLMResponse = {
-      content,
+      content: JSON.stringify({ thinking: "reply to the lead", text }),
       tool_calls: [],
       usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
       model: "fake-model",
@@ -226,7 +216,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
     };
     const ctx: AgentExecutionContext = {
       executionId,
-      organizationId: ACCOUNT_ID,
+      organizationId: ORGANIZATION_ID,
       contactId: seedContactId,
       conversationKey: `conv-${executionId}`,
       db: pool,
@@ -241,11 +231,11 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
     // Run the cadence until its first suspend (touch-1 → reply:inbound)
     const result = await runWorkflow({
       definition: sdrCadenceWorkflow,
-      input: { organizationId: ACCOUNT_ID, contactKey: seedContactKey },
+      input: { organizationId: ORGANIZATION_ID, contactKey: seedContactKey },
       context: ctx,
       store,
       executionId,
-      organizationId: ACCOUNT_ID,
+      organizationId: ORGANIZATION_ID,
       toolExecutor: async () => ({ success: true }),
     });
 
@@ -258,7 +248,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
 
     // Seed the correlation row (mirrors the onSuspended hook in C.3)
     await new CorrelationStore(pool).upsertSuspended({
-      organizationId: ACCOUNT_ID,
+      organizationId: ORGANIZATION_ID,
       contactKey: seedContactKey,
       workflowExecutionId,
       suspendToken,
@@ -277,7 +267,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
     const { workflowExecutionId, suspendToken } = await seedSuspendedCadence(seedExecId);
 
     // Verify correlation row exists (sanity)
-    const corrRow = await new CorrelationStore(pool).resolveActive(ACCOUNT_ID, CONTACT_KEY);
+    const corrRow = await new CorrelationStore(pool).resolveActive(ORGANIZATION_ID, CONTACT_KEY);
     expect(corrRow, "correlation row must exist before dispatch").not.toBeNull();
     expect(corrRow!.suspendToken).toBe(suspendToken);
 
@@ -297,7 +287,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
       {
         execution_id: inboundExecId,
         execution_token: "model-c-token-12345678901234567890",
-        organization_id: ACCOUNT_ID,
+        organization_id: ORGANIZATION_ID,
         messages: [
           { role: "user", content: "Sim, tenho interesse! Pode me enviar mais detalhes?" },
         ],
@@ -397,7 +387,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
         contactKey: C8_CONTACT_KEY,
       });
 
-    const corrRow = await new CorrelationStore(pool).resolveActive(ACCOUNT_ID, C8_CONTACT_KEY);
+    const corrRow = await new CorrelationStore(pool).resolveActive(ORGANIZATION_ID, C8_CONTACT_KEY);
     expect(corrRow, "correlation row must exist before dispatch").not.toBeNull();
 
     // Flush the replied-marker namespace so this test is isolated from others
@@ -483,7 +473,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
         {
           execution_id: firstExecId,
           execution_token: "c8-retry-token-12345678901234567890",
-          organization_id: ACCOUNT_ID,
+          organization_id: ORGANIZATION_ID,
           messages: [{ role: "user", content: INBOUND_CONTENT }],
           agent_config: {
             system_prompt: "You are an SDR assistant.",
@@ -528,7 +518,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
       {
         execution_id: retryExecId,
         execution_token: "c8-retry-token-12345678901234567890",
-        organization_id: ACCOUNT_ID,
+        organization_id: ORGANIZATION_ID,
         messages: [{ role: "user", content: INBOUND_CONTENT }],
         agent_config: {
           system_prompt: "You are an SDR assistant.",
@@ -585,7 +575,7 @@ describe.skipIf(!RUN)("Model-C hybrid bridge (integration — C.7)", () => {
       {
         execution_id: execId,
         execution_token: "zero-cost-token-12345678901234567890",
-        organization_id: ACCOUNT_ID,
+        organization_id: ORGANIZATION_ID,
         messages: [{ role: "user", content: "What services do you offer?" }],
         agent_config: {
           system_prompt: "Base system prompt only — no SDR.",

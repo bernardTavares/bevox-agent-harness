@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { Pool, Client } from 'pg';
+import { Pool } from 'pg';
 // SKILLS-05 Phase 3: legacy per-tool wrappers deleted; logic lives in the skill impls.
 import { execute as readProfile } from "../../../src/skills-builtin/memory/read-profile/read-profile.impl.js";
 import { execute as writeProfile } from "../../../src/skills-builtin/memory/write-profile/write-profile.impl.js";
@@ -21,23 +21,16 @@ const describeIntegration = runIntegration ? describe : describe.skip;
 describeIntegration('memory tools (integration)', () => {
   let pool: Pool;
   let teardown: () => Promise<void>;
-  const ACCOUNT_ID = 1;
+  const ORGANIZATION_ID = '018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b';
+  // contact_facts.source_execution_id is a UUID column.
+  const EXECUTION_ID = '018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8c';
   const CONTACT_ID = 100n;
 
   beforeAll(async () => {
     const { PostgreSqlContainer } = await import('@testcontainers/postgresql');
-    const pg = await new PostgreSqlContainer('postgres:16-alpine').start();
+    // The migrations create the `vector` extension, so the image needs pgvector.
+    const pg = await new PostgreSqlContainer('pgvector/pgvector:pg16').start();
     const url = pg.getConnectionUri();
-
-    // Migration references accounts(id) — create a minimal stub first.
-    const seed = new Client({ connectionString: url });
-    await seed.connect();
-    try {
-      await seed.query(`CREATE TABLE accounts (id SERIAL PRIMARY KEY, name TEXT)`);
-      await seed.query(`INSERT INTO accounts (id, name) VALUES (1, 'test-acc')`);
-    } finally {
-      await seed.end();
-    }
 
     await applyMigrations(url, join(__dirname, '..', '..', '..', 'migrations'));
 
@@ -57,10 +50,10 @@ describeIntegration('memory tools (integration)', () => {
     await pool.query(
       `INSERT INTO contact_profiles (organization_id, contact_id, first_seen_at, total_interactions)
        VALUES ($1, $2, now(), 1)`,
-      [ACCOUNT_ID, CONTACT_ID.toString()]
+      [ORGANIZATION_ID, CONTACT_ID.toString()]
     );
 
-    const ctx = makeToolContext({ organizationId: ACCOUNT_ID });
+    const ctx = makeToolContext({ organizationId: ORGANIZATION_ID });
     ctx.db = pool as never;
 
     const writeResult = await writeProfile(
@@ -80,7 +73,11 @@ describeIntegration('memory tools (integration)', () => {
   });
 
   it('write-fact persists a fact with confirmed flag for high confidence', async () => {
-    const ctx = makeToolContext({ organizationId: ACCOUNT_ID, conversationKey: 'conv-int' });
+    const ctx = makeToolContext({
+      organizationId: ORGANIZATION_ID,
+      conversationKey: 'conv-int',
+      executionId: EXECUTION_ID
+    });
     ctx.db = pool as never;
 
     const result = await writeFact(
@@ -98,7 +95,7 @@ describeIntegration('memory tools (integration)', () => {
     const facts = await pool.query(
       `SELECT fact_key, fact_value, confirmed FROM contact_facts
        WHERE organization_id = $1 AND contact_id = $2 AND superseded_by IS NULL`,
-      [ACCOUNT_ID, CONTACT_ID.toString()]
+      [ORGANIZATION_ID, CONTACT_ID.toString()]
     );
     expect(facts.rows).toHaveLength(1);
     expect(facts.rows[0].fact_key).toBe('favorite_color');
@@ -106,7 +103,11 @@ describeIntegration('memory tools (integration)', () => {
   });
 
   it('write-fact supersedes prior fact for same key', async () => {
-    const ctx = makeToolContext({ organizationId: ACCOUNT_ID, conversationKey: 'conv-int' });
+    const ctx = makeToolContext({
+      organizationId: ORGANIZATION_ID,
+      conversationKey: 'conv-int',
+      executionId: EXECUTION_ID
+    });
     ctx.db = pool as never;
 
     await writeFact(
@@ -123,7 +124,7 @@ describeIntegration('memory tools (integration)', () => {
       `SELECT fact_value FROM contact_facts
        WHERE organization_id = $1 AND contact_id = $2 AND fact_key = 'favorite_color'
          AND superseded_by IS NULL`,
-      [ACCOUNT_ID, CONTACT_ID.toString()]
+      [ORGANIZATION_ID, CONTACT_ID.toString()]
     );
     expect(activeFacts.rows).toHaveLength(1);
     expect(activeFacts.rows[0].fact_value).toBe('red');
