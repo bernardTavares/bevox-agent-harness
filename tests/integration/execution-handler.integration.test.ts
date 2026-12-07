@@ -21,12 +21,14 @@ const callbackMock = vi.hoisted(() => ({
     strategy?: string;
     usage?: { prompt_tokens: number; completion_tokens: number };
     proposals?: unknown[];
+    handoffReason?: string;
   }) => ({
     response_text: opts.responseText,
     sentiment: opts.sentiment ?? "neutral",
     strategy: opts.strategy ?? "direct",
     usage: opts.usage ?? { prompt_tokens: 0, completion_tokens: 0 },
     ...(opts.proposals && opts.proposals.length > 0 ? { proposals: opts.proposals } : {}),
+    ...(opts.handoffReason ? { handoff_reason: opts.handoffReason } : {}),
   }),
 }));
 
@@ -49,6 +51,8 @@ import { createAgentRouter } from "../../src/runtime/agent-router.js";
 import { BaseAgent } from "../../src/agents/base-agent.js";
 import type { AgentResult } from "../../src/agents/types.js";
 import { FakeLLMGateway } from "../fakes/llm-gateway.fake.js";
+import type { ToolDefinition } from "../../src/tools/types.js";
+import { resetRetrieverForTests, setRetriever } from "../../src/rag/registry.js";
 
 class StubAnalyzer extends BaseAgent {
   constructor() {
@@ -245,6 +249,130 @@ describe.skipIf(!RUN)("execution-handler (integration)", () => {
           m.role === "system" && m.content.includes("BASE_SP") && m.content.trim() !== "BASE_SP",
       ),
     ).toBe(false);
+  }, 60_000);
+
+  it("runs an organization's agent profile: its tools, its prompt and the consulted excerpts", async () => {
+    const PROFILE_UUID = "66666666-6666-4666-8666-666666666666";
+    const fakeGateway = new FakeLLMGateway({
+      defaultResponse: {
+        content: JSON.stringify({ thinking: "the excerpt answers it", text: "We open at 10am." }),
+        tool_calls: [],
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        model: "fake",
+        provider: "fake",
+        latency_ms: 1,
+      },
+    });
+    gatewayMock.createLLMGateway.mockReturnValue(fakeGateway);
+    callbackMock.sendComplete.mockClear();
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (AgentRegistry as any).instance = undefined;
+    UnifiedToolRegistry.resetForTests();
+    const agentRegistry = AgentRegistry.getInstance();
+    const toolRegistry = UnifiedToolRegistry.getInstance();
+
+    class QuestionAnalyzer extends BaseAgent {
+      constructor() {
+        super({
+          name: "message-analyzer",
+          type: "pipeline",
+          description: "t",
+          reasoning: { default: "direct" },
+          permissions: { required: [], denied: [] },
+        });
+      }
+      async execute(): Promise<AgentResult> {
+        return {
+          success: true,
+          output: {
+            intent: "question",
+            sentiment: "neutral",
+            sentimentConfidence: 0.5,
+            topics: [],
+            urgency: "medium",
+          },
+        };
+      }
+    }
+    // No surface agent is registered: the profile is the agent.
+    agentRegistry.register(new QuestionAnalyzer());
+
+    const stubTool = (name: string): ToolDefinition => ({
+      name,
+      description: `${name} (test)`,
+      category: "knowledge",
+      agentType: "surface",
+      parameters: { type: "object", properties: {} },
+      async execute() {
+        return { success: true as const, data: {} };
+      },
+    });
+    for (const name of ["search-faq", "request-human", "create-appointment"]) {
+      toolRegistry.registerToolDefinition(stubTool(name));
+    }
+
+    setRetriever({
+      retrieve: async () => [
+        {
+          chunkId: 7,
+          documentId: 3,
+          content: "We open at 10am, Monday to Saturday.",
+          score: 0.9,
+          source: "faq",
+          title: "Opening hours",
+          metadata: {},
+        },
+      ],
+    });
+
+    try {
+      await handleExecution(
+        {
+          execution_id: PROFILE_UUID,
+          execution_token: "a-very-long-token-value-1234567890",
+          organization_id: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a8b",
+          messages: [{ role: "user", content: "what time do you open?" }],
+          agent_config: {
+            system_prompt: "ORGANIZATION_SP",
+            agents: {
+              attendant: {
+                system_prompt: "PROFILE_SP",
+                tools: ["search-faq", "request-human"],
+                knowledge: { mode: "auto", intents: ["question"], on_no_match: "handoff" },
+              },
+            },
+            routing: { default: "attendant", complaint: "human" },
+          },
+        },
+        { db: pool, redis, agentRegistry, toolRegistry, agentRouter: createAgentRouter() },
+      );
+    } finally {
+      resetRetrieverForTests();
+    }
+
+    const systemMessages = fakeGateway.calls
+      .flatMap((c) => c.messages)
+      .filter((m) => m.role === "system")
+      .map((m) => m.content);
+
+    // The profile's prompt, followed by the excerpts, is what the agent reads.
+    const doctrine = systemMessages.find((content) => content.startsWith("PROFILE_SP"));
+    expect(doctrine).toBeDefined();
+    expect(doctrine).toContain("[1] Opening hours\nWe open at 10am, Monday to Saturday.");
+    expect(systemMessages.some((content) => content.includes("ORGANIZATION_SP"))).toBe(false);
+
+    // Only the profile's tools are described to the model.
+    const toolList = systemMessages.find((content) => content.includes("Available tools:"));
+    expect(toolList).toContain("- search-faq:");
+    expect(toolList).toContain("- request-human:");
+    expect(toolList).not.toContain("- create-appointment:");
+
+    const complete = callbackMock.sendComplete.mock.calls[0]?.[2] as Record<string, unknown>;
+    expect(complete["response_text"]).toBe("We open at 10am.");
+
+    const session = JSON.parse((await redis.get(`harness:session:${PROFILE_UUID}`)) as string);
+    expect(session.state.status).toBe("completed");
   }, 60_000);
 
   it("second call with same execution_id is deduplicated", async () => {
