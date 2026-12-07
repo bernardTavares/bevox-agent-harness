@@ -97,10 +97,7 @@ export class ContextBuilder {
     return this.assemble(compressed, true, layersFailed, layersFailedUnexpected);
   }
 
-  private async buildWithTimeout(
-    layer: ContextLayer,
-    input: ContextInput,
-  ): Promise<ContextBlock> {
+  private async buildWithTimeout(layer: ContextLayer, input: ContextInput): Promise<ContextBlock> {
     return Promise.race([layer.build(input), timeout(this.layerTimeoutMs)]);
   }
 

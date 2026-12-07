@@ -13,7 +13,11 @@ export async function execute(
 ): Promise<ToolResult> {
   const p = params as WriteProfileParams;
   if (p.contact_id == null || !p.fields) {
-    return { success: false, error: "INVALID_PARAMS", detail: "contact_id and fields are required" };
+    return {
+      success: false,
+      error: "INVALID_PARAMS",
+      detail: "contact_id and fields are required",
+    };
   }
   try {
     const profileRepo = new ContactProfileRepository(context.db);

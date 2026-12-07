@@ -4,7 +4,12 @@ import { COMPRESSIBLE_MARKER } from "../context/budget-enforcer.js";
 import type { BuiltContext, ContextBlock } from "../context/types.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 
-const block = (section: string, content: string, priority: number, compressible: boolean): ContextBlock => ({
+const block = (
+  section: string,
+  content: string,
+  priority: number,
+  compressible: boolean,
+): ContextBlock => ({
   section,
   content,
   tokenEstimate: 10,

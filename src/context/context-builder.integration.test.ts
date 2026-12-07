@@ -154,7 +154,9 @@ describe("ContextBuilder runtime (4 layers via factory)", () => {
         // MemoryLayer — facts
         .mockResolvedValueOnce({ rows: [] })
         // HistoryLayer
-        .mockResolvedValueOnce({ rows: [{ role: "Cliente", content: "Ola!", created_at: new Date() }] }),
+        .mockResolvedValueOnce({
+          rows: [{ role: "Cliente", content: "Ola!", created_at: new Date() }],
+        }),
     };
 
     const builder = createContextBuilder({ db: mockDb as never }, { layerTimeoutMs: 5000 });
@@ -177,15 +179,19 @@ describe("ContextBuilder runtime (4 layers via factory)", () => {
 
     const folded = foldContext(built, "DOCTRINE_TAIL");
     // base appears exactly once (B5)
-    expect((folded.match(/## Configuracao base/g) ?? [])).toHaveLength(1);
+    expect(folded.match(/## Configuracao base/g) ?? []).toHaveLength(1);
     // user base content present once
-    expect((folded.match(/Voce e um assistente\./g) ?? [])).toHaveLength(1);
+    expect(folded.match(/Voce e um assistente\./g) ?? []).toHaveLength(1);
     // order: head (base, rules) before doctrine before tail (memory, history)
     expect(folded.indexOf("## Configuracao base")).toBeLessThan(
       folded.indexOf("## Regras de encaminhamento"),
     );
-    expect(folded.indexOf("## Regras de encaminhamento")).toBeLessThan(folded.indexOf("DOCTRINE_TAIL"));
-    expect(folded.indexOf("DOCTRINE_TAIL")).toBeLessThan(folded.indexOf("## Informacoes do contato"));
+    expect(folded.indexOf("## Regras de encaminhamento")).toBeLessThan(
+      folded.indexOf("DOCTRINE_TAIL"),
+    );
+    expect(folded.indexOf("DOCTRINE_TAIL")).toBeLessThan(
+      folded.indexOf("## Informacoes do contato"),
+    );
     expect(folded.indexOf("## Informacoes do contato")).toBeLessThan(
       folded.indexOf("## Historico da conversa"),
     );
@@ -202,7 +208,9 @@ describe("ContextBuilder runtime (4 layers via factory)", () => {
         // MemoryLayer — facts query (Promise.all sibling) — also rejects
         .mockRejectedValueOnce(new Error("relation contact_facts does not exist"))
         // HistoryLayer — ok
-        .mockResolvedValueOnce({ rows: [{ role: "Cliente", content: "Oi", created_at: new Date() }] }),
+        .mockResolvedValueOnce({
+          rows: [{ role: "Cliente", content: "Oi", created_at: new Date() }],
+        }),
     };
 
     const builder = createContextBuilder({ db: mockDb as never }, { layerTimeoutMs: 5000 });

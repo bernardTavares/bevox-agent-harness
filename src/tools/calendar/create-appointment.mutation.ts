@@ -20,7 +20,11 @@
 import * as calendarClient from "../../integration/calendar-client.js";
 import { checkRateLimit } from "../_shared/rate-limit.js";
 
-import { MutationTool, MutationPreconditionError, type ToolContext } from "../_shared/mutation-tool.js";
+import {
+  MutationTool,
+  MutationPreconditionError,
+  type ToolContext,
+} from "../_shared/mutation-tool.js";
 
 // Re-export para retrocompat: a definição canônica agora vive no shared
 // `mutation-tool.ts` (§4.2.a). Importadores existentes continuam válidos.

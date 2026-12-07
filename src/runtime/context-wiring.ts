@@ -92,10 +92,7 @@ export function setContextSpanAttributes(span: Span, built: BuiltContext): void 
   // => b.section).
   span.setAttribute("context.layers.used", built.blocks.map((b) => b.section).join(","));
   span.setAttribute("context.layers.failed", built.layersFailed.join(","));
-  span.setAttribute(
-    "context.layers.failed_unexpected",
-    built.layersFailedUnexpected.join(","),
-  );
+  span.setAttribute("context.layers.failed_unexpected", built.layersFailedUnexpected.join(","));
   span.setAttribute("context.layers.count", built.blocks.length);
   span.setAttribute("context.total_tokens", built.totalTokens);
 }
