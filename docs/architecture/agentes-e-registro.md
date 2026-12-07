@@ -472,3 +472,39 @@ Se a intenção for nova (não produzida pelo `MessageAnalyzerAgent`), também a
 | `src/agents/pipeline/memory-extractor.agent.ts` | Agente `memory-extractor` |
 | `src/agents/surface/scheduler.agent.ts` | Agente `scheduler` |
 | `src/runtime/agent-router.ts` | `AgentRouter`, `DEFAULT_ROUTE_RULES`, `RouteRule` |
+
+---
+
+## Perfil de agente por organização
+
+O agente de superfície pode vir do despacho, em vez do registro. Uma organização que envia `agent_config.agents` e `agent_config.routing` (contrato 1.1.0) é atendida pelos perfis que descreveu. Sem os dois campos, vale o agente registrado e a tabela global de `src/runtime/agent-router.ts`.
+
+| Peça | Arquivo | O que faz |
+|---|---|---|
+| Leitura e validação | `src/agents/profile/schema.ts` | Confere nomes, limites, blocos de cada perfil e o roteamento |
+| Decisão | `src/agents/profile/resolve.ts` | Perfis e intenção viram: caminho embutido, pessoa ou perfil. O perfil vira uma `AgentDefinition` |
+| Consulta | `src/agents/profile/knowledge-consult.ts` | Busca na base antes do primeiro passo, quando o perfil pede |
+
+O que um perfil define:
+
+- **Prompt e modelo.** O `system_prompt` do perfil substitui o da organização para o agente de superfície. O `model` vale para as chamadas do agente; a classificação e a extração de memória, que rodam antes da escolha do perfil, seguem com o `default_model`. Uma rota de `LLM_MODEL_ROUTING` continua valendo por cima.
+- **Motor.** `reasoning.default` escolhe o motor. O agente só troca de motor se o perfil disser para qual (`escalation.escalate_to`). Um passo que falha é tentado de novo, a não ser com `on_failure: abort`.
+- **Ferramentas.** `tools` é a lista do que o modelo pode chamar. Todo o resto registrado é negado pela camada de permissão e não é descrito ao modelo. `skills` e `account_denied_tools` do despacho continuam valendo por cima.
+- **Consulta à base.** Com `knowledge.mode: tool` (o padrão), o harness não busca nada sozinho: o modelo busca se `search-faq` estiver em `tools`. Com `knowledge.mode: auto`, o harness busca na fonte `faq` da organização com as falas do cliente ainda sem resposta, nas intenções de `knowledge.intents` (sem a lista, em toda intenção roteada ao perfil). Os trechos a partir de `min_score` entram depois do prompt do perfil, do mais relevante ao menos relevante, até `max_tokens` (padrão 1000). Esse teto conta só os trechos, não a linha de cabeçalho do bloco; um trecho que não cabe inteiro fica de fora, e se nem o melhor couber, ele entra cortado. Os trechos são acrescentados depois do corte de `agent_config.max_context_tokens`: esse orçamento comprime o prompt do perfil e nunca corta os trechos. Sem trecho, ou com a busca indisponível, `on_no_match` decide: `answer` (o padrão) roda o agente sem trechos, `handoff` passa a conversa para uma pessoa com `handoff_reason` `no_knowledge_match` ou `knowledge_unavailable`. Antes desse callback, o handler grava uma auditoria de execução do tipo `escalation` com o motivo, a intenção e o nome do perfil.
+
+O roteamento aponta cada intenção para o nome de um perfil ou para `human`. `default` é obrigatório e vale para as intenções não listadas. O nome de um perfil é kebab-case em minúsculas (`^[a-z][a-z0-9-]{0,39}$`), e `human` e `request-human` são reservados. Uma organização tem de 1 a 8 perfis.
+
+Erros:
+
+- Um conjunto que o contrato recusa torna o despacho improcessável.
+- Um perfil que lista uma ferramenta não registrada encerra a execução como falha, sem resposta e sem nova tentativa (`AgentProfileError`).
+
+Cada execução com perfil gera uma linha de log `agent.profile` com o perfil, a intenção, o estado da consulta e as fontes por identificador e nota, sem o texto dos trechos.
+
+Limites desta versão:
+
+- O caminho de vendas (o desvio da cadência, que roda antes do roteamento) ignora os perfis e segue com o agente registrado.
+- Com `sdr_profile` ativo, o prompt do perfil recebe a doutrina de vendas, mas não o estado de vendas por contato.
+- A saída do construtor de contexto (`CONTEXT_BUILDER_ENABLED`) não é usada com perfil; o handler registra um aviso no log.
+- O perfil é escolhido depois da classificação. Um perfil com ferramenta desconhecida só falha depois dessa chamada ao modelo.
+- Um perfil não aponta para workflow.

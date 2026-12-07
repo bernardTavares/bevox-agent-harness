@@ -21,6 +21,7 @@ Campos obrigatórios (pós-ADR-019 organization_id-native):
   O harness mostra a conversa inteira ao modelo e responde às falas do cliente
   depois da última resposta ou evento (`src/agents/conversation.ts`).
 - `agent_config: { system_prompt, default_model? }`
+- `agent_config.agents` e `agent_config.routing` (contrato 1.1.0, opcionais e sempre juntos): perfis de agente da organização e o destino de cada intenção. Validados por `src/agents/profile/schema.ts`; conjunto inválido torna o despacho improcessável. Sem eles, vale o agente registrado.
 - `skills: string[]` (PERM-05: **allowlist** plano de tool names; ver §"Layer-2 permission model" abaixo)
 - `account_denied_tools: string[]` (PERM-05: **blacklist** plano, opcional)
 

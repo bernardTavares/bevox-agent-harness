@@ -183,6 +183,8 @@ Quando o resultado é `"request-human"`, o handler envia imediatamente um callba
 
 Caso `AgentRouter` não tenha sido injetado no harness, o fallback direto é `"scheduler"` (se registrado) ou `"request-human"`.
 
+Quando o despacho traz perfis de agente (`agent_config.agents` e `routing`), o roteamento usa a tabela da organização no lugar da global, e o agente é o perfil escolhido. Antes do laço do agente, o perfil pode pedir uma consulta à base de conhecimento. Ver "Perfil de agente por organização" em `agentes-e-registro.md`.
+
 ### 7. Build de Contexto (5 Camadas)
 
 Após identificar o agente de superfície, o handler constrói o contexto de permissões em 5 camadas via `buildPermissionContext`:
