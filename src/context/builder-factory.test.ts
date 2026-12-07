@@ -35,9 +35,11 @@ describe("createContextBuilder", () => {
     const registryRecall = { recall: vi.fn() } as never;
     setSemanticRecall(registryRecall);
     const builder = createContextBuilder({ db });
-    const memoryLayer = (builder as unknown as { layers: { name: string; opts?: unknown }[] }).layers.find(
-      (l) => l.name === "memory",
-    ) as unknown as { opts: { semanticRecall: unknown; factsRepo: unknown } };
+    const memoryLayer = (
+      builder as unknown as { layers: { name: string; opts?: unknown }[] }
+    ).layers.find((l) => l.name === "memory") as unknown as {
+      opts: { semanticRecall: unknown; factsRepo: unknown };
+    };
     expect(memoryLayer.opts.semanticRecall).toBe(registryRecall);
     expect(memoryLayer.opts.factsRepo).toBeDefined();
   });

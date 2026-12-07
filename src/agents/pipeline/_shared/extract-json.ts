@@ -118,9 +118,7 @@ export function extractJsonObject<T = unknown>(raw: string): T {
 
   const sliced = sliceFirstBalancedObject(defenced);
   if (sliced === null) {
-    throw new JsonExtractionError(
-      "LLM output does not contain a JSON object",
-    );
+    throw new JsonExtractionError("LLM output does not contain a JSON object");
   }
 
   try {

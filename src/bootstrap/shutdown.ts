@@ -150,10 +150,7 @@ export function registerShutdownHandlers(resources: ShutdownResources): void {
       }
 
       clearTimers();
-      logger.info(
-        { event: "shutdown.graceful_complete", signal },
-        "Graceful shutdown complete",
-      );
+      logger.info({ event: "shutdown.graceful_complete", signal }, "Graceful shutdown complete");
     } catch (err) {
       clearTimers();
       logger.error({ event: "shutdown.error", signal, err }, "Error during shutdown");

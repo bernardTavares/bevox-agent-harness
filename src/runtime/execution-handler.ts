@@ -71,11 +71,7 @@ import { enforceBudget } from "../context/budget-enforcer.js";
 import { createContextBuilder } from "../context/builder-factory.js";
 import { computeCalibrationRatio } from "../context/calibration.js";
 import { isUsingFallbackTokenizer } from "../context/tokenizer.js";
-import {
-  buildContextInput,
-  foldContext,
-  setContextSpanAttributes,
-} from "./context-wiring.js";
+import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
 
 const config = getHarnessConfig();
@@ -459,8 +455,8 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
     // CTX-01/CTX-02 (Model-C, B4): enforce the token budget before reasoning,
     // mirroring the ReAct gate (handleExecution :1312). Model-C had NO gate
     // before this. Tools are counted but never trimmed.
-    const budgetRawMc = (agentContext as { agentConfig?: { maxContextTokens?: unknown } }).agentConfig
-      ?.maxContextTokens;
+    const budgetRawMc = (agentContext as { agentConfig?: { maxContextTokens?: unknown } })
+      .agentConfig?.maxContextTokens;
     const budgetTokensMc =
       typeof budgetRawMc === "number" && Number.isFinite(budgetRawMc) && budgetRawMc > 0
         ? budgetRawMc
@@ -852,10 +848,7 @@ export async function runSurfaceAgentLoop(
     // condenada → terminal `aborted_timeout` (`wall_clock_timeout` é mapeado
     // pro mesmo desfecho que `phase_timeout` no boundary). `retryable:false`:
     // re-rodar a MESMA execução só re-estoura o mesmo deadline absoluto.
-    if (
-      agentContext.deadlineMs != null &&
-      Date.now() >= agentContext.deadlineMs
-    ) {
+    if (agentContext.deadlineMs != null && Date.now() >= agentContext.deadlineMs) {
       throw new ExecutionAbortError(
         "wall_clock_timeout",
         `Execution exceeded wall-clock deadline (deadline=${agentContext.deadlineMs}, now=${Date.now()})`,
@@ -1747,7 +1740,9 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
                 snapshot,
                 analyzerOutput.sdrSubMode,
               );
-              agentContext.systemPrompt = foldContext(builtContext, doctrineTail, { withMarker: true });
+              agentContext.systemPrompt = foldContext(builtContext, doctrineTail, {
+                withMarker: true,
+              });
             } else {
               agentContext.systemPrompt = composeSystemPrompt(
                 systemPrompt,
@@ -1986,8 +1981,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           // `extractProposal` retorna `undefined` para results
           // convencionais — zero-cost no caminho autonomous_supervised.
           // Reusa o resultado já computado no bloco de auditoria acima.
-          const proposal =
-            MUTATION_TOOL_NAMES.has(tool.name) ? extractProposal(result) : undefined;
+          const proposal = MUTATION_TOOL_NAMES.has(tool.name) ? extractProposal(result) : undefined;
           if (proposal !== undefined) {
             proposalsAccumulator.push(withProposalKey(proposal, toolContext));
             logger.info(

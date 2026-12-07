@@ -17,16 +17,9 @@ const logger = createLogger({ name: "execution-audit" });
  * `filter_evaluation` rows are written by {@link PermissionAuditLogger}; this
  * module never emits them.
  */
-export type ExecutionAuditActionType =
-  | "escalation"
-  | "mutation_execution"
-  | "proposal";
+export type ExecutionAuditActionType = "escalation" | "mutation_execution" | "proposal";
 
-export type ExecutionAuditResult =
-  | "success"
-  | "failure"
-  | "pending_approval"
-  | "proposed";
+export type ExecutionAuditResult = "success" | "failure" | "pending_approval" | "proposed";
 
 export interface ExecutionAuditEntry {
   executionId: string;
