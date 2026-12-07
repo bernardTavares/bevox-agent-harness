@@ -6,8 +6,10 @@ import { UnrecoverableError } from "bullmq";
 import { renderConversation, type ConversationTurn } from "../agents/conversation.js";
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
-import { readAgentProfiles } from "../agents/profile/schema.js";
 import type { AgentStreamCallback } from "../agents/execution-context.js";
+import { consultKnowledge } from "../agents/profile/knowledge-consult.js";
+import { AgentProfileError, resolveExecutionAgent } from "../agents/profile/resolve.js";
+import { readAgentProfiles } from "../agents/profile/schema.js";
 import { getEnv } from "../config/env.js";
 import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
 import { StreamPublisher } from "./stream-publisher.js";
@@ -40,7 +42,10 @@ import { strategyRouter } from "../reasoning/strategy-router.js";
 import type { AgentRouter } from "./agent-router.js";
 import { createEvalSamplingHook, runPostExecutionHooks } from "./hooks/index.js";
 
-import { buildPermissionContext } from "../permissions/permission-context.js";
+import {
+  buildPermissionContext,
+  deriveAccountDeniedTools,
+} from "../permissions/permission-context.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
 import type { LLMGateway } from "../integration/llm-gateway.js";
 import { isValidModelString } from "../integration/llm/model-id.js";
@@ -74,6 +79,7 @@ import { computeCalibrationRatio } from "../context/calibration.js";
 import { isUsingFallbackTokenizer } from "../context/tokenizer.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
+import { getRetriever } from "../rag/registry.js";
 
 const config = getHarnessConfig();
 const logger = createLogger({ name: "execution-handler", level: config.harness.logLevel });
@@ -1573,11 +1579,20 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           },
         );
 
-        // 6. Route to surface agent
+        // 6. Route to surface agent. An organization that sends agent
+        // profiles (agent_config.agents + routing) is routed by its own
+        // table; without them the global router decides, as before.
+        const resolution = resolveExecutionAgent({
+          agentConfig: agentConfigRaw,
+          intent: analyzerOutput.intent,
+          knownToolNames: toolRegistry.all().map((t) => t.name),
+        });
         const agentName = await withSpan(
           "execution.router.resolve",
           { intent: analyzerOutput.intent },
           async () => {
+            if (resolution.kind === "human") return "request-human";
+            if (resolution.kind === "profile") return resolution.name;
             if (agentRouter) {
               return agentRouter.resolve(analyzerOutput.intent, agentRegistry);
             }
@@ -1595,7 +1610,8 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             toolName: "request-human",
             actionType: "escalation",
             actionDetails: {
-              escalation_reason: "router_no_surface_agent",
+              escalation_reason:
+                resolution.kind === "human" ? "routed_to_human" : "router_no_surface_agent",
               path: "main",
               strategy: "request-human",
               intent: analyzerOutput.intent,
@@ -1628,8 +1644,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         }
 
         // 7. Resolve surface agent + build permitted tool list
-        const surfaceAgent = agentRegistry.resolve(agentName);
-        const agentDef = surfaceAgent.definition;
+        const agentDef =
+          resolution.kind === "profile"
+            ? resolution.definition
+            : agentRegistry.resolve(agentName).definition;
 
         // 7a. Workflow precedence — if the agent declares a workflow id,
         //     dispatch to the workflow engine and skip reasoning entirely.
@@ -1762,6 +1780,97 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           }
         }
 
+        // 7a'. Agent profile of the organization: its prompt, its model and,
+        // when the profile asks for it, the knowledge consult before the
+        // first step. Runs after the sales-state recompose above, so the
+        // profile's prompt is what the agent reads.
+        if (resolution.kind === "profile") {
+          agentContext.systemPrompt = composeSystemPrompt(resolution.systemPrompt, sdrProfile);
+          if (builtContext) {
+            logger.warn(
+              { execution_id, profile: resolution.name },
+              "Context builder output is not used for an agent profile",
+            );
+          }
+          if (resolution.model) {
+            agentContext.llmClient = new LlmClientBridge(gatewayFor(resolution.model), {
+              routing: getModelRouting(),
+              gatewayFor,
+            });
+            agentContext.accountConfig = {
+              llmModel: resolution.model.split("/")[1] ?? config.llm.model,
+              llmProvider: resolution.model.split("/")[0] ?? config.llm.provider,
+            };
+          }
+
+          const consult = await consultKnowledge({
+            policy: resolution.knowledge,
+            intent: analyzerOutput.intent,
+            turns: payload.messages,
+            organizationId,
+            retriever: getRetriever(),
+            defaults: { topK: env_.RAG_TOP_K_DEFAULT, minScore: env_.RAG_MIN_SCORE },
+          });
+          rootSpan.setAttribute("agent.profile", resolution.name);
+          rootSpan.setAttribute("knowledge.status", consult.status);
+          // Sources by id and score only: no excerpt text in the log.
+          logger.info(
+            {
+              event: "agent.profile",
+              execution_id,
+              profile: resolution.name,
+              intent: analyzerOutput.intent,
+              knowledge: consult.status,
+              sources:
+                consult.status === "found"
+                  ? consult.excerpts.map((e) => ({
+                      document_id: e.documentId,
+                      chunk_id: e.chunkId,
+                      score: e.score,
+                    }))
+                  : [],
+            },
+            "Agent profile applied",
+          );
+          if (consult.status === "unavailable") {
+            logger.error(
+              { execution_id, profile: resolution.name, reason: consult.reason },
+              "Knowledge consult could not run",
+            );
+          }
+
+          const nothingToUse = consult.status === "none" || consult.status === "unavailable";
+          if (nothingToUse && resolution.knowledge.onNoMatch === "handoff") {
+            await sendComplete(
+              execution_id,
+              execution_token,
+              buildCompletePayload({
+                responseText: "",
+                sentiment: analyzerOutput.sentiment,
+                strategy: "request-human",
+                handoffReason:
+                  consult.status === "none" ? "no_knowledge_match" : "knowledge_unavailable",
+              }),
+              completeKey(execution_id, organizationId, "request-human"),
+            );
+            await sessionStore.update(execution_id, {
+              status: "completed",
+              completedAt: new Date().toISOString(),
+            });
+            devBus?.emitEvent({
+              kind: "execution.completed",
+              executionId: execution_id,
+              ts: Date.now(),
+              durationMs: Date.now() - devStartTs,
+              status: "ok",
+            });
+            return;
+          }
+          if (consult.status === "found") {
+            agentContext.systemPrompt = `${agentContext.systemPrompt}\n\n${consult.block}`;
+          }
+        }
+
         const { permittedTools } = await withSpan(
           "execution.permissions.filter",
           { "agent.name": agentDef.name },
@@ -1779,6 +1888,19 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               payload,
               unavailableTools,
               allKnownToolNames,
+              // A profile lists what its agent may use. Everything else that
+              // is registered is denied, on top of the organization's own
+              // allowlist and denylist.
+              ...(resolution.kind === "profile"
+                ? {
+                    accountDeniedTools: Array.from(
+                      new Set([
+                        ...deriveAccountDeniedTools(payload, allKnownToolNames),
+                        ...resolution.deniedTools,
+                      ]),
+                    ),
+                  }
+                : {}),
             });
             return { permittedTools: filterPermittedTools(allTools, agentDef, permCtx) };
           },
@@ -2298,7 +2420,9 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // NoUsableAnswerError is terminal for the same reason: the
         // /complete(failed) above already told the backend, which hands the
         // conversation to a human. A retry would only re-run the LLM.
-        if (abort || err instanceof NoUsableAnswerError) {
+        // AgentProfileError is terminal too: the organization's configuration
+        // will not get better on a retry.
+        if (abort || err instanceof NoUsableAnswerError || err instanceof AgentProfileError) {
           return;
         }
 
