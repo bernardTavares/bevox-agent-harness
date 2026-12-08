@@ -38,7 +38,7 @@ import {
   buildCompletePayload,
   sendComplete,
   sendStream,
-  sendTrace,
+  sendTraces,
   updateStatus,
 } from "../../../src/integration/bevox-callback.js";
 import { parseExecutionPayload } from "../../../src/runtime/execution-handler.js";
@@ -122,7 +122,7 @@ describe("contract: callback HTTP methods (paths)", () => {
     return Object.keys(item!).filter((k) => HTTP_METHODS.includes(k));
   }
 
-  const callbacks: Array<[string, string, () => Promise<void>]> = [
+  const callbacks: Array<[string, string, () => Promise<unknown>]> = [
     [
       "/api/v1/executions/{id}/status",
       "/api/v1/executions/exec-1/status",
@@ -138,12 +138,14 @@ describe("contract: callback HTTP methods (paths)", () => {
       "/api/v1/executions/{id}/traces",
       "/api/v1/executions/exec-1/traces",
       () =>
-        sendTrace("exec-1", "tok", {
-          step: 1,
-          type: "thought",
-          content: "x",
-          timestamp: new Date(0).toISOString(),
-        }),
+        sendTraces("exec-1", "tok", [
+          {
+            step: 1,
+            type: "thought",
+            content: "x",
+            timestamp: new Date(0).toISOString(),
+          },
+        ]),
     ],
     [
       "/api/v1/executions/{id}/stream",

@@ -6,6 +6,14 @@ const logger = createLogger({ name: "bevox-callback", level: config.harness.logL
 
 const BASE_URL = config.bevox.callbackBaseUrl;
 
+/** Headers every callback sends. */
+function callbackHeaders(token: string): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    "X-Execution-Token": token,
+  };
+}
+
 /**
  * C10 — quando `idempotencyKey` é fornecido, injeta header
  * `Idempotency-Key` (ADR-023 / PRD §13.3). Backend de-duplica callbacks
@@ -19,10 +27,7 @@ async function post(
   idempotencyKey?: string,
 ): Promise<void> {
   const url = `${BASE_URL}${path}`;
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "X-Execution-Token": token,
-  };
+  const headers = callbackHeaders(token);
   if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   const res = await fetch(url, {
     method: "POST",
@@ -130,13 +135,79 @@ export function buildCompletePayload(opts: BuildCompleteOptions): CompletePayloa
   };
 }
 
-export async function sendTrace(
+/** Timeout of one `/traces` call. Shorter than the other callbacks': traces never hold an execution. */
+const TRACES_TIMEOUT_MS = 5000;
+
+/**
+ * A `/traces` call that failed. `status` is the HTTP status of a non-2xx
+ * answer; it is undefined for a network error or a timeout. The message holds
+ * only the status: never the response body nor anything of the entries.
+ */
+export class TraceSendError extends Error {
+  readonly status: number | undefined;
+
+  constructor(status: number | undefined) {
+    super(
+      status === undefined
+        ? "Bevox traces callback failed: network error or timeout"
+        : `Bevox traces callback failed: ${status}`,
+    );
+    this.name = "TraceSendError";
+    this.status = status;
+  }
+}
+
+/** What the backend did with a batch: `accepted` stored, `rejected` refused (contract 1.2.0). */
+export interface SendTracesResult {
+  accepted: number;
+  rejected: number;
+}
+
+/**
+ * Sends a batch of trace steps (`POST /traces`, 1 to 100 entries, contract
+ * 1.2.0). Returns the counts of the answer; a count that is missing or not a
+ * non-negative integer reads as 0, so an older backend's answer, even with no
+ * JSON body, gives `{ accepted: 0, rejected: 0 }`.
+ *
+ * Throws a TraceSendError on a non-2xx answer (with its status) and on a
+ * network error or a timeout (without one). No retry here: the trace recorder
+ * decides.
+ */
+export async function sendTraces(
   executionId: string,
   token: string,
-  trace: TraceEntry,
-): Promise<void> {
-  await post(`/api/v1/executions/${executionId}/traces`, token, { traces: [trace] });
-  logger.debug({ executionId }, "Sent trace");
+  entries: TraceEntry[],
+): Promise<SendTracesResult> {
+  let res: Response;
+  try {
+    res = await fetch(`${BASE_URL}/api/v1/executions/${executionId}/traces`, {
+      method: "POST",
+      headers: callbackHeaders(token),
+      body: JSON.stringify({ traces: entries }),
+      signal: AbortSignal.timeout(TRACES_TIMEOUT_MS),
+    });
+  } catch {
+    // The cause is left out on purpose: the error stays free of request data.
+    throw new TraceSendError(undefined);
+  }
+
+  // Read (and, on failure, discard) the body; it never goes into the error.
+  const text = await res.text().catch(() => "");
+  if (!res.ok) throw new TraceSendError(res.status);
+
+  let answer: unknown;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    answer = undefined;
+  }
+  const fields =
+    typeof answer === "object" && answer !== null ? (answer as Record<string, unknown>) : {};
+  return { accepted: countOf(fields["accepted"]), rejected: countOf(fields["rejected"]) };
+}
+
+function countOf(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 export async function sendStream(
