@@ -516,6 +516,16 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
     expect(answer?.required).toBeUndefined();
   });
 
+  it("the /traces description says the token stays valid for 10 minutes after the end", () => {
+    const tracesPath = spec.paths["/api/v1/executions/{id}/traces"] as {
+      post: { description: string };
+    };
+    // The harness sends its last batch after /complete, so the backend keeps
+    // accepting trace steps for a short, declared time after the execution ends.
+    const text = tracesPath.post.description.replace(/\s+/g, " ");
+    expect(text).toContain("por até 10 minutos depois do fim da execução");
+  });
+
   it("the 1.1.0 dead_letter body is still valid", () => {
     expect(
       validateStatus({
