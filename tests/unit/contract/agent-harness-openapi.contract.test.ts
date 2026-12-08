@@ -491,6 +491,31 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
     expect(statusSchema.properties!["status"]!.enum).toEqual(["running", "dead_letter"]);
   });
 
+  it("a /traces batch carries from 1 to 100 entries", () => {
+    const tracesPath = spec.paths["/api/v1/executions/{id}/traces"] as {
+      post: { requestBody: { content: { "application/json": { schema: Schema } } } };
+    };
+    const list = (
+      tracesPath.post.requestBody.content["application/json"].schema as {
+        properties: { traces: { minItems?: number; maxItems?: number } };
+      }
+    ).properties.traces;
+    expect([list.minItems, list.maxItems]).toEqual([1, 100]);
+  });
+
+  it("the /traces answer counts what was stored and what was refused, both optional", () => {
+    const tracesPath = spec.paths["/api/v1/executions/{id}/traces"] as {
+      post: { responses: Record<string, { content?: { "application/json": { schema: Schema } } }> };
+    };
+    const answer = tracesPath.post.responses["200"]?.content?.["application/json"].schema as
+      | { required?: string[]; properties: Record<string, { type: string; minimum: number }> }
+      | undefined;
+    expect(answer?.properties["accepted"]).toMatchObject({ type: "integer", minimum: 0 });
+    expect(answer?.properties["rejected"]).toMatchObject({ type: "integer", minimum: 0 });
+    // A backend older than 1.2.0 answers without `rejected`: neither is required.
+    expect(answer?.required).toBeUndefined();
+  });
+
   it("the 1.1.0 dead_letter body is still valid", () => {
     expect(
       validateStatus({
