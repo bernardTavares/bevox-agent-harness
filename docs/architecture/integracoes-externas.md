@@ -172,8 +172,10 @@ Todas as chamadas enviam o header `X-Execution-Token: {token}`, onde `token` é 
 
 ```
 POST /api/v1/executions/{executionId}/status
-Body: { status: string }
+Body: { status: string, attempt?: number }
 ```
+
+`attempt` (contrato 1.2.0, opcional, inteiro ≥ 1) é o número da tentativa que começa, enviado com `running`.
 
 Chamado no **início** da execução (status `running`) e ao **final** (status `completed` ou `failed`). Permite que a plataforma Bevox reflita o estado atual da execução em tempo real.
 
@@ -184,14 +186,22 @@ POST /api/v1/executions/{executionId}/traces
 Body: { traces: [TraceEntry] }
 ```
 
-Chamado a cada passo relevante do raciocínio do agente. Um `TraceEntry` contém:
+Chamado a cada passo relevante do raciocínio do agente. Um `TraceEntry` contém (contrato 1.2.0; os quatro primeiros são obrigatórios, os demais opcionais):
 
 | Campo | Tipo | Valores possíveis |
 |---|---|---|
-| `step` | `number` | Número sequencial do passo |
-| `type` | `string` | `"thought"`, `"action"`, `"observation"` |
-| `content` | `string` | Conteúdo textual do passo |
+| `step` | `number` | Ordem do passo dentro da tentativa (inteiro ≥ 0) |
+| `type` | `string` | `"thought"`, `"action"`, `"observation"`, `"classification"`, `"retrieval"`, `"llm"`, `"tool_call"`, `"outcome"` |
+| `content` | `string` | Resumo do passo, até 2.000 caracteres |
 | `timestamp` | `string` | ISO 8601 |
+| `name` | `string` | Nome do passo, da ferramenta ou papel da chamada ao modelo, até 120 caracteres |
+| `attempt` | `number` | Tentativa do passo (inteiro ≥ 1); ausente vale 1 |
+| `duration_ms` | `number` | Inteiro ≥ 0 |
+| `model` | `string` | Modelo chamado, até 120 caracteres |
+| `usage` | `{ prompt_tokens?, completion_tokens? }` | Inteiros ≥ 0 |
+| `cost_usd_cents` | `number` | Custo em centavos de dólar, inteiro ≥ 0 |
+| `input`, `output` | qualquer JSON | Resumos mascarados e cortados |
+| `is_error` | `boolean` | Passo terminou em erro |
 
 #### 3. Streaming de resposta — `sendStream`
 

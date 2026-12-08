@@ -37,11 +37,37 @@ async function post(
   }
 }
 
+/**
+ * `components.schemas.TraceEntry` in openapi/agent-harness-v1.yaml (1.2.0).
+ * The four required fields are the 1.1.0 ones; the rest are optional.
+ * Limits (`content` ≤ 2000, `name`/`model` ≤ 120, integers ≥ 0, `attempt` ≥ 1)
+ * live in the contract.
+ */
 export interface TraceEntry {
   step: number;
-  type: "thought" | "action" | "observation";
+  type:
+    | "thought"
+    | "action"
+    | "observation"
+    | "classification"
+    | "retrieval"
+    | "llm"
+    | "tool_call"
+    | "outcome";
   content: string;
   timestamp: string;
+  name?: string;
+  /** Attempt the step belongs to (1-based); absent means 1. */
+  attempt?: number;
+  duration_ms?: number;
+  model?: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  cost_usd_cents?: number;
+  /** Masked, truncated summary of the step's input. */
+  input?: unknown;
+  /** Masked, truncated summary of the step's output. */
+  output?: unknown;
+  is_error?: boolean;
 }
 
 export interface StreamChunk {
@@ -136,6 +162,8 @@ export interface StatusMeta {
   action?: "retry_exhausted";
   failedReason?: string;
   attemptsMade?: number;
+  /** Contrato 1.2.0: número da tentativa (≥ 1), enviado com `running`. */
+  attempt?: number;
   idempotencyKey?: string; // ADR-023 — vira header `Idempotency-Key`, não body
 }
 

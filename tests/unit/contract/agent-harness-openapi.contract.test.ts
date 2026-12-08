@@ -18,12 +18,18 @@
  *    ("wa" | "ig"). The harness does not translate channels: it preserves
  *    `conversation` as sent (the backend sends `{id, channel_account_id}`).
  *
+ *  - trace steps and the attempt (1.2.0): `TraceEntry` and the `/status` body
+ *    are validated with Ajv (JSON Schema 2020-12, the dialect of OpenAPI 3.1)
+ *    straight from the YAML, so the accepted and refused shapes are the
+ *    spec's, not a copy of it.
+ *
  * The YAML is the source of truth: each assertion reads it first, then checks
  * the runtime against it.
  */
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import * as Ajv2020Ns from "ajv/dist/2020.js";
 import yaml from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -281,10 +287,6 @@ describe("contract: agent profiles (AgentConfig.agents / AgentConfig.routing, 1.
   type Loose = Record<string, any>;
   const schemas = spec.components.schemas as unknown as Record<string, Loose>;
 
-  it("the contract is at version 1.1.0", () => {
-    expect((spec as unknown as { info: { version: string } }).info.version).toBe("1.1.0");
-  });
-
   it("Intent lists the closed vocabulary of the harness, in the same order", () => {
     expect(schemas["Intent"]?.enum).toEqual([...INTENTS]);
   });
@@ -377,5 +379,126 @@ describe("contract: a dispatch with agent profiles", () => {
     expect(() => parseExecutionPayload(dispatchWith({ agents: PROFILES.agents }))).toThrow(
       /agents was sent without routing/,
     );
+  });
+});
+
+describe("contract: version", () => {
+  it("the contract is at version 1.2.0", () => {
+    expect((spec as unknown as { info: { version: string } }).info.version).toBe("1.2.0");
+  });
+});
+
+describe("contract: trace steps and the attempt on running (1.2.0)", () => {
+  // Ajv ships as CJS; under ESM the constructor may sit on `.default`.
+  type Validate = ((data: unknown) => boolean) & { errors?: unknown };
+  type AjvCtor = new (opts?: Record<string, unknown>) => {
+    compile: (schema: object) => Validate;
+  };
+  const Ajv2020 =
+    (Ajv2020Ns as unknown as { default?: AjvCtor }).default ?? (Ajv2020Ns as unknown as AjvCtor);
+  // `strict: false` tolerates the OpenAPI-only `example` keyword; formats such
+  // as `date-time` are not checked (no ajv-formats in the dependencies).
+  const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
+
+  const traceSchema = spec.components.schemas["TraceEntry"]!;
+  const validateTrace = ajv.compile(traceSchema);
+
+  const statusPath = spec.paths["/api/v1/executions/{id}/status"] as {
+    post: { requestBody: { content: { "application/json": { schema: Schema } } } };
+  };
+  const statusSchema = statusPath.post.requestBody.content["application/json"].schema;
+  const validateStatus = ajv.compile(statusSchema);
+
+  const minimalTrace = {
+    step: 0,
+    type: "observation",
+    content: "Found three free slots tomorrow.",
+    timestamp: "2026-01-01T10:00:00.000Z",
+  };
+
+  const fullTrace = {
+    step: 3,
+    type: "llm",
+    content: "Model answered with a tool call.",
+    timestamp: "2026-01-01T10:00:01.250Z",
+    name: "reason",
+    attempt: 2,
+    duration_ms: 840,
+    model: "openai/gpt-4o-mini",
+    usage: { prompt_tokens: 1200, completion_tokens: 85 },
+    cost_usd_cents: 1,
+    input: { messages: 4 },
+    output: { tool: "read-calendar" },
+    is_error: false,
+  };
+
+  it("TraceEntry keeps exactly the four required fields of 1.1.0", () => {
+    expect(traceSchema.required).toEqual(["step", "type", "content", "timestamp"]);
+  });
+
+  it("type keeps the 1.1.0 values and adds the new kinds of step", () => {
+    expect(traceSchema.properties!["type"]!.enum).toEqual([
+      "thought",
+      "action",
+      "observation",
+      "classification",
+      "retrieval",
+      "llm",
+      "tool_call",
+      "outcome",
+    ]);
+  });
+
+  it("caps content at 2000 and name and model at 120 characters", () => {
+    expect(traceSchema.properties!["content"]!.maxLength).toBe(2000);
+    expect(traceSchema.properties!["name"]!.maxLength).toBe(120);
+    expect(traceSchema.properties!["model"]!.maxLength).toBe(120);
+  });
+
+  it("a trace with only the four required fields is valid", () => {
+    expect(validateTrace(minimalTrace), JSON.stringify(validateTrace.errors)).toBe(true);
+  });
+
+  it("a trace with every optional field is valid", () => {
+    expect(validateTrace(fullTrace), JSON.stringify(validateTrace.errors)).toBe(true);
+  });
+
+  it.each([
+    ["attempt 0", { ...fullTrace, attempt: 0 }],
+    ["an unknown type", { ...minimalTrace, type: "reflection" }],
+    ["a negative duration", { ...fullTrace, duration_ms: -1 }],
+    ["a negative cost", { ...fullTrace, cost_usd_cents: -1 }],
+    ["a fractional token count", { ...fullTrace, usage: { prompt_tokens: 1.5 } }],
+    ["content over 2000 characters", { ...minimalTrace, content: "x".repeat(2001) }],
+    ["a model name over 120 characters", { ...fullTrace, model: "m".repeat(121) }],
+    ["is_error as a string", { ...fullTrace, is_error: "no" }],
+  ])("a trace with %s is not valid", (_label, trace) => {
+    expect(validateTrace(trace)).toBe(false);
+  });
+
+  it("the /status body accepts running with or without an attempt of 1 or more", () => {
+    expect(validateStatus({ status: "running" })).toBe(true);
+    expect(validateStatus({ status: "running", attempt: 1 })).toBe(true);
+    expect(validateStatus({ status: "running", attempt: 3 })).toBe(true);
+  });
+
+  it("the /status body refuses an attempt below 1", () => {
+    expect(validateStatus({ status: "running", attempt: 0 })).toBe(false);
+  });
+
+  it("the /status body keeps status as its only required field", () => {
+    expect(statusSchema.required).toEqual(["status"]);
+    expect(statusSchema.properties!["status"]!.enum).toEqual(["running", "dead_letter"]);
+  });
+
+  it("the 1.1.0 dead_letter body is still valid", () => {
+    expect(
+      validateStatus({
+        status: "dead_letter",
+        action: "retry_exhausted",
+        failedReason: "boom",
+        attemptsMade: 7,
+      }),
+    ).toBe(true);
   });
 });
