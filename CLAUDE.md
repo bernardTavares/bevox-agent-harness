@@ -166,6 +166,7 @@ DEFAULT_LLM_MODEL=gpt-4o-mini
 HARNESS_QUEUE_NAME=bevox.execution.dispatch
 HARNESS_MAX_EXECUTION_TIME_MS=90000
 HARNESS_LOG_LEVEL=info
+TRACE_CONTENT=summary                    # summary | none — trace step input/output
 ```
 
 ## Repositório público — segredos

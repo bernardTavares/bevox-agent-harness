@@ -16,6 +16,7 @@ export const getHarnessConfig = () => {
     },
     harness: {
       logLevel: env.HARNESS_LOG_LEVEL,
+      traceContent: env.TRACE_CONTENT, // "summary" | "none" — see src/observability/trace-content.ts
       maxExecutionTimeMs: env.HARNESS_MAX_EXECUTION_TIME_MS,
       maxCostUsd: env.HARNESS_MAX_COST_USD, // J9 — default org-wide cost ceiling (USD)
       queueName: env.HARNESS_QUEUE_NAME,
