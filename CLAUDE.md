@@ -204,7 +204,7 @@ Manifest, smoke scripts e runbook: repositório de infraestrutura (privado). Top
 - Payload (pós ADR-019 tenancy): `{ execution_id, execution_token, organization_id (UUID), execution_mode, messages, agent_config, skills, ... }`. **Não usar `account`/`workspace_id`** (léxico legado retirado per ADR-019/ADR-021).
 - Harness retorna via HTTP callbacks com header `X-Execution-Token` — **4 endpoints** (`/stream` foi adicionado em Marco-2):
   - `POST /executions/{id}/status` — status intermediário (`running`) e sinal autoritativo `dead_letter` (método conforme `openapi/agent-harness-v1.yaml`; o backend aceita PATCH apenas como alias)
-  - `POST /executions/{id}/traces` — traces de raciocínio
+  - `POST /executions/{id}/traces` — passos de cada tentativa (`llm`, `classification`, `retrieval`, `tool_call`, `observation`, `outcome`), em lotes e em segundo plano, sem texto do cliente, do prompt nem da resposta (`TRACE_CONTENT`; ver `docs/architecture/integracoes-externas.md`)
   - `POST /executions/{id}/stream` — chunks incrementais (streaming)
   - `POST /executions/{id}/complete` — resultado final (campos obrigatórios pelo backend: `response_text`, `sentiment`, `strategy`, `usage`)
 

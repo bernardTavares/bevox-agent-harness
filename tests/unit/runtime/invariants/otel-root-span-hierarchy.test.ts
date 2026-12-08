@@ -81,7 +81,7 @@ import {
 const callbackMock = vi.hoisted(() => ({
   updateStatus: vi.fn().mockResolvedValue(undefined),
   sendComplete: vi.fn().mockResolvedValue(undefined),
-  sendTrace: vi.fn().mockResolvedValue(undefined),
+  sendTraces: vi.fn().mockResolvedValue({ accepted: 0, rejected: 0 }),
   sendStream: vi.fn().mockResolvedValue(undefined),
   buildCompletePayload: (opts: {
     responseText: string;
@@ -178,7 +178,7 @@ describe("OTel root span hierarchy invariant — single rooted trace correlated 
     exporter.reset();
     callbackMock.updateStatus.mockClear();
     callbackMock.sendComplete.mockClear();
-    callbackMock.sendTrace.mockClear();
+    callbackMock.sendTraces.mockClear();
     callbackMock.sendStream.mockClear();
     gatewayMock.createLLMGateway.mockReset();
 

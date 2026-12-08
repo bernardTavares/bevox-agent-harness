@@ -2,7 +2,7 @@
  * X-Execution-Token header invariant (PRD §12.2).
  *
  * The runtime invariant under test: every HTTP call made by the runtime to a
- * bevox-backend callback (`updateStatus`, `sendComplete`, `sendTrace`,
+ * bevox-backend callback (`updateStatus`, `sendComplete`, `sendTraces`,
  * `sendStream`) MUST be authenticated with the `X-Execution-Token` header
  * carrying the `execution_token` from the inbound BullMQ payload. The token
  * threads as the SECOND positional argument through every outbound callback
@@ -53,7 +53,7 @@ import {
 const callbackMock = vi.hoisted(() => ({
   updateStatus: vi.fn().mockResolvedValue(undefined),
   sendComplete: vi.fn().mockResolvedValue(undefined),
-  sendTrace: vi.fn().mockResolvedValue(undefined),
+  sendTraces: vi.fn().mockResolvedValue({ accepted: 0, rejected: 0 }),
   sendStream: vi.fn().mockResolvedValue(undefined),
   buildCompletePayload: (opts: {
     responseText: string;
@@ -120,7 +120,7 @@ describe("X-Execution-Token header invariant — token threads through every out
   beforeEach(async () => {
     callbackMock.updateStatus.mockClear();
     callbackMock.sendComplete.mockClear();
-    callbackMock.sendTrace.mockClear();
+    callbackMock.sendTraces.mockClear();
     callbackMock.sendStream.mockClear();
     gatewayMock.createLLMGateway.mockReset();
 
@@ -216,12 +216,12 @@ describe("X-Execution-Token header invariant — token threads through every out
       expect(call?.[1]).toBe(SENTINEL_TOKEN);
     }
 
-    // sendTrace / sendStream may or may not fire on this nominal path
-    // (depends on observability/streaming wiring). If they DID fire, the
-    // sentinel must still appear in arg[1] for the same reason as above.
-    // Conditional assertion keeps the test resilient to wiring changes that
-    // don't affect the invariant.
-    for (const call of callbackMock.sendTrace.mock.calls) {
+    // sendTraces fires in the background, after the execution's end (the
+    // trace steps of the run). sendStream may or may not fire on this nominal
+    // path (depends on streaming wiring). Every call that DID fire must carry
+    // the sentinel in arg[1] for the same reason as above.
+    await vi.waitFor(() => expect(callbackMock.sendTraces).toHaveBeenCalled());
+    for (const call of callbackMock.sendTraces.mock.calls) {
       expect(call?.[1]).toBe(SENTINEL_TOKEN);
     }
     for (const call of callbackMock.sendStream.mock.calls) {

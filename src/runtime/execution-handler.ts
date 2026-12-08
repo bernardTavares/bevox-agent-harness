@@ -21,7 +21,12 @@ import { ExecutionAbortError, NoUsableAnswerError } from "./errors.js";
 import { LlmClientBridge } from "./llm-client-bridge.js";
 import { createLogger } from "../config/logger.js";
 import { getDevEventBus, isDevModeEnabled } from "../dev/event-bus.js";
-import { updateStatus, sendComplete, buildCompletePayload } from "../integration/bevox-callback.js";
+import {
+  updateStatus,
+  sendComplete,
+  sendTraces,
+  buildCompletePayload,
+} from "../integration/bevox-callback.js";
 import { filterPermittedTools } from "../permissions/evaluator.js";
 import { emitExecutionAudit, sanitizeAuditDetails } from "../security/execution-audit.js";
 import type {
@@ -79,7 +84,23 @@ import { computeCalibrationRatio } from "../context/calibration.js";
 import { estimateTokens, isUsingFallbackTokenizer } from "../context/tokenizer.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
+import {
+  createTraceRecorder,
+  type TraceRecorder,
+  type TraceStep,
+} from "../observability/trace-recorder.js";
 import { getRetriever } from "../rag/registry.js";
+
+import {
+  classificationStep,
+  errorOutcomeStep,
+  llmStep,
+  observationStep,
+  outcomeStep,
+  retrievalStep,
+  toolCallStep,
+  unreportedErrorStep,
+} from "./execution-trace-steps.js";
 
 const config = getHarnessConfig();
 const logger = createLogger({ name: "execution-handler", level: config.harness.logLevel });
@@ -115,6 +136,85 @@ function completeKey(executionId: string, organizationId: string, kind: string):
     `complete:${kind}`,
     {},
   );
+}
+
+// ---------------------------------------------------------------------------
+// Trace steps (observability only)
+// ---------------------------------------------------------------------------
+
+/**
+ * The handler's side of the trace recorder. Recording never changes an
+ * execution: each step is built and recorded inside a guard, nothing here
+ * throws or is awaited, and when the recorder cannot be created the trace
+ * does nothing.
+ */
+export interface ExecutionTrace {
+  /** Records the step `build` returns. Synchronous; never throws. */
+  record(build: () => TraceStep): void;
+  /** Records `err` as the outcome when no outcome was recorded yet. Never throws. */
+  recordUnreportedError(err: unknown): void;
+  /** Sends what is left in the background. Never throws; not awaited. */
+  close(): void;
+}
+
+const NO_TRACE: ExecutionTrace = {
+  record: () => undefined,
+  recordUnreportedError: () => undefined,
+  close: () => undefined,
+};
+
+function startExecutionTrace(executionId: string, token: string, attempt: number): ExecutionTrace {
+  let recorder: TraceRecorder;
+  try {
+    recorder = createTraceRecorder({
+      executionId,
+      token,
+      attempt,
+      contentMode: getHarnessConfig().harness.traceContent,
+      send: sendTraces,
+      logger,
+    });
+  } catch (err) {
+    try {
+      logger.warn(
+        { execution_id: executionId, err_name: err instanceof Error ? err.name : typeof err },
+        "Trace recorder could not be created; this execution records no trace step",
+      );
+    } catch {
+      // Observability only.
+    }
+    return NO_TRACE;
+  }
+
+  let outcomeRecorded = false;
+  const record = (build: () => TraceStep): void => {
+    try {
+      const step = build();
+      if (step.type === "outcome") outcomeRecorded = true;
+      recorder.record(step);
+    } catch {
+      // Observability only: a step that cannot be built or recorded is lost.
+    }
+  };
+  return {
+    record,
+    recordUnreportedError(err) {
+      if (!outcomeRecorded) record(() => unreportedErrorStep(err));
+    },
+    close() {
+      try {
+        void Promise.resolve(recorder.close()).catch(() => undefined);
+      } catch {
+        // Observability only.
+      }
+    },
+  };
+}
+
+/** Per-delivery facts the consumer knows and the payload does not. */
+export interface ExecutionDelivery {
+  /** Current attempt of the job, 1-based (BullMQ `attemptsMade + 1`). Absent means 1. */
+  attempt?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +260,12 @@ export interface DispatchModelCArgs {
    * the caller omits it (transitional shim while callers migrate).
    */
   accountDeniedTools?: string[];
+  /**
+   * Trace of the execution. Model calls are recorded by the caller's usage
+   * callback; Model C records its tool calls and its outcome here. Absent:
+   * nothing is recorded.
+   */
+  trace?: ExecutionTrace;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +341,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
     sdrProfile,
     redis,
     accountDeniedTools = [],
+    trace = NO_TRACE,
   } = args;
   const executionId = agentContext.executionId;
   const envMc = getEnv();
@@ -357,7 +464,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       result: "pending_approval",
     });
 
-    await sendComplete(
+    const completing = sendComplete(
       executionId,
       executionToken,
       buildCompletePayload({
@@ -367,6 +474,10 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       }),
       completeKey(executionId, organizationId, "request-human"),
     );
+    // Recorded once /complete is on its way: the batch that carries the
+    // outcome never leaves before it.
+    trace.record(() => outcomeStep({ strategy: "request-human" }));
+    await completing;
     return;
   }
 
@@ -412,18 +523,67 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
   // Build executeTool (no devBus instrumentation needed in Model-C path)
   const executeTool: ToolExecutor = async (toolName, params, toolContext) => {
     const tool = toolRegistry.resolve(toolName);
-    if (!tool) return { success: false as const, error: `Tool not found: ${toolName}` };
+    if (!tool) {
+      const missing = { success: false as const, error: `Tool not found: ${toolName}` };
+      trace.record(() =>
+        toolCallStep({
+          toolName,
+          category: undefined,
+          refused: "tool not found",
+          durationMs: 0,
+          params,
+          result: missing,
+        }),
+      );
+      return missing;
+    }
     if (!permittedNamesMc.has(toolName)) {
       logger.warn(
         { executionId: agentContext.executionId, agent: agentDef.name, toolName },
         "C7 runtime permission gate (Model-C): tool denied",
       );
-      return {
+      const denied = {
         success: false as const,
         error: `PERMISSION_DENIED: tool "${toolName}" not in permitted set for agent "${agentDef.name}"`,
       };
+      trace.record(() =>
+        toolCallStep({
+          toolName,
+          category: tool.category,
+          refused: "permission denied",
+          durationMs: 0,
+          params,
+          result: denied,
+        }),
+      );
+      return denied;
     }
-    const result = await tool.execute(params, toolContext);
+    const toolStartedAt = Date.now();
+    let result: Awaited<ReturnType<typeof tool.execute>>;
+    try {
+      result = await tool.execute(params, toolContext);
+    } catch (err) {
+      trace.record(() =>
+        toolCallStep({
+          toolName,
+          category: tool.category,
+          durationMs: Date.now() - toolStartedAt,
+          params,
+          threw: true,
+          error: err,
+        }),
+      );
+      throw err;
+    }
+    trace.record(() =>
+      toolCallStep({
+        toolName,
+        category: tool.category,
+        durationMs: Date.now() - toolStartedAt,
+        params,
+        result,
+      }),
+    );
     if (MUTATION_TOOL_NAMES.has(toolName)) {
       const proposal = extractProposal(result);
       if (proposal !== undefined) {
@@ -456,6 +616,7 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       { executionId, organizationId, contactKey },
       "Model-C C.8: reply already sent (replied-marker hit) — skipping surface loop + sendComplete, retrying FSM advance",
     );
+    trace.record(() => outcomeStep({ strategy: "already_replied", detail: "no /complete sent" }));
   } else {
     // First-attempt path: run the surface loop and send the reply.
 
@@ -527,12 +688,15 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       sentiment: "neutral",
       proposals: mcProposals,
     });
-    await sendComplete(
+    const completing = sendComplete(
       executionId,
       executionToken,
       buildCompletePayload(completion.options),
       completeKey(executionId, organizationId, completion.keyKind),
     );
+    // Recorded once /complete is on its way (see the request-human branch).
+    trace.record(() => outcomeStep({ strategy: completion.options.strategy ?? "direct" }));
+    await completing;
 
     // C.8 — Mark the reply as sent AFTER confirmed sendComplete.
     // Uses SET (not NX) so retries safely refresh the TTL.
@@ -1178,7 +1342,11 @@ export function extractAnalyzerOutput(agentResult: { success: boolean; output: u
 // Main handler
 // ---------------------------------------------------------------------------
 
-export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext): Promise<void> {
+export async function handleExecution(
+  rawPayload: unknown,
+  ctx: ExecutionContext,
+  delivery: ExecutionDelivery = {},
+): Promise<void> {
   // 1. Validate payload (size + shape)
   let payload: ExecutionPayload;
   try {
@@ -1201,8 +1369,19 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
   }
   const { execution_id, execution_token } = payload;
   const organizationId = payload.organization_id;
+  const requestedAttempt = delivery.attempt;
+  const attempt =
+    typeof requestedAttempt === "number" &&
+    Number.isSafeInteger(requestedAttempt) &&
+    requestedAttempt >= 1
+      ? requestedAttempt
+      : 1;
 
   logger.info({ execution_id, organizationId }, "Handling execution");
+
+  // Trace steps of this attempt. Started once the dedup key is held; closed
+  // (never awaited) on every way out, after the /complete of that way.
+  let trace: ExecutionTrace = NO_TRACE;
 
   return withSpan(
     "execution.handle",
@@ -1220,6 +1399,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         rootSpan.setAttribute("execution.dedup.duplicate", true);
         return;
       }
+      trace = startExecutionTrace(execution_id, execution_token, attempt);
 
       // Dev playground bus (no-op when HARNESS_DEV_MODE not set).
       const devBus = isDevModeEnabled() ? getDevEventBus() : null;
@@ -1284,12 +1464,13 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // ⚠️ Math.ceil por-chamada (cost-calculator.ts:53) over-conta ao
         // somar — fail-safe (gate dispara cedo), aceitável p/ teto de
         // segurança. Streaming sub-conta (completeStream pass-through, §8).
-        costAccumulator.costCents += calculateCostCents(
+        const callCostCents = calculateCostCents(
           meta.model,
           usage.input_tokens ?? 0,
           usage.output_tokens ?? 0,
           logger,
         );
+        costAccumulator.costCents += callCostCents;
         // One line per LLM call: which role went to which model. No message
         // content.
         logger.info(
@@ -1303,6 +1484,17 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             latency_ms: meta.latencyMs,
           },
           "LLM call",
+        );
+        // The trace step carries the very numbers added to the accumulators.
+        trace.record(() =>
+          llmStep({
+            purpose: meta.purpose,
+            model: meta.model,
+            promptTokens: usage.input_tokens ?? 0,
+            completionTokens: usage.output_tokens ?? 0,
+            costUsdCents: callCostCents,
+            latencyMs: meta.latencyMs,
+          }),
         );
         // CTX-04 Option C: best-effort calibration telemetry (UsageDecorator
         // already swallows throws). null ratio -> no signal -> skip attrs.
@@ -1511,6 +1703,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               sdrProfile,
               redis: ctx.redis,
               accountDeniedTools: modelCAccountDeniedTools,
+              trace,
             });
           }
           // C.7 not yet wired — log and fall through (safe pre-C.7 state).
@@ -1525,13 +1718,14 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
       let completeSent = false;
       const runStartedAt = Date.now();
       try {
-        await updateStatus(execution_id, execution_token, "running");
+        await updateStatus(execution_id, execution_token, "running", { attempt });
 
         // 4-5. Pipeline: analyzer + extractor (within a single pipeline span)
         const analyzerOutput = await withSpan(
           "execution.pipeline",
           { "execution.id": execution_id },
           async () => {
+            const analyzerStartedAt = Date.now();
             const analyzerAgentResult = await withSpan(
               "pipeline.message_analyzer",
               { "execution.id": execution_id },
@@ -1559,6 +1753,14 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             );
 
             const out = extractAnalyzerOutput(analyzerAgentResult);
+            trace.record(() =>
+              classificationStep({
+                intent: out.intent,
+                sentiment: out.sentiment,
+                urgency: out.urgency,
+                durationMs: Date.now() - analyzerStartedAt,
+              }),
+            );
 
             if (agentRegistry.has("memory-extractor")) {
               await withSpan(
@@ -1619,7 +1821,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             result: "pending_approval",
           });
 
-          await sendComplete(
+          const completing = sendComplete(
             execution_id,
             execution_token,
             buildCompletePayload({
@@ -1629,6 +1831,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             }),
             completeKey(execution_id, organizationId, "request-human"),
           );
+          // Recorded once /complete is on its way: the batch that carries
+          // the outcome never leaves before it.
+          trace.record(() => outcomeStep({ strategy: "request-human" }));
+          await completing;
           await sessionStore.update(execution_id, {
             status: "completed",
             completedAt: new Date().toISOString(),
@@ -1671,9 +1877,47 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           ) => {
             const tool = wfToolRegistry.resolve(toolName);
             if (!tool) {
-              return { success: false, error: `Tool not found: ${toolName}` };
+              const missing = { success: false, error: `Tool not found: ${toolName}` };
+              trace.record(() =>
+                toolCallStep({
+                  toolName,
+                  category: undefined,
+                  refused: "tool not found",
+                  durationMs: 0,
+                  params,
+                  result: missing,
+                }),
+              );
+              return missing;
             }
-            return tool.execute(params, toolContext);
+            const toolStartedAt = Date.now();
+            return Promise.resolve(tool.execute(params, toolContext)).then(
+              (result) => {
+                trace.record(() =>
+                  toolCallStep({
+                    toolName,
+                    category: tool.category,
+                    durationMs: Date.now() - toolStartedAt,
+                    params,
+                    result,
+                  }),
+                );
+                return result;
+              },
+              (err: unknown) => {
+                trace.record(() =>
+                  toolCallStep({
+                    toolName,
+                    category: tool.category,
+                    durationMs: Date.now() - toolStartedAt,
+                    params,
+                    threw: true,
+                    error: err,
+                  }),
+                );
+                throw err;
+              },
+            );
           };
 
           const userInput = payload.messages
@@ -1711,7 +1955,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           // NOTE: future Sprint C.2 (StreamPublisher) must check status
           // here — streaming MUST stop when a workflow suspends.
           if (wfResult.status === "suspended") {
-            await updateStatus(execution_id, execution_token, "running");
+            trace.record(() =>
+              outcomeStep({ strategy: "suspended", detail: "workflow waits for its resume" }),
+            );
+            await updateStatus(execution_id, execution_token, "running", { attempt });
             await sessionStore.update(execution_id, { status: "running" });
             logger.info(
               { execution_id, workflowExecutionId: wfResult.workflowExecutionId },
@@ -1727,12 +1974,22 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             return;
           }
 
-          await sendComplete(
+          const completing = sendComplete(
             execution_id,
             execution_token,
             mapWorkflowResultToCallback(wfResult, analyzerOutput.sentiment),
             completeKey(execution_id, organizationId, "workflow"),
           );
+          // Recorded once /complete is on its way. The workflow's status is
+          // a closed label; its error text stays out.
+          trace.record(() =>
+            outcomeStep({
+              strategy: "workflow",
+              detail: wfResult.status,
+              isError: wfResult.status !== "completed",
+            }),
+          );
+          await completing;
           await sessionStore.update(execution_id, {
             status: wfResult.status === "completed" ? "completed" : "failed",
             completedAt: new Date().toISOString(),
@@ -1804,6 +2061,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             };
           }
 
+          const consultStartedAt = Date.now();
           const consult = await consultKnowledge({
             policy: resolution.knowledge,
             intent: analyzerOutput.intent,
@@ -1812,6 +2070,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             retriever: getRetriever(),
             defaults: { topK: env_.RAG_TOP_K_DEFAULT, minScore: env_.RAG_MIN_SCORE },
           });
+          trace.record(() => retrievalStep(consult, Date.now() - consultStartedAt));
           rootSpan.setAttribute("agent.profile", resolution.name);
           rootSpan.setAttribute("knowledge.status", consult.status);
           // Sources by id and score only: no excerpt text in the log.
@@ -1861,7 +2120,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               },
               result: "pending_approval",
             });
-            await sendComplete(
+            const completing = sendComplete(
               execution_id,
               execution_token,
               buildCompletePayload({
@@ -1872,6 +2131,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               }),
               completeKey(execution_id, organizationId, "request-human"),
             );
+            // Recorded once /complete is on its way. The handoff reason here
+            // is one of two labels the harness writes.
+            trace.record(() => outcomeStep({ strategy: "request-human", detail: handoffReason }));
+            await completing;
             await sessionStore.update(execution_id, {
               status: "completed",
               completedAt: new Date().toISOString(),
@@ -1999,17 +2262,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         // order, then what is left to answer.
         const input = renderConversation(payload.messages);
 
-        // 9. Collect traces for callback
-        const traces: Array<{ step: number; type: string; content: string; timestamp: string }> =
-          [];
-
+        // 9. One observation step per engine step: labels only (the event's
+        // summary, tool output, thinking and prompt stay out).
         const traceCallback: TraceCallback = (event) => {
-          traces.push({
-            step: event.stepIndex,
-            type: "observation",
-            content: event.observation.summary,
-            timestamp: new Date().toISOString(),
-          });
+          trace.record(() => observationStep(event));
         };
 
         // 10. Execute surface agent loop (instrumented tool executor)
@@ -2041,6 +2297,16 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               success: false,
               latencyMs: 0,
             });
+            trace.record(() =>
+              toolCallStep({
+                toolName,
+                category: undefined,
+                refused: "tool not found",
+                durationMs: 0,
+                params,
+                result: missing,
+              }),
+            );
             return missing;
           }
           if (!permittedNames.has(toolName)) {
@@ -2062,6 +2328,16 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
               success: false,
               latencyMs: 0,
             });
+            trace.record(() =>
+              toolCallStep({
+                toolName,
+                category: tool.category,
+                refused: "permission denied",
+                durationMs: 0,
+                params,
+                result: denied,
+              }),
+            );
             return denied;
           }
           const tStart = Date.now();
@@ -2088,14 +2364,38 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
             };
           }
 
-          const result = await withSpan(
-            "tool.execute",
-            {
-              "tool.name": tool.name,
-              "tool.category": tool.category,
-              "execution.id": execution_id,
-            },
-            async () => tool.execute(resolvedParams, toolContext),
+          let result: Awaited<ReturnType<typeof tool.execute>>;
+          try {
+            result = await withSpan(
+              "tool.execute",
+              {
+                "tool.name": tool.name,
+                "tool.category": tool.category,
+                "execution.id": execution_id,
+              },
+              async () => tool.execute(resolvedParams, toolContext),
+            );
+          } catch (err) {
+            trace.record(() =>
+              toolCallStep({
+                toolName: tool.name,
+                category: tool.category,
+                durationMs: Date.now() - tStart,
+                params: resolvedParams,
+                threw: true,
+                error: err,
+              }),
+            );
+            throw err;
+          }
+          trace.record(() =>
+            toolCallStep({
+              toolName: tool.name,
+              category: tool.category,
+              durationMs: Date.now() - tStart,
+              params: resolvedParams,
+              result,
+            }),
           );
 
           // PERM-03 — audit mutation executions (side-effect tools).
@@ -2236,15 +2536,24 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           usage: finalUsage,
           proposals: proposalsAccumulator,
         });
-        await withSpan("execution.callback.complete", { "execution.id": execution_id }, async () =>
-          sendComplete(
-            execution_id,
-            execution_token,
-            buildCompletePayload(completion.options),
-            // C10: key discriminated by terminal outcome (`success` |
-            // `request-human`); it never collides with `failed`.
-            completeKey(execution_id, organizationId, completion.keyKind),
-          ),
+        await withSpan(
+          "execution.callback.complete",
+          { "execution.id": execution_id },
+          async () => {
+            const completing = sendComplete(
+              execution_id,
+              execution_token,
+              buildCompletePayload(completion.options),
+              // C10: key discriminated by terminal outcome (`success` |
+              // `request-human`); it never collides with `failed`.
+              completeKey(execution_id, organizationId, completion.keyKind),
+            );
+            // Recorded once /complete is on its way: the batch that carries
+            // the outcome never leaves before it. Only the strategy: a
+            // handoff reason here is text the agent wrote.
+            trace.record(() => outcomeStep({ strategy: completion.options.strategy ?? "direct" }));
+            return completing;
+          },
         );
         // §4.2b: o backend já viu SUCCESS. Qualquer throw nos passos
         // pós-/complete NÃO pode emitir um segundo /complete(failed).
@@ -2411,7 +2720,7 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
         //     do surface loop, antes do SUCCESS, então `completeSent` é false e
         //     o /complete terminal é emitido normalmente.)
         if (!completeSent) {
-          await sendComplete(
+          const completing = sendComplete(
             execution_id,
             execution_token,
             buildCompletePayload({ responseText: "", sentiment: "neutral", strategy }),
@@ -2422,6 +2731,10 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           ).catch((callbackErr) => {
             logger.warn({ callbackErr }, "Failed to send error /complete callback");
           });
+          // Recorded once /complete is on its way: the strategy and the
+          // error's class or abort reason, never its message.
+          trace.record(() => errorOutcomeStep(strategy, err));
+          await completing;
         } else {
           logger.warn(
             { execution_id, err: err instanceof Error ? err.message : String(err) },
@@ -2467,6 +2780,18 @@ export async function handleExecution(rawPayload: unknown, ctx: ExecutionContext
           await streamPublisher.close().catch(() => {});
         }
       }
+    },
+  ).then(
+    // Every way out, once its /complete was sent or attempted: the last
+    // steps leave in the background (the backend takes them after the end).
+    (value) => {
+      trace.close();
+      return value;
+    },
+    (err: unknown) => {
+      trace.recordUnreportedError(err);
+      trace.close();
+      throw err;
     },
   );
 }

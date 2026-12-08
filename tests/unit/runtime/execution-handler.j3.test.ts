@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const callbackMock = vi.hoisted(() => ({
   updateStatus: vi.fn().mockResolvedValue(undefined),
   sendComplete: vi.fn().mockResolvedValue(undefined),
-  sendTrace: vi.fn().mockResolvedValue(undefined),
+  sendTraces: vi.fn().mockResolvedValue({ accepted: 0, rejected: 0 }),
   sendStream: vi.fn().mockResolvedValue(undefined),
   buildCompletePayload: (opts: {
     responseText: string;

@@ -32,7 +32,7 @@ const RUN = process.env.RUN_INTEGRATION === "1";
 const callbackMock = vi.hoisted(() => ({
   updateStatus: vi.fn().mockResolvedValue(undefined),
   sendComplete: vi.fn().mockResolvedValue(undefined),
-  sendTrace: vi.fn().mockResolvedValue(undefined),
+  sendTraces: vi.fn().mockResolvedValue({ accepted: 0, rejected: 0 }),
   sendStream: vi.fn().mockResolvedValue(undefined),
   // Real impl pass-through (helper é pure, post-2026-06-02 C2/C3 fix).
   buildCompletePayload: (opts: {
