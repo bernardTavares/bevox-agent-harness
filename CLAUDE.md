@@ -207,6 +207,7 @@ Manifest, smoke scripts e runbook: repositório de infraestrutura (privado). Top
   - `POST /executions/{id}/traces` — passos de cada tentativa (`llm`, `classification`, `retrieval`, `tool_call`, `observation`, `outcome`), em lotes e em segundo plano, sem texto do cliente, do prompt nem da resposta (`TRACE_CONTENT`; ver `docs/architecture/integracoes-externas.md`)
   - `POST /executions/{id}/stream` — chunks incrementais (streaming)
   - `POST /executions/{id}/complete` — resultado final (campos obrigatórios pelo backend: `response_text`, `sentiment`, `strategy`, `usage`)
+- Batimento (não é rota HTTP): cada instância grava `harness:heartbeat:<instance_id>` (`EX 45`, a cada 15 s, valor `HarnessHeartbeat`) e o índice `harness:heartbeat:index` no Redis da fila; viva = a chave existe (`src/observability/heartbeat.ts`, `skills/bevox-agent-harness-consumer/references/heartbeat.md`)
 
 ## Documentação
 

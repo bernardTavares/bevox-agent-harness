@@ -338,6 +338,33 @@ Job recebido ──► create(executionId, { status: "pending" })
 
 ---
 
+## Batimento
+
+**Arquivo:** `src/observability/heartbeat.ts`
+
+### Visão geral
+
+Cada instância anuncia que está viva no Redis da fila (a conexão `ctx.redis` do bootstrap). Não há rota HTTP: o harness continua sem porta, e quem quer saber quais instâncias estão vivas lê o Redis. O formato do valor é `HarnessHeartbeat` no contrato 1.2.0; o guia de leitura para quem consome está em `skills/bevox-agent-harness-consumer/references/heartbeat.md`.
+
+### Chaves e tempos
+
+| Chave | Tipo | Conteúdo |
+|---|---|---|
+| `harness:heartbeat:<instance_id>` | string, `EX 45` | JSON com `instance_id`, `version`, `contract_version`, `started_at`, `beat_at` |
+| `harness:heartbeat:index` | sorted set | `instance_id` com score = último batimento em ms |
+
+- `startHeartbeat()` é chamado em `src/index.ts` logo depois do bootstrap e grava na hora; depois regrava a cada 15 s numa transação (`MULTI`: `SET ... EX 45`, `ZADD` no índice e `ZREMRANGEBYSCORE` das entradas com mais de uma hora).
+- Viva = a chave existe. O índice só diz onde procurar.
+- `instance_id` é um UUID sorteado na subida; `version` vem do `package.json` (`src/config/harness-version.ts`) e `contract_version` de `src/integration/contract-version.ts`, que um teste amarra ao `info.version` do YAML.
+- O valor não leva nome de máquina, endereço, organização nem dado de execução.
+
+### Falhas e desligamento
+
+- Uma escrita que falha não lança erro nem derruba o processo: gera um `warn` na primeira falha, nenhum nas seguintes e um `info` quando volta a gravar. Sem gravar, a chave expira em até 45 s e a instância deixa de aparecer.
+- No desligamento, o passo 0 de `src/bootstrap/shutdown.ts` para o batimento antes de drenar o worker: cancela o timer, espera uma escrita em andamento e apaga a chave e a entrada do índice. Uma falha aqui só gera aviso; o resto do desligamento segue.
+
+---
+
 ## Referências cruzadas
 
 - [Bootstrap e ciclo de vida](./bootstrap-e-ciclo-de-vida.md) — como o `ExecutionContext` (que contém todas as integrações) é montado na inicialização.
