@@ -15,6 +15,8 @@ const logger = pino({ level: config.harness.logLevel, name: "shutdown" });
 export interface ShutdownResources {
   db?: Pool;
   redis?: Redis;
+  /** The heartbeat of this instance; stopped first, before the worker drains. */
+  heartbeat?: { stop(): Promise<void> };
   /**
    * Lazy getters — evaluated at signal time, so robust to bootstrap stage
    * reordering. Every handle is opt-in (feature-flag gated) and may be
@@ -78,6 +80,13 @@ export function registerShutdownHandlers(resources: ShutdownResources): void {
     };
 
     try {
+      // 0. Stop announcing this instance: from here on it takes no new job.
+      try {
+        await resources.heartbeat?.stop();
+      } catch (err) {
+        logger.warn({ err }, "Error stopping heartbeat (continuing)");
+      }
+
       // 1. Drain the main BullMQ Worker (waits for in-flight jobs). ALREADY EXISTED.
       await stopConsumer();
 

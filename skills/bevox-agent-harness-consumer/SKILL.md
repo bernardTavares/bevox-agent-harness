@@ -51,3 +51,4 @@ backend ──(BullMQ job)──► harness ──tools──► (calendar, mess
 - `references/mcp-tools.md` — tools do MCP server do harness
 - `references/execution-payload.md` — schema do payload BullMQ
 - `references/error-codes.md` — códigos de erro padronizados
+- `references/heartbeat.md` — como ler quais instâncias do harness estão vivas

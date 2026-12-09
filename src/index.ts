@@ -1,9 +1,14 @@
+import pino from "pino";
+
 import { runBootstrap } from "./bootstrap/runner.js";
 import { registerShutdownHandlers } from "./bootstrap/shutdown.js";
 import { getWorkflowCleanupJob } from "./bootstrap/stages.js";
 import { getHarnessConfig } from "./config/harness-config.js";
+import { readHarnessVersion } from "./config/harness-version.js";
 import { getEvalWorker } from "./evals/registry.js";
+import { HARNESS_CONTRACT_VERSION } from "./integration/contract-version.js";
 import { getCondenseQueue } from "./memory/registry.js";
+import { startHeartbeat } from "./observability/heartbeat.js";
 
 /**
  * Grace added on top of the max execution budget before the shutdown watchdog
@@ -17,6 +22,15 @@ const main = async (): Promise<void> => {
   // 1. Bootstrap FIRST so the owning resources (pg Pool, bootstrap Redis) and
   //    the opt-in lifecycle handles exist before we register signal handlers.
   const ctx = await runBootstrap();
+
+  // 1a. Announce this instance in the queue's Redis (key valid for 45 s,
+  //     rewritten every 15 s). Never throws; stopped first at shutdown.
+  const heartbeat = startHeartbeat({
+    redis: ctx.redis,
+    version: readHarnessVersion(),
+    contractVersion: HARNESS_CONTRACT_VERSION,
+    logger: pino({ level: getHarnessConfig().harness.logLevel, name: "heartbeat" }),
+  });
 
   // 2. Thread the REAL handles. db/redis are the bootstrap-owned connections;
   //    the three getters resolve opt-in handles lazily at signal time (each is
@@ -32,6 +46,7 @@ const main = async (): Promise<void> => {
   registerShutdownHandlers({
     db: ctx.db,
     redis: ctx.redis,
+    heartbeat,
     getEvalWorker,
     getCondenseQueue,
     getWorkflowCleanupJob,

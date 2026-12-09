@@ -328,6 +328,41 @@ describe("registerShutdownHandlers — opt-in lifecycle handles (Gap 2)", () => 
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
+  it("stops the heartbeat BEFORE draining the worker", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const heartbeat = { stop: vi.fn(async () => {}) };
+    registerShutdownHandlers({ db: db as never, redis: redis as never, heartbeat });
+
+    await emitSignal("SIGTERM");
+
+    expect(heartbeat.stop).toHaveBeenCalledTimes(1);
+    const stopOrder = heartbeat.stop.mock.invocationCallOrder[0]!;
+    const drainOrder = vi.mocked(stopConsumer).mock.invocationCallOrder[0]!;
+    expect(stopOrder).toBeLessThan(drainOrder);
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it("a heartbeat stop() that rejects does not prevent the rest of the shutdown", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const heartbeat = { stop: vi.fn(async () => Promise.reject(new Error("redis down"))) };
+    registerShutdownHandlers({ db: db as never, redis: redis as never, heartbeat });
+
+    await emitSignal("SIGTERM");
+
+    expect(heartbeat.stop).toHaveBeenCalledTimes(1);
+    expect(stopConsumer).toHaveBeenCalledTimes(1);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(db.end).toHaveBeenCalledTimes(1);
+    expect(logSpies.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error) }),
+      expect.any(String),
+    );
+    expect(logSpies.error).not.toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
   it("happy path emits event shutdown.graceful_complete", async () => {
     const redis = makeFakeRedis();
     const db = makeFakePool();

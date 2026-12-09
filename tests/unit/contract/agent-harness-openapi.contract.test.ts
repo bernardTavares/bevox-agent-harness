@@ -390,6 +390,22 @@ describe("contract: version", () => {
   });
 });
 
+describe("contract: heartbeat value (components.schemas.HarnessHeartbeat, 1.2.0)", () => {
+  it("the schema exists and requires exactly the five fields", () => {
+    const schema = spec.components.schemas["HarnessHeartbeat"];
+    expect(schema).toBeDefined();
+    expect(schema!.type).toBe("object");
+    expect(schema!.required).toEqual([
+      "instance_id",
+      "version",
+      "contract_version",
+      "started_at",
+      "beat_at",
+    ]);
+    expect(Object.keys(schema!.properties ?? {})).toEqual(schema!.required);
+  });
+});
+
 describe("contract: trace steps and the attempt on running (1.2.0)", () => {
   // Ajv ships as CJS; under ESM the constructor may sit on `.default`.
   type Validate = ((data: unknown) => boolean) & { errors?: unknown };
