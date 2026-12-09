@@ -96,6 +96,26 @@ describe("bullmq-consumer", () => {
     expect(thrown).toBeInstanceOf(UnprocessablePayloadError);
   });
 
+  it("passes the current attempt to the handler: attempts already made + 1", async () => {
+    handlerMock.handleExecution.mockResolvedValue(undefined);
+    const worker = await startConsumer({} as never);
+    const fake = worker as unknown as {
+      processor: (job: { data: unknown; id?: string; attemptsMade?: number }) => Promise<void>;
+    };
+    const data = { execution_id: "exec-test-1" };
+
+    await fake.processor({ data, id: "j1", attemptsMade: 0 });
+    await fake.processor({ data, id: "j1", attemptsMade: 2 });
+    await fake.processor({ data, id: "j1" });
+
+    expect(handlerMock.handleExecution.mock.calls.map((call) => call[2])).toEqual([
+      { attempt: 1 },
+      { attempt: 3 },
+      { attempt: 1 },
+    ]);
+    expect(handlerMock.handleExecution.mock.calls.every((call) => call[0] === data)).toBe(true);
+  });
+
   it("registers a failed listener and an error listener", async () => {
     const worker = await startConsumer({} as never);
     const fake = worker as unknown as { listeners: Record<string, (...a: unknown[]) => void> };

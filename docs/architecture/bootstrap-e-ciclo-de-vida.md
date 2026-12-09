@@ -106,6 +106,7 @@ Após o bootstrap bem-sucedido, `registerShutdownHandlers()` é chamado para int
 | `DEFAULT_LLM_PROVIDER` | `"openai" \| "gemini"` — default `"openai"` | Não |
 | `DEFAULT_LLM_MODEL` | `string` — default `"gpt-4o-mini"` | Não |
 | `HARNESS_LOG_LEVEL` | `trace\|debug\|info\|warn\|error\|fatal` — default `"info"` | Não |
+| `TRACE_CONTENT` | `summary\|none` — default `"summary"` | Não |
 | `HARNESS_MAX_EXECUTION_TIME_MS` | `number` (coerce) — default `90000` | Não |
 | `HARNESS_QUEUE_NAME` | `string` — default `"bevox.execution.dispatch"` | Não |
 

@@ -44,7 +44,8 @@ export async function startConsumer(ctx: ExecutionContext): Promise<Worker> {
       }
 
       try {
-        await handleExecution(payload, ctx);
+        // `attemptsMade` counts the attempts already made; this one is the next.
+        await handleExecution(payload, ctx, { attempt: (job.attemptsMade ?? 0) + 1 });
         logger.info({ jobId: job.id }, "Job completed");
       } catch (err) {
         // Poison NÃO precisa de tratamento especial aqui:

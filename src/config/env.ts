@@ -30,6 +30,10 @@ const envSchema = z
     // src/integration/llm/model-routing.ts.
     LLM_MODEL_ROUTING: z.string().optional(),
     HARNESS_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]).default("info"),
+    // What a trace step may carry from tool parameters and results:
+    // "summary" = masked by field name and capped in size
+    // (src/observability/trace-content.ts); "none" = no input or output.
+    TRACE_CONTENT: z.enum(["summary", "none"]).default("summary"),
     HARNESS_MAX_EXECUTION_TIME_MS: z.coerce.number().default(90000),
     // J9 — teto de custo default (USD) por execução. 0 = sem teto (legacy /
     // retrocompat). Override por-execução via payload.max_cost_usd tem

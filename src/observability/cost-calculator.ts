@@ -1,8 +1,11 @@
 /**
  * Cost calculation for LLM calls.
  *
- * Pricing is stored as USD cents per 1M tokens. Multiply by tokens and divide
- * by 1_000_000, then ceil to avoid undercounting fractional cents.
+ * Pricing is stored as USD cents per 1M tokens. Two figures come out of it:
+ * - whole USD cents, rounded up so fractional cents are never undercounted; this
+ *   is what the cost ceiling counts;
+ * - millionths of a US dollar, rounded to the nearest; this is what a trace step
+ *   carries.
  *
  * Unknown models log once via the provided logger and report cost 0.
  *
@@ -42,8 +45,19 @@ export interface CostLogger {
   warn(obj: object, msg: string): void;
 }
 
+/** Price of a model; warns once per model when the table does not have it. */
+function knownPricing(model: string, logger?: CostLogger): ModelPricing | undefined {
+  const pricing = pricingFor(model);
+  if (!pricing && logger && !warnedModels.has(model)) {
+    warnedModels.add(model);
+    logger.warn({ model }, "cost_calculator: unknown model, cost reported as 0");
+  }
+  return pricing;
+}
+
 /**
- * Calculate cost in USD cents for a given LLM call.
+ * Calculate cost in USD cents for a given LLM call, rounded up. This is the
+ * figure the cost ceiling counts.
  * Returns 0 (and warns once per model) when the model is not in the pricing table.
  */
 export function calculateCostCents(
@@ -52,16 +66,28 @@ export function calculateCostCents(
   completionTokens: number,
   logger?: CostLogger,
 ): number {
-  const pricing = pricingFor(model);
-  if (!pricing) {
-    if (logger && !warnedModels.has(model)) {
-      warnedModels.add(model);
-      logger.warn({ model }, "cost_calculator: unknown model, cost reported as 0");
-    }
-    return 0;
-  }
+  const pricing = knownPricing(model, logger);
+  if (!pricing) return 0;
   const cents = (promptTokens * pricing.prompt + completionTokens * pricing.completion) / 1_000_000;
   return Math.ceil(cents);
+}
+
+/**
+ * Estimated cost of one LLM call in millionths of a US dollar (1 cent is
+ * 10_000), rounded to the nearest. This is the figure a trace step carries.
+ * Returns 0 (and warns once per model) when the model is not in the pricing table.
+ */
+export function calculateCostMicros(
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+  logger?: CostLogger,
+): number {
+  const pricing = knownPricing(model, logger);
+  if (!pricing) return 0;
+  // Cents per 1M tokens times tokens is millionths of a cent; one hundred of
+  // those make a millionth of a dollar.
+  return Math.round((promptTokens * pricing.prompt + completionTokens * pricing.completion) / 100);
 }
 
 /** Test hook: reset the once-per-model warning cache. */

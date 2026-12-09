@@ -172,26 +172,59 @@ Todas as chamadas enviam o header `X-Execution-Token: {token}`, onde `token` é 
 
 ```
 POST /api/v1/executions/{executionId}/status
-Body: { status: string }
+Body: { status: "running" | "dead_letter", attempt?: number, action?, failedReason?, attemptsMade? }
 ```
 
-Chamado no **início** da execução (status `running`) e ao **final** (status `completed` ou `failed`). Permite que a plataforma Bevox reflita o estado atual da execução em tempo real.
+O harness envia dois status:
 
-#### 2. Envio de traces — `sendTrace`
+- `running`, no **início** de cada tentativa (depois da deduplicação), com `attempt` (contrato 1.2.0, inteiro ≥ 1): o número da tentativa que começa, `attemptsMade + 1` do job BullMQ (1 quando o consumer não informa). Um workflow que suspende envia `running` de novo, com a mesma tentativa.
+- `dead_letter`, uma única vez, pelo listener `failed` do consumer: na última tentativa de uma falha transitória, ou num payload improcessável cujo id e token puderam ser recuperados. Leva `action: "retry_exhausted"`, `failedReason` e `attemptsMade`; a chave idempotente vai no header `Idempotency-Key`. Abort de tempo ou de custo nunca vira `dead_letter`.
+
+O fim da execução, sucesso ou falha, não passa por `/status`: vai em `/complete`.
+
+#### 2. Envio de traces — `sendTraces`
 
 ```
 POST /api/v1/executions/{executionId}/traces
-Body: { traces: [TraceEntry] }
+Body: { traces: [TraceEntry] }   (1 a 100 entradas)
 ```
 
-Chamado a cada passo relevante do raciocínio do agente. Um `TraceEntry` contém:
+Os passos de cada tentativa são registrados por um gravador por execução (`src/observability/trace-recorder.ts`), criado depois da deduplicação (payload inválido ou entrega duplicada não envia nada). Ele numera os passos e os envia **em lotes, em segundo plano** (20 passos, 2 s ou o fim da tentativa; uma nova tentativa de envio e depois descarte), com timeout de 5 s por chamada. Registrar nunca espera nem lança erro: uma falha do gravador ou do backend não muda a execução. O último lote sai **depois** do `/complete`; o backend aceita `/traces` até 10 minutos após o fim.
+
+Passos registrados pelo handler (`src/runtime/execution-trace-steps.ts`):
+
+| `type` | Quando | `name` | `content` |
+|---|---|---|---|
+| `llm` | cada chamada ao modelo (fora do streaming) | papel da chamada | papel e modelo; mais `model`, `usage`, `cost_usd_micros` (custo em milionésimos de dólar), `duration_ms` |
+| `classification` | depois do MessageAnalyzer | `analyzer` | intenção, sentimento e urgência (vocabulários fechados) |
+| `retrieval` | depois da consulta de conhecimento de um perfil | `knowledge` | status e número de trechos; `output` só com ids e score de cada fonte |
+| `tool_call` | cada chamada de ferramenta, inclusive "tool not found" e "permission denied" | nome da ferramenta | `ok`, `failed`, `tool not found` ou `permission denied`; `input` = parâmetros, `output` = resultado ou erro |
+| `observation` | cada passo do motor de raciocínio | estratégia do motor | índice do passo, sucesso ou falha, ferramenta chamada, sinal de parada |
+| `outcome` | junto de cada `/complete` e no tratamento de erro | estratégia enviada no `/complete` | a estratégia; em falha, a classe do erro ou o motivo do abort (nunca a mensagem) |
+
+Regras de conteúdo:
+
+- A mensagem do cliente, o prompt e a resposta ao cliente **nunca** entram em `content`, `input` ou `output`. Por isso `llm` não leva entrada nem saída, e `observation` não usa o resumo do motor, a saída da ferramenta nem o raciocínio.
+- Ferramentas da categoria `messaging` (`send-message`, `request-human`), e um nome que nenhuma ferramenta tem, levam cada texto de parâmetros e resultado trocado por `[text: N chars]`. Números e booleanos ficam.
+- As demais ferramentas passam como vieram: o gravador mascara campos sensíveis pelo nome e corta o tamanho.
+- `TRACE_CONTENT=none` (padrão `summary`) tira `input` e `output` de todos os passos; o `content` vira o nome do tipo.
+
+Um `TraceEntry` contém (contrato 1.2.0; os quatro primeiros são obrigatórios, os demais opcionais):
 
 | Campo | Tipo | Valores possíveis |
 |---|---|---|
-| `step` | `number` | Número sequencial do passo |
-| `type` | `string` | `"thought"`, `"action"`, `"observation"` |
-| `content` | `string` | Conteúdo textual do passo |
+| `step` | `number` | Ordem do passo dentro da tentativa (inteiro ≥ 0) |
+| `type` | `string` | `"thought"`, `"action"`, `"observation"`, `"classification"`, `"retrieval"`, `"llm"`, `"tool_call"`, `"outcome"` |
+| `content` | `string` | Resumo do passo, até 2.000 caracteres |
 | `timestamp` | `string` | ISO 8601 |
+| `name` | `string` | Nome do passo, da ferramenta ou papel da chamada ao modelo, até 120 caracteres |
+| `attempt` | `number` | Tentativa do passo (inteiro ≥ 1); ausente vale 1 |
+| `duration_ms` | `number` | Inteiro ≥ 0 |
+| `model` | `string` | Modelo chamado, até 120 caracteres |
+| `usage` | `{ prompt_tokens?, completion_tokens? }` | Inteiros ≥ 0 |
+| `cost_usd_micros` | `number` | Custo estimado em milionésimos de dólar (1 centavo = 10.000), inteiro ≥ 0 |
+| `input`, `output` | qualquer JSON | Resumos mascarados e cortados |
+| `is_error` | `boolean` | Passo terminou em erro |
 
 #### 3. Streaming de resposta — `sendStream`
 
@@ -221,16 +254,14 @@ Chamado **uma única vez** ao final da execução bem-sucedida. O `CompletePaylo
 ### Ordem dos callbacks numa execução típica
 
 ```
-updateStatus("running")
-  → sendTrace({ type: "thought", ... })  [0..N vezes]
-  → sendTrace({ type: "action", ... })   [0..N vezes]
-  → sendTrace({ type: "observation", ...}) [0..N vezes]
+updateStatus("running", { attempt })
+  → sendTraces([...])                    [0..N lotes, em segundo plano]
   → sendStream(chunk, index)             [0..N vezes]
-  → sendComplete({ response, ... })
-  → updateStatus("completed")
+  → sendComplete({ response_text, ... })
+  → sendTraces([..., outcome])           [último lote, depois do /complete]
 ```
 
-Em caso de falha: `updateStatus("failed")` sem chamada a `sendComplete`.
+Em caso de falha, o tratamento de erro envia `sendComplete` com `strategy` `failed`, `aborted_timeout` ou `aborted_cost`; o último lote de traces sai depois dele. `updateStatus("dead_letter")` só vem do consumer, quando as tentativas se esgotam.
 
 ---
 

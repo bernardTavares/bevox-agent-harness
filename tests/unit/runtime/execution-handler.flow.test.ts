@@ -7,7 +7,7 @@ import { FakeLLMGateway } from "../../fakes/llm-gateway.fake.js";
 const callbackMock = vi.hoisted(() => ({
   updateStatus: vi.fn().mockResolvedValue(undefined),
   sendComplete: vi.fn().mockResolvedValue(undefined),
-  sendTrace: vi.fn().mockResolvedValue(undefined),
+  sendTraces: vi.fn().mockResolvedValue({ accepted: 0, rejected: 0 }),
   sendStream: vi.fn().mockResolvedValue(undefined),
   // Real impl pass-through (helper é pure, post-2026-06-02 C2/C3 fix).
   buildCompletePayload: (opts: {
@@ -254,7 +254,9 @@ describe("handleExecution", () => {
   it("falls back to request-human when no surface agent is registered", async () => {
     agentRegistry.register(new StubMessageAnalyzer());
     await handleExecution(basePayload(), ctx());
-    expect(callbackMock.updateStatus).toHaveBeenCalledWith(VALID_UUID, VALID_TOKEN, "running");
+    expect(callbackMock.updateStatus).toHaveBeenCalledWith(VALID_UUID, VALID_TOKEN, "running", {
+      attempt: 1,
+    });
     expect(callbackMock.sendComplete).toHaveBeenCalledOnce();
     const completePayload = callbackMock.sendComplete.mock.calls[0]?.[2] as {
       strategy: string;
@@ -267,7 +269,9 @@ describe("handleExecution", () => {
     agentRegistry.register(new StubSurfaceAgent());
     await handleExecution(basePayload(), ctx());
 
-    expect(callbackMock.updateStatus).toHaveBeenCalledWith(VALID_UUID, VALID_TOKEN, "running");
+    expect(callbackMock.updateStatus).toHaveBeenCalledWith(VALID_UUID, VALID_TOKEN, "running", {
+      attempt: 1,
+    });
     expect(callbackMock.sendComplete).toHaveBeenCalledOnce();
 
     const completePayload = callbackMock.sendComplete.mock.calls[0]?.[2] as {
