@@ -26,7 +26,7 @@ describe("llmStep", () => {
         model: "gpt-4o-mini",
         promptTokens: 120,
         completionTokens: 30,
-        costUsdCents: 1,
+        costUsdMicros: 36,
         latencyMs: 450,
       }),
     ).toEqual({
@@ -35,7 +35,7 @@ describe("llmStep", () => {
       content: "role: classify; model: gpt-4o-mini",
       model: "gpt-4o-mini",
       usage: { promptTokens: 120, completionTokens: 30 },
-      costUsdCents: 1,
+      costUsdMicros: 36,
       durationMs: 450,
     });
   });
@@ -45,7 +45,7 @@ describe("llmStep", () => {
       model: "m",
       promptTokens: 0,
       completionTokens: 0,
-      costUsdCents: 0,
+      costUsdMicros: 0,
       latencyMs: 0,
     });
     expect(step.name).toBe("unspecified");

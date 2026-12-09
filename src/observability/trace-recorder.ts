@@ -79,7 +79,7 @@ export interface TraceStep {
   durationMs?: number;
   model?: string;
   usage?: { promptTokens?: number; completionTokens?: number };
-  costUsdCents?: number;
+  costUsdMicros?: number;
   /** Raw input; summarized (masked, capped) before it leaves, or left out in `none` mode. */
   input?: unknown;
   /** Raw output; same treatment as `input`. */
@@ -257,8 +257,8 @@ export function createTraceRecorder(options: TraceRecorderOptions): TraceRecorde
       if (promptTokens !== undefined) entry.usage.prompt_tokens = promptTokens;
       if (completionTokens !== undefined) entry.usage.completion_tokens = completionTokens;
     }
-    const costUsdCents = contractInteger(step.costUsdCents);
-    if (costUsdCents !== undefined) entry.cost_usd_cents = costUsdCents;
+    const costUsdMicros = contractInteger(step.costUsdMicros);
+    if (costUsdMicros !== undefined) entry.cost_usd_micros = costUsdMicros;
     if (summary) {
       const input = summarize(step.input, "summary");
       if (input !== undefined) entry.input = input;

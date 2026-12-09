@@ -67,7 +67,7 @@ export interface TraceEntry {
   duration_ms?: number;
   model?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
-  cost_usd_cents?: number;
+  cost_usd_micros?: number;
   /** Masked, truncated summary of the step's input. */
   input?: unknown;
   /** Masked, truncated summary of the step's output. */

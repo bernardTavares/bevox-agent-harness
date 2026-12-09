@@ -83,6 +83,10 @@ vi.mock("../../../src/workflow/engine.js", async () => {
 import type { TraceEntry } from "../../../src/integration/bevox-callback.js";
 import { UsageDecorator } from "../../../src/integration/llm/usage-decorator.js";
 import type { LLMResponse } from "../../../src/integration/llm-gateway.js";
+import {
+  calculateCostCents,
+  calculateCostMicros,
+} from "../../../src/observability/cost-calculator.js";
 import { handleExecution, type ExecutionContext } from "../../../src/runtime/execution-handler.js";
 import { AgentRegistry } from "../../../src/agents/registry.js";
 import { UnifiedToolRegistry } from "../../../src/tools/unified-registry.js";
@@ -403,6 +407,8 @@ describe("handleExecution trace steps", () => {
         content: "role: classify; model: gpt-4o-mini",
         model: "gpt-4o-mini",
         usage: { prompt_tokens: 100, completion_tokens: 20 },
+        // 100 * 15 + 20 * 60 = 2_700 millionths of a cent = 27 millionths of a dollar
+        cost_usd_micros: 27,
         duration_ms: 40,
       });
       expect(entries[0]).not.toHaveProperty("input");
@@ -531,8 +537,28 @@ describe("handleExecution trace steps", () => {
       expect(sum((e) => e.usage?.prompt_tokens)).toBe(complete.usage.prompt_tokens);
       expect(sum((e) => e.usage?.completion_tokens)).toBe(complete.usage.completion_tokens);
       expect(complete.usage).toEqual({ prompt_tokens: 1683, completion_tokens: 146 });
+      // Each model step carries the fine estimate of its own call...
+      for (const e of llmSteps) {
+        expect(e.cost_usd_micros).toBe(
+          calculateCostMicros(
+            e.model!,
+            e.usage?.prompt_tokens ?? 0,
+            e.usage?.completion_tokens ?? 0,
+          ),
+        );
+      }
+      // ...while the ceiling keeps counting the same calls in cents, rounded up.
       expect(seen.costCents).toBeGreaterThan(0);
-      expect(sum((e) => e.cost_usd_cents)).toBe(seen.costCents);
+      expect(
+        sum((e) =>
+          calculateCostCents(
+            e.model!,
+            e.usage?.prompt_tokens ?? 0,
+            e.usage?.completion_tokens ?? 0,
+          ),
+        ),
+      ).toBe(seen.costCents);
+      expect(sum((e) => e.cost_usd_micros)).toBeLessThan(seen.costCents * 10_000);
     });
 
     it("sends no input and no output, and the type as content, when TRACE_CONTENT=none", async () => {

@@ -59,7 +59,7 @@ import type { UsageCallback } from "../integration/llm/usage-decorator.js";
 import { enqueueCondense } from "../integration/condense-queue.js";
 import { getCondenseQueue, getMessageIndexer } from "../memory/registry.js";
 import { withSpan } from "../observability/spans.js";
-import { calculateCostCents } from "../observability/cost-calculator.js";
+import { calculateCostCents, calculateCostMicros } from "../observability/cost-calculator.js";
 import { SessionStore } from "../session/session-store.js";
 import { UnifiedToolRegistry } from "../tools/unified-registry.js";
 import type { ToolDefinition } from "../tools/types.js";
@@ -1471,6 +1471,12 @@ export async function handleExecution(
           logger,
         );
         costAccumulator.costCents += callCostCents;
+        const callCostMicros = calculateCostMicros(
+          meta.model,
+          usage.input_tokens ?? 0,
+          usage.output_tokens ?? 0,
+          logger,
+        );
         // One line per LLM call: which role went to which model. No message
         // content.
         logger.info(
@@ -1485,14 +1491,15 @@ export async function handleExecution(
           },
           "LLM call",
         );
-        // The trace step carries the very numbers added to the accumulators.
+        // The step carries the tokens added to the accumulators and the fine
+        // estimate of the cost; the ceiling counts the cents, rounded up.
         trace.record(() =>
           llmStep({
             purpose: meta.purpose,
             model: meta.model,
             promptTokens: usage.input_tokens ?? 0,
             completionTokens: usage.output_tokens ?? 0,
-            costUsdCents: callCostCents,
+            costUsdMicros: callCostMicros,
             latencyMs: meta.latencyMs,
           }),
         );

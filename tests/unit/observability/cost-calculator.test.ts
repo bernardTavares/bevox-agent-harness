@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   calculateCostCents,
+  calculateCostMicros,
   _resetWarnedModelsForTest } from
 "../../../src/observability/cost-calculator.js";
 
@@ -68,5 +69,31 @@ describe("calculateCostCents", () => {
       acc += calculateCostCents("gpt-4o-mini", 1_000_000, 0);
     }
     expect(acc).toBe(45);
+  });
+});
+
+describe("calculateCostMicros", () => {
+  beforeEach(() => _resetWarnedModelsForTest());
+
+  it("prices a call in millionths of a dollar", () => {
+    // 1200 * 15 + 85 * 60 = 23_100 millionths of a cent = 231 millionths of a dollar
+    expect(calculateCostMicros("gpt-4o-mini", 1200, 85)).toBe(231);
+    expect(calculateCostMicros("gemini-1.5-flash", 1000, 100)).toBe(105);
+  });
+
+  it("rounds to the nearest millionth, not up", () => {
+    expect(calculateCostMicros("gpt-4o-mini", 3, 0)).toBe(0); // 0.45
+    expect(calculateCostMicros("gpt-4o-mini", 4, 0)).toBe(1); // 0.60
+  });
+
+  it("prices a router id by the model after the last slash", () => {
+    expect(calculateCostMicros("openai/gpt-4o-mini", 1200, 85)).toBe(231);
+  });
+
+  it("reports 0 for an unknown model and warns once, together with the cents figure", () => {
+    const logger = { warn: vi.fn() };
+    expect(calculateCostMicros("unknown-model", 1000, 1000, logger)).toBe(0);
+    expect(calculateCostCents("unknown-model", 1000, 1000, logger)).toBe(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });

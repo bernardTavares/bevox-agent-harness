@@ -60,8 +60,8 @@ export interface LlmCallFacts {
   model: string;
   promptTokens: number;
   completionTokens: number;
-  /** The very cost added to the execution's cost accumulator. */
-  costUsdCents: number;
+  /** The estimated cost of the call in millionths of a dollar. */
+  costUsdMicros: number;
   latencyMs: number;
 }
 
@@ -74,7 +74,7 @@ export function llmStep(facts: LlmCallFacts): TraceStep {
     content: `role: ${role}; model: ${facts.model}`,
     model: facts.model,
     usage: { promptTokens: facts.promptTokens, completionTokens: facts.completionTokens },
-    costUsdCents: facts.costUsdCents,
+    costUsdMicros: facts.costUsdMicros,
     durationMs: facts.latencyMs,
   };
 }

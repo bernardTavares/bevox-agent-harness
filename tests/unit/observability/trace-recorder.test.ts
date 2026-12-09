@@ -210,7 +210,7 @@ describe("record(): the contract entry", () => {
       durationMs: 840,
       model: "openai/gpt-4o-mini",
       usage: { promptTokens: 1200, completionTokens: 85 },
-      costUsdCents: 1,
+      costUsdMicros: 231,
       input: { messages: 4 },
       output: { tool: "read-calendar" },
       isError: false,
@@ -229,7 +229,7 @@ describe("record(): the contract entry", () => {
       duration_ms: 840,
       model: "openai/gpt-4o-mini",
       usage: { prompt_tokens: 1200, completion_tokens: 85 },
-      cost_usd_cents: 1,
+      cost_usd_micros: 231,
       input: { messages: 4 },
       output: { tool: "read-calendar" },
       is_error: false,
@@ -257,21 +257,21 @@ describe("record(): the contract entry", () => {
       content: "c".repeat(5000),
       durationMs: 12.7,
       usage: { promptTokens: Number.NaN, completionTokens: -1 },
-      costUsdCents: 0.4,
+      costUsdMicros: 0.4,
     });
     h.recorder.record({
       type: "tool_call",
       content: "x",
       durationMs: -5,
       usage: { promptTokens: 10.4, completionTokens: Number.POSITIVE_INFINITY },
-      costUsdCents: Number.NaN,
+      costUsdMicros: Number.NaN,
     });
     h.recorder.record({
       type: "tool_call",
       content: "y",
       durationMs: Number.POSITIVE_INFINITY,
       usage: {},
-      costUsdCents: -1,
+      costUsdMicros: -1,
     });
     await h.recorder.close();
 
@@ -281,15 +281,15 @@ describe("record(): the contract entry", () => {
     expect(a!.content.length).toBeLessThanOrEqual(2000);
     expect(a!.duration_ms).toBe(13);
     expect(a!.usage).toBeUndefined();
-    expect(a!.cost_usd_cents).toBe(0);
+    expect(a!.cost_usd_micros).toBe(0);
 
     expect(b!.duration_ms).toBeUndefined();
     expect(b!.usage).toEqual({ prompt_tokens: 10 });
-    expect(b!.cost_usd_cents).toBeUndefined();
+    expect(b!.cost_usd_micros).toBeUndefined();
 
     expect(c!.duration_ms).toBeUndefined();
     expect(c!.usage).toBeUndefined();
-    expect(c!.cost_usd_cents).toBeUndefined();
+    expect(c!.cost_usd_micros).toBeUndefined();
     expect("usage" in c!).toBe(false);
 
     for (const entry of [a, b, c]) expectValidEntry(entry);
@@ -325,7 +325,7 @@ describe("record(): the contract entry", () => {
       content: "MARKER-CONTENT-NONE",
       durationMs: 5,
       usage: { promptTokens: 1 },
-      costUsdCents: 2,
+      costUsdMicros: 2,
       input: { q: "MARKER-INPUT-NONE" },
       output: { r: "MARKER-OUTPUT-NONE" },
       isError: true,
@@ -342,7 +342,7 @@ describe("record(): the contract entry", () => {
       name: "read-calendar",
       duration_ms: 5,
       usage: { prompt_tokens: 1 },
-      cost_usd_cents: 2,
+      cost_usd_micros: 2,
       is_error: true,
     });
     expect(JSON.stringify(h.calls)).not.toMatch(/MARKER-/);

@@ -428,7 +428,7 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
     duration_ms: 840,
     model: "openai/gpt-4o-mini",
     usage: { prompt_tokens: 1200, completion_tokens: 85 },
-    cost_usd_cents: 1,
+    cost_usd_micros: 231,
     input: { messages: 4 },
     output: { tool: "read-calendar" },
     is_error: false,
@@ -457,6 +457,17 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
     expect(traceSchema.properties!["model"]!.maxLength).toBe(120);
   });
 
+  it("carries the cost in millionths of a dollar, an integer of at least 0, and no cents", () => {
+    expect(traceSchema.properties!["cost_usd_micros"]).toMatchObject({
+      type: "integer",
+      minimum: 0,
+    });
+    // The cents field of the first draft of 1.2.0 is gone, not kept next to it.
+    expect(Object.keys(traceSchema.properties!).filter((k) => k.startsWith("cost_"))).toEqual([
+      "cost_usd_micros",
+    ]);
+  });
+
   it("a trace with only the four required fields is valid", () => {
     expect(validateTrace(minimalTrace), JSON.stringify(validateTrace.errors)).toBe(true);
   });
@@ -469,7 +480,8 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
     ["attempt 0", { ...fullTrace, attempt: 0 }],
     ["an unknown type", { ...minimalTrace, type: "reflection" }],
     ["a negative duration", { ...fullTrace, duration_ms: -1 }],
-    ["a negative cost", { ...fullTrace, cost_usd_cents: -1 }],
+    ["a negative cost", { ...fullTrace, cost_usd_micros: -1 }],
+    ["a fractional cost", { ...fullTrace, cost_usd_micros: 0.5 }],
     ["a fractional token count", { ...fullTrace, usage: { prompt_tokens: 1.5 } }],
     ["content over 2000 characters", { ...minimalTrace, content: "x".repeat(2001) }],
     ["a model name over 120 characters", { ...fullTrace, model: "m".repeat(121) }],

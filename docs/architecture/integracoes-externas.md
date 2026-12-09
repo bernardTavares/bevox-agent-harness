@@ -195,7 +195,7 @@ Passos registrados pelo handler (`src/runtime/execution-trace-steps.ts`):
 
 | `type` | Quando | `name` | `content` |
 |---|---|---|---|
-| `llm` | cada chamada ao modelo (fora do streaming) | papel da chamada | papel e modelo; mais `model`, `usage`, `cost_usd_cents`, `duration_ms` |
+| `llm` | cada chamada ao modelo (fora do streaming) | papel da chamada | papel e modelo; mais `model`, `usage`, `cost_usd_micros` (custo em milionésimos de dólar), `duration_ms` |
 | `classification` | depois do MessageAnalyzer | `analyzer` | intenção, sentimento e urgência (vocabulários fechados) |
 | `retrieval` | depois da consulta de conhecimento de um perfil | `knowledge` | status e número de trechos; `output` só com ids e score de cada fonte |
 | `tool_call` | cada chamada de ferramenta, inclusive "tool not found" e "permission denied" | nome da ferramenta | `ok`, `failed`, `tool not found` ou `permission denied`; `input` = parâmetros, `output` = resultado ou erro |
@@ -222,7 +222,7 @@ Um `TraceEntry` contém (contrato 1.2.0; os quatro primeiros são obrigatórios,
 | `duration_ms` | `number` | Inteiro ≥ 0 |
 | `model` | `string` | Modelo chamado, até 120 caracteres |
 | `usage` | `{ prompt_tokens?, completion_tokens? }` | Inteiros ≥ 0 |
-| `cost_usd_cents` | `number` | Custo em centavos de dólar, inteiro ≥ 0 |
+| `cost_usd_micros` | `number` | Custo estimado em milionésimos de dólar (1 centavo = 10.000), inteiro ≥ 0 |
 | `input`, `output` | qualquer JSON | Resumos mascarados e cortados |
 | `is_error` | `boolean` | Passo terminou em erro |
 
