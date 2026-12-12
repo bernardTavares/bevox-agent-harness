@@ -1,4 +1,5 @@
 import type { AgentExecutionContext } from "../../../agents/execution-context.js";
+import { getEnv } from "../../../config/env.js";
 import { isSensitiveChunk, recordGap } from "../../../knowledge/signals.js";
 import { getRetriever } from "../../../rag/registry.js";
 import type { ToolResult } from "../../../tools/types.js";
@@ -33,11 +34,13 @@ export interface SearchFaqData {
   /** The knowledge base is not available in this process: `results` is empty for that reason. */
   degraded: boolean;
   /**
-   * The search matched an item marked sensitive. `results` is then empty on
-   * purpose: nothing of the match is returned, and the execution ends with a
-   * person. False in every other case.
+   * The search matched an item marked sensitive: a chunk of such an item
+   * scored at or above the minimum score of the process. `results` is then
+   * empty on purpose: nothing of the search is returned, and the execution
+   * ends with a person. False in every other case.
    */
   sensitive: boolean;
+  /** Never a chunk of an item marked sensitive, whatever its score. */
   results: SearchFaqResult[];
 }
 
@@ -60,7 +63,13 @@ export async function execute(
     return { success: false, error: "INVALID_PARAMS", detail: "query is required" };
   }
   const limit = Math.min(Math.max(p.limit ?? 5, 1), 20);
-  const minScore = p.minScore ?? 0.5;
+  // Two cuts. The one of the process (`RAG_MIN_SCORE`) decides what counts as
+  // a match with an item marked sensitive; the model has no say in it. The one
+  // the model asks for only decides what it gets back, and is the process's
+  // when it asks for none (or for something that is not a number).
+  const processMinScore = getEnv().RAG_MIN_SCORE;
+  const minScore =
+    typeof p.minScore === "number" && Number.isFinite(p.minScore) ? p.minScore : processMinScore;
 
   const retriever = getRetriever();
   if (!retriever) {
@@ -68,18 +77,23 @@ export async function execute(
   }
 
   try {
+    // Searched down to the lower of the two cuts, so that a model asking for
+    // a higher minimum score still sees a sensitive match the process counts.
     const chunks = await retriever.retrieve({
       query: p.query,
       organizationId: context.organizationId,
       source: "faq",
       topK: limit,
-      minScore,
+      minScore: Math.min(minScore, processMinScore),
     });
 
     // One sensitive match withholds the whole list, the chunks that are not
     // sensitive included: the model gets nothing to answer with, and the
-    // handler ends the execution with a person.
-    const sensitive = chunks.filter(isSensitiveChunk);
+    // handler ends the execution with a person. A match is a chunk at or
+    // above the process's cut, whatever minimum score the model asked for: a
+    // model that asks for a lower one does not make more searches end with a
+    // person, and one that asks for a higher one does not make fewer.
+    const sensitive = chunks.filter((c) => isSensitiveChunk(c) && c.score >= processMinScore);
     if (sensitive.length > 0) {
       if (context.knowledgeSignals) context.knowledgeSignals.sensitive = true;
       // Ids and scores only: neither the query nor any content.
@@ -96,14 +110,25 @@ export async function execute(
       return { success: true, data: data({ sensitive: true }) };
     }
 
-    // The base is up and nothing matched: a gap. The retriever only returns
-    // what reached the minimum score, so an empty list carries no score.
+    // A chunk of a sensitive item is never returned. Below the process's cut
+    // it was not a match: it is left out without a word, and the rest of the
+    // search goes on as if it were not in the base.
+    const ordinary = chunks.filter((c) => !isSensitiveChunk(c));
+    const returned = ordinary.filter((c) => c.score >= minScore);
+
+    // The base is up and nothing is returned: a gap. Its score is the best
+    // one the search saw among the chunks it may tell about, which exists
+    // only when the model asked for a minimum score above the process's.
     // The query is customer speech: it goes to the signals, never to a log.
-    if (chunks.length === 0 && context.knowledgeSignals) {
-      recordGap(context.knowledgeSignals, { mode: "tool", query: p.query, best_score: null });
+    if (returned.length === 0 && context.knowledgeSignals) {
+      recordGap(context.knowledgeSignals, {
+        mode: "tool",
+        query: p.query,
+        best_score: ordinary.length > 0 ? Math.max(...ordinary.map((c) => c.score)) : null,
+      });
     }
 
-    const results: SearchFaqResult[] = chunks.map((c) => ({
+    const results: SearchFaqResult[] = returned.map((c) => ({
       id: c.chunkId,
       chunkId: c.chunkId,
       documentId: c.documentId,

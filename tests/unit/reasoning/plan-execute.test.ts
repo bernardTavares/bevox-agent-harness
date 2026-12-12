@@ -141,6 +141,50 @@ describe("PlanExecuteEngine", () => {
     expect(obs.divergenceScore).toBe(0);
   });
 
+  it("observe() asks the model for no score once a search of the run matched a sensitive item", async () => {
+    const llm = new FakeLlmClient({ responses: [llmJson({ score: 0.9 })] });
+    const engine = new PlanExecuteEngine();
+    const ctx = { ...makeContext(llm), knowledgeSignals: { gaps: [], sensitive: true } };
+    const obs = await engine.observe(
+      { stepIndex: 0, success: true, toolName: "search-faq", toolOutput: {}, durationMs: 1 },
+      ctx,
+    );
+    expect(llm.calls).toHaveLength(0);
+    expect(obs.divergenceScore).toBe(0);
+    expect(obs.success).toBe(true);
+  });
+
+  it("step() makes no model call after the tool of the step matched a sensitive item", async () => {
+    const llm = new FakeLlmClient({
+      responses: [
+        llmJson({ thinking: "t", toolName: "search-faq", toolParams: { query: "q" } }),
+        llmJson({ score: 0.9 }),
+      ],
+    });
+    const engine = new PlanExecuteEngine();
+    const ctx = { ...makeContext(llm), knowledgeSignals: { gaps: [], sensitive: false } };
+    const plan: Plan = {
+      goal: "g",
+      steps: [{ index: 0, description: "look it up", toolName: "search-faq" }],
+      estimatedComplexity: "low",
+    };
+    const events: unknown[] = [];
+    await engine.step(
+      plan,
+      0,
+      [],
+      ctx,
+      async () => {
+        ctx.knowledgeSignals.sensitive = true;
+        return { success: true, data: { sensitive: true, results: [] } };
+      },
+      (e) => events.push(e),
+    );
+    // The step's own call, and no divergence score for the trace callback.
+    expect(llm.calls).toHaveLength(1);
+    expect(events).toHaveLength(1);
+  });
+
   it("observe() skips divergence scoring on failed step", async () => {
     const llm = new FakeLlmClient({ responses: [llmJson({ score: 0.9 })] });
     const engine = new PlanExecuteEngine();

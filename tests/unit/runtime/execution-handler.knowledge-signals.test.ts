@@ -269,8 +269,14 @@ const PROPOSAL = {
   idempotency_key: "proposal-key-1",
 };
 
+/** The `execute` of the two tools that act: called or not is what the tests look at. */
+const createAppointmentExecute = vi.fn<ToolDefinition["execute"]>();
+const sendMessageExecute = vi.fn<ToolDefinition["execute"]>();
+
 interface Script {
   tools?: Array<{ name: string; params: unknown }>;
+  /** Run the tools of the step at the same time, as a ReWOO batch does. */
+  parallel?: boolean;
   outcome?: "answer" | "handoff" | "none";
   handoffReason?: string;
   stepThrows?: Error;
@@ -301,13 +307,21 @@ function scriptedEngine(script: Script) {
       stepped = true;
       if (script.stepThrows) throw script.stepThrows;
       let toolOutput: unknown;
-      for (const call of script.tools ?? []) {
-        // A copy of the context, as the reflexion wrapper makes on a retry:
-        // the signals must be the same object.
-        const copy = { ...context };
-        seen.signalsShared.push(copy.knowledgeSignals === context.knowledgeSignals);
-        toolOutput = await executeTool(call.name, call.params, copy);
-        seen.toolOutputs.push(toolOutput);
+      if (script.parallel) {
+        const outputs = await Promise.all(
+          (script.tools ?? []).map((call) => executeTool(call.name, call.params, context)),
+        );
+        seen.toolOutputs.push(...outputs);
+        toolOutput = outputs.at(-1);
+      } else {
+        for (const call of script.tools ?? []) {
+          // A copy of the context, as the reflexion wrapper makes on a retry:
+          // the signals must be the same object.
+          const copy = { ...context };
+          seen.signalsShared.push(copy.knowledgeSignals === context.knowledgeSignals);
+          toolOutput = await executeTool(call.name, call.params, copy);
+          seen.toolOutputs.push(toolOutput);
+        }
       }
       const stepResult = {
         stepIndex,
@@ -440,13 +454,27 @@ describe("handleExecution: sensitive items and searches that find nothing", () =
     toolRegistry = UnifiedToolRegistry.getInstance();
     // The real tool.
     toolRegistry.registerToolDefinition(tool("search-faq", "knowledge", searchFaq));
-    // A mutation tool in a draft mode: it proposes instead of acting.
+    // A mutation tool. By default it answers as in a draft mode: it proposes
+    // instead of acting.
+    createAppointmentExecute.mockReset();
+    createAppointmentExecute.mockImplementation(
+      async (): Promise<ToolResult> => ({ success: true, data: { proposal: PROPOSAL } }),
+    );
     toolRegistry.registerToolDefinition(
-      tool(
-        "create-appointment",
-        "calendar",
-        async (): Promise<ToolResult> => ({ success: true, data: { proposal: PROPOSAL } }),
+      tool("create-appointment", "calendar", (params, context) =>
+        createAppointmentExecute(params, context),
       ),
+    );
+    // The tool whose message is the answer to the customer.
+    sendMessageExecute.mockReset();
+    sendMessageExecute.mockImplementation(
+      async (): Promise<ToolResult> => ({
+        success: true,
+        data: { sent: true, message: MARKER_ANSWER },
+      }),
+    );
+    toolRegistry.registerToolDefinition(
+      tool("send-message", "messaging", (params, context) => sendMessageExecute(params, context)),
     );
     agentRegistry.register(new StubAnalyzer());
     resetRetrieverForTests();
@@ -890,6 +918,177 @@ describe("handleExecution: sensitive items and searches that find nothing", () =
     });
   });
 
+  describe("nothing runs after the search-faq tool matched a sensitive item", () => {
+    /** What a tool call gets back once the conversation is going to a person. */
+    const REFUSED = {
+      success: false,
+      error: "This conversation is being handed to a person.",
+      errorCode: "SENSITIVE_HANDOFF",
+    };
+    const SEARCH = { name: "search-faq", params: { query: TOOL_QUERY } };
+    const SEND = { name: "send-message", params: { message: MARKER_ANSWER } };
+    const BOOK = { name: "create-appointment", params: { date: "2026-06-10" } };
+    const SENSITIVE_HANDOFF = {
+      response_text: "",
+      sentiment: "positive",
+      strategy: "request-human",
+      usage: { prompt_tokens: 0, completion_tokens: 0 },
+      handoff_reason: "sensitive_topic",
+    };
+
+    beforeEach(() => {
+      agentRegistry.register(new StubScheduler());
+      retrieverReturns([SENSITIVE_CHUNK]);
+      // The mode in which a mutation acts: the tool answers as executed.
+      createAppointmentExecute.mockImplementation(
+        async (): Promise<ToolResult> => ({ success: true, data: { appointment_id: "apt-1" } }),
+      );
+    });
+
+    function autonomous() {
+      return payload({ execution_mode: "autonomous_supervised" });
+    }
+
+    it("does not execute a send-message or a calendar mutation that follows (autonomous_supervised)", async () => {
+      engineRuns({ tools: [SEARCH, SEND, BOOK] });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(sendMessageExecute).not.toHaveBeenCalled();
+      expect(createAppointmentExecute).not.toHaveBeenCalled();
+      expect(seen.toolOutputs.slice(1)).toEqual([REFUSED, REFUSED]);
+      expect(completeCall().body).toEqual(SENSITIVE_HANDOFF);
+    });
+
+    it("does not execute them when they run in the same batch as the search (a ReWOO-style step)", async () => {
+      engineRuns({ tools: [SEARCH, SEND, BOOK], parallel: true });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(sendMessageExecute).not.toHaveBeenCalled();
+      expect(createAppointmentExecute).not.toHaveBeenCalled();
+      expect(seen.toolOutputs.slice(1)).toEqual([REFUSED, REFUSED]);
+      expect(completeCall().body).toEqual(SENSITIVE_HANDOFF);
+    });
+
+    it("does not run a second search either", async () => {
+      const retrieve = retrieverReturns([SENSITIVE_CHUNK]);
+      engineRuns({ tools: [SEARCH, { name: "search-faq", params: { query: "another one" } }] });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(seen.toolOutputs[1]).toEqual(REFUSED);
+    });
+
+    it("refuses a tool that does not exist the same way", async () => {
+      engineRuns({ tools: [SEARCH, { name: "no-such-tool", params: { text: MARKER_ANSWER } }] });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(seen.toolOutputs[1]).toEqual(REFUSED);
+    });
+
+    it("traces a refused call as a tool that did not run, keeping no text of a message", async () => {
+      engineRuns({ tools: [SEARCH, SEND, BOOK] });
+
+      await handleExecution(autonomous(), ctx());
+      const entries = await sentEntries();
+
+      const calls = entries.filter((e) => e.type === "tool_call");
+      expect(calls.map((e) => [e.name, e.content, e.is_error])).toEqual([
+        ["search-faq", "ok", false],
+        ["send-message", "sensitive handoff", true],
+        ["create-appointment", "sensitive handoff", true],
+      ]);
+      expect(calls[1]).toMatchObject({
+        duration_ms: 0,
+        input: { message: `[text: ${MARKER_ANSWER.length} chars]` },
+        output: { error: "[text: 46 chars]" },
+      });
+      expect(calls[2]).toMatchObject({
+        duration_ms: 0,
+        input: { date: "2026-06-10" },
+        output: { error: "This conversation is being handed to a person." },
+      });
+      expect(JSON.stringify(entries)).not.toContain(MARKER_ANSWER);
+      expect(entries.at(-1)).toMatchObject({
+        type: "outcome",
+        content: "request-human: sensitive_topic",
+      });
+    });
+
+    it("audits no mutation and no message for a refused call: only the handoff", async () => {
+      engineRuns({ tools: [SEARCH, SEND, BOOK] });
+
+      await handleExecution(autonomous(), ctx());
+
+      const audits = auditMock.emitExecutionAudit.mock.calls.map(
+        ([entry]) => entry as { toolName: string; actionType: string },
+      );
+      expect(audits.map((a) => [a.toolName, a.actionType])).toEqual([
+        ["request-human", "escalation"],
+      ]);
+    });
+
+    it("leaves what ran before the match as it is: executed and audited", async () => {
+      engineRuns({ tools: [BOOK, SEARCH, BOOK] });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(createAppointmentExecute).toHaveBeenCalledTimes(1);
+      expect(seen.toolOutputs).toEqual([
+        { success: true, data: { appointment_id: "apt-1" } },
+        {
+          success: true,
+          data: { schema_version: 2, degraded: false, sensitive: true, results: [] },
+        },
+        REFUSED,
+      ]);
+      const audits = auditMock.emitExecutionAudit.mock.calls.map(
+        ([entry]) => entry as { toolName: string; actionType: string; result: string },
+      );
+      expect(audits.map((a) => [a.toolName, a.actionType, a.result])).toEqual([
+        ["create-appointment", "mutation_execution", "success"],
+        ["request-human", "escalation", "pending_approval"],
+      ]);
+      expect(completeCall().body).toEqual(SENSITIVE_HANDOFF);
+    });
+
+    it("drops a proposal hoisted before the match and hoists none after it (draft mode)", async () => {
+      createAppointmentExecute.mockImplementation(
+        async (): Promise<ToolResult> => ({ success: true, data: { proposal: PROPOSAL } }),
+      );
+      engineRuns({ tools: [BOOK, SEARCH, BOOK] });
+
+      await handleExecution(payload({ execution_mode: "copilot" }), ctx());
+
+      expect(createAppointmentExecute).toHaveBeenCalledTimes(1);
+      expect(completeCall().body).toEqual(SENSITIVE_HANDOFF);
+    });
+
+    it("logs the refusal by the tool's name only", async () => {
+      engineRuns({ tools: [SEARCH, SEND] });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(loggedText()).toContain("toolName: 'send-message'");
+      expect(loggedText()).not.toContain(MARKER_ANSWER);
+      expect(loggedText()).not.toContain(MARKER_TOOL_QUERY);
+    });
+
+    it("refuses nothing when the search matched no sensitive item", async () => {
+      retrieverReturns([OPEN_CHUNK]);
+      engineRuns({ tools: [SEARCH, BOOK, SEND], parallel: true });
+
+      await handleExecution(autonomous(), ctx());
+
+      expect(createAppointmentExecute).toHaveBeenCalledTimes(1);
+      expect(sendMessageExecute).toHaveBeenCalledTimes(1);
+      expect(completeCall().body.strategy).toBe("react");
+    });
+  });
+
   describe("the search-faq tool finds nothing", () => {
     const TOOL_GAP = { mode: "tool", query: TOOL_QUERY, best_score: null };
 
@@ -1077,6 +1276,31 @@ describe("handleExecution: sensitive items and searches that find nothing", () =
       });
     });
 
+    it("does not execute a tool the agent calls after the sensitive match", async () => {
+      retrieverReturns([SENSITIVE_CHUNK]);
+      engineRuns({
+        tools: [
+          { name: "search-faq", params: { query: TOOL_QUERY } },
+          { name: "send-message", params: { message: MARKER_ANSWER } },
+          { name: "create-appointment", params: { date: "2026-06-10" } },
+        ],
+      });
+
+      await handleExecution(modelCPayload(), ctx());
+      const entries = await sentEntries();
+
+      expect(sendMessageExecute).not.toHaveBeenCalled();
+      expect(createAppointmentExecute).not.toHaveBeenCalled();
+      expect(entries.filter((e) => e.type === "tool_call").map((e) => [e.name, e.content])).toEqual(
+        [
+          ["search-faq", "ok"],
+          ["send-message", "sensitive handoff"],
+          ["create-appointment", "sensitive handoff"],
+        ],
+      );
+      expect(completeCall().body.handoff_reason).toBe("sensitive_topic");
+    });
+
     it("reports a search that found nothing with the answer", async () => {
       retrieverReturns([]);
       engineRuns({ tools: [{ name: "search-faq", params: { query: TOOL_QUERY } }] });
@@ -1136,6 +1360,28 @@ describe("handleExecution: sensitive items and searches that find nothing", () =
 
         expect(completeCall().body.handoff_reason).toBe("sensitive_topic");
         expect(reasoningOutcome()).toBe("");
+      });
+
+      it("leaves the cadence's own tool calls as they are after a sensitive match", async () => {
+        retrieverReturns([SENSITIVE_CHUNK]);
+        engineRuns({ tools: [{ name: "search-faq", params: { query: TOOL_QUERY } }] });
+        // The cadence advances with the executor it is given.
+        workflowMock.resumeWorkflow.mockImplementation(
+          async (
+            _store: unknown,
+            _token: unknown,
+            _organization: unknown,
+            _resume: unknown,
+            opts: { context: AgentExecutionContext; toolExecutor: ToolExecutor },
+          ) => {
+            await opts.toolExecutor("create-appointment", {}, opts.context);
+          },
+        );
+
+        await handleExecution(modelCPayload(), ctx());
+
+        expect(completeCall().body.handoff_reason).toBe("sensitive_topic");
+        expect(createAppointmentExecute).toHaveBeenCalledTimes(1);
       });
     });
   });

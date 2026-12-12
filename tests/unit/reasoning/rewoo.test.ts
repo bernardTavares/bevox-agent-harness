@@ -281,6 +281,96 @@ describe('ReWOOEngine', () => {
   });
 });
 
+describe("ReWOOEngine — a search of the run matched a sensitive item", () => {
+  /** A context with the signals of an execution, and an executor whose search marks them. */
+  function sensitiveRun(llm: FakeLlmClient) {
+    const ctx = { ...makeContext(llm), knowledgeSignals: { gaps: [], sensitive: false } };
+    const called: string[] = [];
+    const executeTool = async (name: string) => {
+      called.push(name);
+      if (name === "search-faq") ctx.knowledgeSignals.sensitive = true;
+      return { ok: name };
+    };
+    return { ctx, called, executeTool };
+  }
+
+  it("executeWaves() does not start the next wave: no model call, no tool", async () => {
+    const llm = new FakeLlmClient({
+      responses: [
+        llmJson({ toolName: "search-faq", toolParams: { query: "q" } }),
+        llmJson({ toolName: "create-appointment", toolParams: {} }),
+      ],
+    });
+    const { ctx, called, executeTool } = sensitiveRun(llm);
+    const plan: Plan = {
+      goal: "g",
+      steps: [
+        { index: 0, description: "look it up", dependsOn: [] },
+        { index: 1, description: "never runs", dependsOn: [0] },
+      ],
+      estimatedComplexity: "high",
+    };
+
+    const observations = await new ReWOOEngine().executeWaves(plan, [], ctx, executeTool);
+
+    expect(observations).toHaveLength(1);
+    expect(llm.calls).toHaveLength(1);
+    expect(called).toEqual(["search-faq"]);
+  });
+
+  it("executeWaves() does not start the next batch of the same wave", async () => {
+    const llm = new FakeLlmClient({
+      responses: [
+        llmJson({ toolName: "search-faq", toolParams: { query: "q" } }),
+        llmJson({ toolName: "create-appointment", toolParams: {} }),
+        llmJson({ toolName: "create-appointment", toolParams: {} }),
+      ],
+    });
+    const { ctx, called, executeTool } = sensitiveRun(llm);
+    const plan: Plan = {
+      goal: "g",
+      steps: [
+        { index: 0, description: "look it up", dependsOn: [] },
+        { index: 1, description: "never runs", dependsOn: [] },
+        { index: 2, description: "never runs either", dependsOn: [] },
+      ],
+      estimatedComplexity: "high",
+    };
+
+    // One step per batch: the three steps of the wave run one after the other.
+    const observations = await new ReWOOEngine({ maxParallel: 1 }).executeWaves(
+      plan,
+      [],
+      ctx,
+      executeTool,
+    );
+
+    expect(observations).toHaveLength(1);
+    expect(llm.calls).toHaveLength(1);
+    expect(called).toEqual(["search-faq"]);
+  });
+
+  it("executeWaves() runs every wave when no search is sensitive", async () => {
+    const llm = new FakeLlmClient({
+      responses: [llmJson({ toolName: "lookup" }), llmJson({ toolName: "create-appointment" })],
+    });
+    const { ctx, called, executeTool } = sensitiveRun(llm);
+    const plan: Plan = {
+      goal: "g",
+      steps: [
+        { index: 0, description: "A", dependsOn: [] },
+        { index: 1, description: "B", dependsOn: [0] },
+      ],
+      estimatedComplexity: "high",
+    };
+
+    const observations = await new ReWOOEngine().executeWaves(plan, [], ctx, executeTool);
+
+    expect(observations).toHaveLength(2);
+    expect(called).toEqual(["lookup", "create-appointment"]);
+  });
+});
+
 describe("ReWOOEngine — a reply that is not one readable action", () => {
   const plan: Plan = {
     goal: "g",

@@ -96,6 +96,64 @@ describe("recordGap", () => {
     recordGap(signals, gap());
     expect(signals.sensitive).toBe(false);
   });
+
+  describe("a search already in the list", () => {
+    it("is not repeated: same mode and same query", () => {
+      const signals = newKnowledgeSignals();
+      recordGap(signals, gap({ query: "first" }));
+      recordGap(signals, gap({ query: "second" }));
+      recordGap(signals, gap({ query: "first" }));
+      recordGap(signals, gap({ query: "second" }));
+      expect(signals.gaps.map((g) => g.query)).toEqual(["first", "second"]);
+    });
+
+    it("leaves room for the searches that are new", () => {
+      const signals = newKnowledgeSignals();
+      for (let i = 0; i < 20; i++) recordGap(signals, gap({ query: "the same question" }));
+      for (let i = 0; i < 4; i++) recordGap(signals, gap({ query: `q${i}` }));
+      expect(signals.gaps.map((g) => g.query)).toEqual([
+        "the same question",
+        "q0",
+        "q1",
+        "q2",
+        "q3",
+      ]);
+    });
+
+    it("keeps the same query of the other mode: the consult and the tool are two searches", () => {
+      const signals = newKnowledgeSignals();
+      recordGap(signals, gap({ mode: "auto", query: "do you ship abroad?" }));
+      recordGap(signals, gap({ mode: "tool", query: "do you ship abroad?" }));
+      recordGap(signals, gap({ mode: "auto", query: "do you ship abroad?" }));
+      expect(signals.gaps.map((g) => g.mode)).toEqual(["auto", "tool"]);
+    });
+
+    it("compares the query as it is kept: cut to the limit", () => {
+      const signals = newKnowledgeSignals();
+      const head = "q".repeat(KNOWLEDGE_GAP_QUERY_MAX);
+      recordGap(signals, gap({ query: `${head} one ending` }));
+      recordGap(signals, gap({ query: `${head} another ending` }));
+      recordGap(signals, gap({ query: head }));
+      expect(signals.gaps).toHaveLength(1);
+    });
+
+    it("compares the query exactly: another spelling is another search", () => {
+      const signals = newKnowledgeSignals();
+      recordGap(signals, gap({ query: "Do you ship abroad?" }));
+      recordGap(signals, gap({ query: "do you ship abroad?" }));
+      recordGap(signals, gap({ query: "do you ship abroad? " }));
+      expect(signals.gaps).toHaveLength(3);
+    });
+
+    it("keeps the first one as it was recorded", () => {
+      const signals = newKnowledgeSignals();
+      recordGap(signals, gap({ best_score: 0.41 }));
+      recordGap(signals, gap({ best_score: 0.12 }));
+      expect(signals.gaps).toEqual([
+        { mode: "tool", query: "do you take credit cards?", best_score: 0.41 },
+      ]);
+    });
+  });
 });
 
 describe("isSensitiveChunk", () => {

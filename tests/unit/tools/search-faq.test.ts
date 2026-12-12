@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** The minimum score of the process (`RAG_MIN_SCORE`) as the tool reads it. */
+const envMock = vi.hoisted(() => ({ ragMinScore: 0.5 }));
+vi.mock("../../../src/config/env.js", async () => {
+  const actual = await vi.importActual<typeof import("../../../src/config/env.js")>(
+    "../../../src/config/env.js",
+  );
+  return {
+    ...actual,
+    getEnv: () => ({ ...actual.getEnv(), RAG_MIN_SCORE: envMock.ragMinScore }),
+  };
+});
+
 // SKILLS-05 Phase 3: legacy per-tool wrapper deleted; logic lives in the skill impl.
 import {
   execute,
@@ -199,9 +211,214 @@ describe("search-faq: sensitive items and searches that find nothing", () => {
 
   beforeEach(() => {
     resetRetrieverForTests();
+    envMock.ragMinScore = 0.5;
   });
   afterEach(() => {
     resetRetrieverForTests();
+    envMock.ragMinScore = 0.5;
+  });
+
+  describe("the cut of the sensitive mark is the process's, not the one the model asks for", () => {
+    /** What the retriever was asked, and a list it answers with whatever the cut. */
+    function retrieverReturning(chunks: RetrievedChunk[]) {
+      const retrieve = vi.fn(async () => chunks);
+      setRetriever(mockRetriever(retrieve));
+      return retrieve;
+    }
+    function askedMinScore(retrieve: ReturnType<typeof retrieverReturning>): unknown {
+      return (retrieve.mock.calls[0] as unknown as [{ minScore?: number }])[0].minScore;
+    }
+
+    it("a model that lowers minScore does not widen the mark: the sensitive chunk below the cut is dropped, the rest is returned", async () => {
+      retrieverReturning([
+        { ...OPEN_CHUNK, score: 0.3 },
+        { ...SENSITIVE_CHUNK, score: 0.2 },
+      ]);
+      const { ctx, signals, logged } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0 }, ctx);
+
+      expect(result.data).toEqual({
+        schema_version: SEARCH_FAQ_SCHEMA_VERSION,
+        degraded: false,
+        sensitive: false,
+        results: [
+          {
+            id: 7,
+            chunkId: 7,
+            documentId: 3,
+            content: OPEN,
+            title: "Opening hours",
+            score: 0.3,
+          },
+        ],
+      });
+      expect(signals).toEqual({ gaps: [], sensitive: false });
+      expect(JSON.stringify(result)).not.toContain(SECRET);
+      expect(JSON.stringify(result)).not.toContain(SECRET_TITLE);
+      // Dropped without a word: nothing is logged about it.
+      expect(logged).toEqual([]);
+    });
+
+    it("a sensitive chunk below the cut is never returned, whatever its rank", async () => {
+      retrieverReturning([
+        { ...SENSITIVE_CHUNK, score: 0.45 },
+        { ...OPEN_CHUNK, score: 0.4 },
+      ]);
+      const { ctx, signals } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0.1 }, ctx);
+
+      const data = result.data as Data;
+      expect(data.sensitive).toBe(false);
+      expect((data.results as Array<{ chunkId: number }>).map((r) => r.chunkId)).toEqual([7]);
+      expect(signals.sensitive).toBe(false);
+    });
+
+    it.each([
+      ["exactly at the cut", 0.5],
+      ["above the cut", 0.8],
+    ])(
+      "a sensitive chunk %s marks, even when the model asked for a lower one",
+      async (_l, score) => {
+        retrieverReturning([
+          { ...OPEN_CHUNK, score: 0.9 },
+          { ...SENSITIVE_CHUNK, score },
+        ]);
+        const { ctx, signals } = makeSignalsContext();
+
+        const result = await execute({ query: QUERY, minScore: 0 }, ctx);
+
+        expect(result.data).toEqual({
+          schema_version: SEARCH_FAQ_SCHEMA_VERSION,
+          degraded: false,
+          sensitive: true,
+          results: [],
+        });
+        expect(signals.sensitive).toBe(true);
+        expect(signals.gaps).toEqual([]);
+      },
+    );
+
+    it("only a sensitive chunk below the cut: an ordinary empty search, with its gap", async () => {
+      retrieverReturning([{ ...SENSITIVE_CHUNK, score: 0.2 }]);
+      const { ctx, signals } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0 }, ctx);
+
+      expect(result.data).toEqual({
+        schema_version: SEARCH_FAQ_SCHEMA_VERSION,
+        degraded: false,
+        sensitive: false,
+        results: [],
+      });
+      expect(signals.sensitive).toBe(false);
+      // The dropped chunk leaves no trace, not even its score.
+      expect(signals.gaps).toEqual([{ mode: "tool", query: QUERY, best_score: null }]);
+    });
+
+    it("a model that raises minScore does not narrow the mark: the search still sees down to the process's cut", async () => {
+      const retrieve = retrieverReturning([{ ...SENSITIVE_CHUNK, score: 0.7 }]);
+      const { ctx, signals } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0.95 }, ctx);
+
+      expect(askedMinScore(retrieve)).toBe(0.5);
+      expect((result.data as Data).sensitive).toBe(true);
+      expect((result.data as Data).results).toEqual([]);
+      expect(signals.sensitive).toBe(true);
+    });
+
+    it("asks the retriever for the lower of the two cuts", async () => {
+      const retrieve = retrieverReturning([]);
+      const ctx = makeContext();
+
+      await execute({ query: QUERY }, ctx);
+      await execute({ query: QUERY, minScore: 0.2 }, ctx);
+      await execute({ query: QUERY, minScore: 0.9 }, ctx);
+
+      const asked = retrieve.mock.calls.map(
+        (call) => (call as unknown as [{ minScore?: number }])[0].minScore,
+      );
+      expect(asked).toEqual([0.5, 0.2, 0.5]);
+    });
+
+    it("still returns to the model only what reached the minScore it asked for", async () => {
+      retrieverReturning([
+        { ...OPEN_CHUNK, score: 0.96 },
+        { ...OPEN_CHUNK, chunkId: 8, score: 0.7 },
+      ]);
+      const { ctx, signals } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0.95 }, ctx);
+
+      const data = result.data as Data;
+      expect((data.results as Array<{ chunkId: number }>).map((r) => r.chunkId)).toEqual([7]);
+      expect(signals).toEqual({ gaps: [], sensitive: false });
+    });
+
+    it("a search the model's own minScore left empty is a gap, with the best score it saw", async () => {
+      retrieverReturning([
+        { ...OPEN_CHUNK, score: 0.6 },
+        { ...OPEN_CHUNK, chunkId: 8, score: 0.7 },
+      ]);
+      const { ctx, signals } = makeSignalsContext();
+
+      const result = await execute({ query: QUERY, minScore: 0.95 }, ctx);
+
+      expect((result.data as Data).results).toEqual([]);
+      expect((result.data as Data).sensitive).toBe(false);
+      expect(signals.gaps).toEqual([{ mode: "tool", query: QUERY, best_score: 0.7 }]);
+    });
+
+    it("uses the process's cut when the model passes no minScore, or one that is not a number", async () => {
+      const retrieve = retrieverReturning([]);
+      const ctx = makeContext();
+
+      await execute({ query: QUERY, minScore: "0" }, ctx);
+      await execute({ query: QUERY, minScore: Number.NaN }, ctx);
+      await execute({ query: QUERY, minScore: null }, ctx);
+
+      const asked = retrieve.mock.calls.map(
+        (call) => (call as unknown as [{ minScore?: number }])[0].minScore,
+      );
+      expect(asked).toEqual([0.5, 0.5, 0.5]);
+    });
+
+    describe("with another minimum score configured for the process (RAG_MIN_SCORE)", () => {
+      beforeEach(() => {
+        envMock.ragMinScore = 0.7;
+      });
+
+      it("is the cut of the mark", async () => {
+        retrieverReturning([{ ...SENSITIVE_CHUNK, score: 0.6 }]);
+        const below = makeSignalsContext();
+        const dropped = await execute({ query: QUERY, minScore: 0.1 }, below.ctx);
+        expect((dropped.data as Data).sensitive).toBe(false);
+        expect((dropped.data as Data).results).toEqual([]);
+        expect(below.signals.sensitive).toBe(false);
+
+        retrieverReturning([{ ...SENSITIVE_CHUNK, score: 0.7 }]);
+        const at = makeSignalsContext();
+        const marked = await execute({ query: QUERY, minScore: 0.1 }, at.ctx);
+        expect((marked.data as Data).sensitive).toBe(true);
+        expect(at.signals.sensitive).toBe(true);
+      });
+
+      it("is the default of the search when the model passes none", async () => {
+        const retrieve = retrieverReturning([
+          { ...OPEN_CHUNK, score: 0.75 },
+          { ...OPEN_CHUNK, chunkId: 8, score: 0.6 },
+        ]);
+        const { ctx } = makeSignalsContext();
+
+        const result = await execute({ query: QUERY }, ctx);
+
+        expect(askedMinScore(retrieve)).toBe(0.7);
+        const results = (result.data as Data).results as Array<{ chunkId: number }>;
+        expect(results.map((r) => r.chunkId)).toEqual([7]);
+      });
+    });
   });
 
   describe("a returned chunk is sensitive", () => {

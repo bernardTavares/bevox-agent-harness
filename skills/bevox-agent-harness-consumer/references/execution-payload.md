@@ -108,11 +108,14 @@ de `search-faq` que voltou com `degraded: true` ou com erro, e a busca que
 achou um item sensível.
 
 A lista segue a ordem em que as buscas rodaram e para em 5: as seguintes não
-entram. Ela vem com a resposta normal e com `strategy: "request-human"`.
+entram. Uma busca repetida (mesmo `mode` e mesma `query`) entra uma vez só. Ela
+vem com a resposta normal e com `strategy: "request-human"`.
 
-Hoje `best_score` vem sempre `null`: a busca só devolve o que alcançou a
-pontuação mínima, então uma busca sem resultado não viu pontuação nenhuma. O
-contrato aceita um número; trate os dois casos.
+`best_score` vem quase sempre `null`: a busca só devolve o que alcançou a
+pontuação mínima, então uma busca sem resultado não viu pontuação nenhuma. Vem
+um número em um caso só: quando o modelo pediu a `search-faq` uma pontuação
+mínima acima da do processo e a busca viu trechos entre as duas. Trate os dois
+casos.
 
 ```jsonc
 {
@@ -136,15 +139,24 @@ no `index.upsert`, abaixo), e o harness passa a conversa para uma pessoa. O
 `/complete` vem com `strategy: "request-human"`, `response_text` vazia e
 `handoff_reason: "sensitive_topic"`.
 
-Vale para as duas leituras da base:
+Vale para as duas leituras da base. Nas duas, achar é ter um trecho de item
+sensível a partir da pontuação mínima; um trecho sensível abaixo dela não
+conta.
 
-- consulta automática de um perfil: se um trecho a partir da pontuação mínima é
-  de um item sensível, a execução termina antes de o agente rodar, com qualquer
-  valor de `on_no_match`. Um trecho sensível abaixo da pontuação mínima não
-  conta;
-- ferramenta `search-faq`: a chamada não devolve conteúdo nenhum (`results: []`
-  e `sensitive: true`, nem os trechos que não são sensíveis) e, ao fim da
-  execução, o que o agente tiver respondido é descartado.
+- consulta automática de um perfil: a execução termina antes de o agente rodar,
+  com qualquer valor de `on_no_match`. A pontuação mínima é a do perfil
+  (`knowledge.min_score`) ou, sem ela, a do processo;
+- ferramenta `search-faq`: a pontuação mínima é a do processo
+  (`RAG_MIN_SCORE`), qualquer que seja o `minScore` que o modelo passou. A
+  chamada não devolve conteúdo nenhum (`results: []` e `sensitive: true`, nem
+  os trechos que não são sensíveis). Daí em diante nada mais roda na execução:
+  o modelo não é chamado de novo e nenhuma ferramenta executa, nem
+  `send-message` nem mutação de agenda. O que rodou antes fica como está, e o
+  que o agente tiver respondido ou proposto é descartado.
+
+Um trecho de item sensível nunca é devolvido pela `search-faq`: abaixo da
+pontuação mínima do processo ele fica de fora sem aviso e a busca segue como
+uma busca comum.
 
 Nos dois casos o `/complete` não leva `proposals`, e pode levar as
 `knowledge_gaps` das buscas que não acharam nada.

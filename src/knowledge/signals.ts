@@ -42,13 +42,19 @@ export function newKnowledgeSignals(): KnowledgeSignals {
   return { gaps: [], sensitive: false };
 }
 
-/** Adds a gap, its query cut to the limit; ignored past the maximum and for an empty (blank) query. */
+/**
+ * Adds a gap, its query cut to the limit. Ignored past the maximum, for an
+ * empty (blank) query, and for a search already in the list: the same mode
+ * with the same query, compared as it is kept (cut). A model that repeats one
+ * search does not fill the list with it.
+ */
 export function recordGap(signals: KnowledgeSignals, gap: KnowledgeGap): void {
   if (signals.gaps.length >= KNOWLEDGE_GAPS_MAX) return;
   // A tool's query comes from the model: it may not be text at all.
   if (typeof gap.query !== "string") return;
   const query = gap.query.slice(0, KNOWLEDGE_GAP_QUERY_MAX);
   if (query.trim().length === 0) return;
+  if (signals.gaps.some((known) => known.mode === gap.mode && known.query === query)) return;
   signals.gaps.push({ mode: gap.mode, query, best_score: gap.best_score });
 }
 

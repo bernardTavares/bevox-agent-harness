@@ -146,8 +146,11 @@ export function retrievalStep(consult: KnowledgeConsult, durationMs: number): Tr
 // tool_call
 // ---------------------------------------------------------------------------
 
-/** Why an executor did not run a tool. */
-export type ToolRefusal = "tool not found" | "permission denied";
+/**
+ * Why an executor did not run a tool. `sensitive handoff`: a search of the
+ * execution matched an item marked sensitive, so no tool runs any more.
+ */
+export type ToolRefusal = "tool not found" | "permission denied" | "sensitive handoff";
 
 export interface ToolCallFacts {
   toolName: string;

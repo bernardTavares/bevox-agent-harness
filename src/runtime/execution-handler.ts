@@ -84,7 +84,12 @@ import { computeCalibrationRatio } from "../context/calibration.js";
 import { estimateTokens, isUsingFallbackTokenizer } from "../context/tokenizer.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
-import { newKnowledgeSignals, recordGap, SENSITIVE_HANDOFF_REASON } from "../knowledge/signals.js";
+import {
+  newKnowledgeSignals,
+  recordGap,
+  SENSITIVE_HANDOFF_REASON,
+  type KnowledgeSignals,
+} from "../knowledge/signals.js";
 import {
   createTraceRecorder,
   type TraceRecorder,
@@ -216,6 +221,88 @@ function startExecutionTrace(executionId: string, token: string, attempt: number
 export interface ExecutionDelivery {
   /** Current attempt of the job, 1-based (BullMQ `attemptsMade + 1`). Absent means 1. */
   attempt?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Nothing runs after a sensitive match
+// ---------------------------------------------------------------------------
+
+/** What a tool call is answered with once the execution is ending with a person. */
+const SENSITIVE_REFUSAL = "This conversation is being handed to a person.";
+
+/**
+ * The tool executor a reasoning engine gets: the executor of the path behind
+ * one rule. Once a search of this execution matched an item marked sensitive
+ * (`signals.sensitive`), no tool runs any more. The call is answered with a
+ * failed result that carries a fixed sentence and is traced as a tool that
+ * did not run. The executor of the path is never reached: the tool's
+ * `execute` is not called, so nothing is sent, changed or proposed, and no
+ * audit row says it was.
+ *
+ * Engines can run tools at the same time (a ReWOO wave). A knowledge search
+ * (a tool of category `knowledge`) is what raises the mark, so every other
+ * tool first waits for the searches that were running when it was called: a
+ * mutation called next to a search that turns out sensitive does not run. A
+ * tool whose call came before the search's is already running and is not
+ * undone.
+ *
+ * This is for the engine only: the tool calls of a declarative workflow keep
+ * the executor of the path as it is.
+ */
+function refuseAfterSensitiveMatch(
+  inner: ToolExecutor,
+  deps: {
+    signals: KnowledgeSignals | undefined;
+    toolRegistry: UnifiedToolRegistry;
+    trace: ExecutionTrace;
+    executionId: string;
+  },
+): ToolExecutor {
+  const { signals, toolRegistry, trace, executionId } = deps;
+  if (!signals) return inner;
+  /** The knowledge searches still running. Each entry settles with its search and never rejects. */
+  const searches = new Set<Promise<void>>();
+
+  return async (toolName, params, toolContext) => {
+    const category = toolRegistry.resolve(toolName)?.category;
+    const isSearch = category === "knowledge";
+    if (!isSearch && searches.size > 0) await Promise.all([...searches]);
+
+    if (signals.sensitive) {
+      const refused = {
+        success: false as const,
+        error: SENSITIVE_REFUSAL,
+        errorCode: "SENSITIVE_HANDOFF",
+      };
+      // The tool's name only: its parameters can be the text for the customer.
+      logger.info(
+        { execution_id: executionId, toolName },
+        "Tool call refused: a knowledge search of this execution matched a sensitive item",
+      );
+      trace.record(() =>
+        toolCallStep({
+          toolName,
+          category,
+          refused: "sensitive handoff",
+          durationMs: 0,
+          params,
+          result: refused,
+        }),
+      );
+      return refused;
+    }
+
+    const running = inner(toolName, params, toolContext);
+    if (isSearch) {
+      const settled: Promise<void> = running.then(
+        () => undefined,
+        () => undefined,
+      );
+      searches.add(settled);
+      void settled.then(() => searches.delete(settled));
+    }
+    return running;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -657,9 +744,17 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
     }
     agentContext.systemPrompt = enforcedMc.systemPrompt;
 
-    // 4 (continued). Run the normal doctrine-governed surface loop.
+    // 4 (continued). Run the normal doctrine-governed surface loop. The
+    // engine's tool calls go through the rule above: after a sensitive match
+    // no tool runs. The cadence below keeps `executeTool` as it is.
+    const engineExecuteTool = refuseAfterSensitiveMatch(executeTool, {
+      signals: agentContext.knowledgeSignals,
+      toolRegistry,
+      trace,
+      executionId,
+    });
     const loopResult = await runWithTimeout(
-      runSurfaceAgentLoop(agentDef, input, agentContext, permittedTools, executeTool),
+      runSurfaceAgentLoop(agentDef, input, agentContext, permittedTools, engineExecuteTool),
       config.harness.maxExecutionTimeMs / 2,
       `ModelC-SurfaceAgent(${agentName})`,
     );
@@ -1092,6 +1187,14 @@ export async function runSurfaceAgentLoop(
 
     const observation = await engine.observe(stepResult, agentContext);
     allObservations.push(observation);
+
+    // A search of this run matched an item marked sensitive (the search-faq
+    // tool set `knowledgeSignals.sensitive`): the run is over, as after a
+    // stop tool, and the handler ends the execution with a person. Checked
+    // here, before everything that could call the model again: the
+    // escalation below (a new plan), the next `shouldContinue`
+    // (Plan-and-Execute may replan there) and the next step.
+    if (agentContext.knowledgeSignals?.sensitive) break;
 
     // Evaluate escalation
     const currentObservations = allObservations.slice(engineStart);
@@ -2537,6 +2640,15 @@ export async function handleExecution(
           return result;
         };
 
+        // The engine's tool calls go through one more rule: after a search
+        // matched a sensitive item, no tool runs.
+        const engineExecuteTool = refuseAfterSensitiveMatch(executeTool, {
+          signals: knowledgeSignals,
+          toolRegistry,
+          trace,
+          executionId: execution_id,
+        });
+
         const loopResult = await withSpan(
           "execution.surface.loop",
           {
@@ -2550,7 +2662,7 @@ export async function handleExecution(
                 input,
                 agentContext,
                 permittedTools,
-                executeTool,
+                engineExecuteTool,
                 traceCallback,
               ),
               config.harness.maxExecutionTimeMs / 2,

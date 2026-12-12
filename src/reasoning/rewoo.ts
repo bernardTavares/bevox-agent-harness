@@ -288,6 +288,9 @@ Return ONLY the JSON.`;
       // Check stop condition before each wave
       const shouldStop = !(await this.shouldContinue(allObservations, plan, context));
       if (shouldStop) break;
+      // A search of the run matched an item marked sensitive: the run is
+      // over. No further wave starts, so no further model call is made.
+      if (context.knowledgeSignals?.sensitive) break;
 
       // Execute wave in parallel, capped at maxParallel
       const waveResults = await this.executeParallel(
@@ -367,6 +370,8 @@ Return ONLY the JSON.`;
 
     // Chunk wave into batches of maxParallel
     for (let i = 0; i < wave.length; i += this.maxParallel) {
+      // Same rule as between waves: after a sensitive match no batch starts.
+      if (context.knowledgeSignals?.sensitive) break;
       const batch = wave.slice(i, i + this.maxParallel);
       const batchResults = await Promise.all(
         batch.map(async (stepIndex): Promise<[number, StepResult]> => {

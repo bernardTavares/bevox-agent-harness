@@ -190,7 +190,9 @@ export interface AgentExecutionContext {
    * sensitive (`src/knowledge/signals.ts`). One object per execution, created
    * by the handler and changed in place, like `usageAccumulator`: a copy of
    * the context shares it. The `search-faq` tool writes to it; the handler
-   * reads it when it builds `/complete`.
+   * reads it when it builds `/complete`. Once `sensitive` is set the run is
+   * over: the surface loop and the engines read it to make no further model
+   * call, and the handler's tool executor to run no further tool.
    *
    * Optional: a context built outside an execution (a test, the MCP server)
    * has none, and the tool then records nothing.
