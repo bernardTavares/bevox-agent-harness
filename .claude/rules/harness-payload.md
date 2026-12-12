@@ -78,6 +78,12 @@ Aplicada pelo `evaluator.evaluatePermission` em Layer 2 (reason
   do producer enfileirar com `attempts > 1` (consumer não declara) — sem isso o
   `wall_clock_timeout` perde a execução; e não há DLQ (v2) p/ bound do retry-loop.
 
+## Campos do `/complete` (contrato 1.3.0)
+
+- `knowledge_gaps` (opcional): até 5 itens `{ mode: "auto" | "tool", query, best_score }`, uma por busca na base que não achou nada. Montado por `buildCompletePayload` a partir de `knowledgeSignals.gaps` (`src/knowledge/signals.ts`). Nunca vai com `failed`, `aborted_timeout` ou `aborted_cost`.
+- O texto de `query` é fala do cliente: só sai no `/complete`. Nenhum log e nenhum passo de trace novo pode levar esse texto.
+- `handoff_reason: "sensitive_topic"`: escrito pelo harness quando uma busca acha item marcado como sensível. Vai com `strategy: "request-human"`, `response_text` vazia e sem `proposals`.
+
 ## Ao adicionar campo novo
 
 - Zod schema + tipo TS gerado

@@ -198,7 +198,7 @@ Passos registrados pelo handler (`src/runtime/execution-trace-steps.ts`):
 | `llm` | cada chamada ao modelo (fora do streaming) | papel da chamada | papel e modelo; mais `model`, `usage`, `cost_usd_micros` (custo em milionésimos de dólar), `duration_ms` |
 | `classification` | depois do MessageAnalyzer | `analyzer` | intenção, sentimento e urgência (vocabulários fechados) |
 | `retrieval` | depois da consulta de conhecimento de um perfil | `knowledge` | status e número de trechos; `output` só com ids e score de cada fonte |
-| `tool_call` | cada chamada de ferramenta, inclusive "tool not found" e "permission denied" | nome da ferramenta | `ok`, `failed`, `tool not found` ou `permission denied`; `input` = parâmetros, `output` = resultado ou erro |
+| `tool_call` | cada chamada de ferramenta, inclusive "tool not found", "permission denied" e a recusa depois de um item sensível | nome da ferramenta | `ok`, `failed`, `tool not found`, `permission denied` ou `sensitive handoff`; `input` = parâmetros, `output` = resultado ou erro |
 | `observation` | cada passo do motor de raciocínio | estratégia do motor | índice do passo, sucesso ou falha, ferramenta chamada, sinal de parada |
 | `outcome` | junto de cada `/complete` e no tratamento de erro | estratégia enviada no `/complete` | a estratégia; em falha, a classe do erro ou o motivo do abort (nunca a mensagem) |
 
@@ -250,6 +250,16 @@ Chamado **uma única vez** ao final da execução bem-sucedida. O `CompletePaylo
 | `sentiment` | `string` | Não |
 | `strategy` | `string` | Não |
 | `usage` | `{ prompt_tokens, completion_tokens }` | Não |
+| `handoff_reason` | `string` | Não — só com `strategy: "request-human"` |
+| `knowledge_gaps` | `{ mode, query, best_score }[]` | Não — contrato 1.3.0 |
+
+`knowledge_gaps` leva as buscas na base que não acharam nada durante a execução (até 5; `mode` é `auto` para a consulta automática do perfil e `tool` para a `search-faq`). O campo só existe quando houve alguma, e nunca vai com os desfechos de falha. O texto de `query` é fala do cliente: sai só neste callback.
+
+`handoff_reason: "sensitive_topic"` (1.3.0) é escrito pelo próprio harness quando uma busca acha um item de FAQ marcado como sensível: a resposta vai vazia e a conversa passa para uma pessoa. Ver `docs/architecture/rag.md`, "Sensitive items".
+
+### Filas de conhecimento (contrato 1.3.0)
+
+Além dos callbacks HTTP, o harness consome `bevox.knowledge.requests` e produz `bevox.knowledge.results`, no mesmo Redis da fila de execução. Por elas o backend mantém em dia a cópia de busca dos itens de FAQ publicados. Não são rotas HTTP. Formatos, ordem e garantias: seção "Filas de conhecimento" de `openapi/agent-harness-v1.yaml` e `docs/architecture/rag.md`.
 
 ### Ordem dos callbacks numa execução típica
 
