@@ -52,7 +52,7 @@ Exatamente cinco campos, todos obrigatórios:
 |---|---|---|
 | `instance_id` | `6f0c1d0e-6f0a-4a3e-9d55-2f1f0f6f7a11` | até 120 caracteres |
 | `version` | `0.1.0` | versão do harness (`package.json`); `unknown` se não puder ser lida |
-| `contract_version` | `1.2.0` | versão do contrato OpenAPI que a instância implementa |
+| `contract_version` | `1.3.0` | versão do contrato OpenAPI que a instância implementa |
 | `started_at` | `2026-12-09T14:00:00.000Z` | início do batimento; não muda enquanto o processo vive |
 | `beat_at` | `2026-12-09T14:05:15.000Z` | último batimento |
 

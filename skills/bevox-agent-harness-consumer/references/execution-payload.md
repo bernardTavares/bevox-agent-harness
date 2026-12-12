@@ -70,3 +70,119 @@ errado → job vai para `failed` queue com motivo estruturado.
 - `execution_mode` ausente → "ZodError: Required" (Wave 7 fecha gap G1)
 - `workspace_id` não-UUID → "ZodError: Invalid uuid" (Wave 7 fecha gap G3)
 - `idempotency_key` aleatório → duplicação de execuções em retry
+
+## Callback `/complete`: o que o contrato 1.3.0 acrescenta
+
+O corpo do `/complete` é `CompletePayload` em `openapi/agent-harness-v1.yaml`.
+O contrato 1.3.0 acrescenta dois pontos, os dois aditivos: quem consome o 1.2.0
+continua válido.
+
+### `knowledge_gaps`
+
+Lista opcional das buscas na base de conhecimento que não acharam nada durante
+a execução, com até 5 itens. Cada item tem três campos, todos obrigatórios:
+
+| Campo | Tipo | Observação |
+|---|---|---|
+| `mode` | `auto` ou `tool` | `auto`: consulta automática de um perfil de agente (`knowledge.mode: auto`); `tool`: chamada da ferramenta `search-faq` |
+| `query` | string, 1 a 1000 caracteres | texto buscado |
+| `best_score` | número ou `null` | melhor pontuação de semelhança que a busca viu; `null` quando ela não viu nenhuma |
+
+- O campo fica **ausente** quando nenhuma busca ficou sem resultado.
+- Ele nunca vem com os desfechos de falha: `strategy` `failed`,
+  `aborted_timeout` ou `aborted_cost`.
+- **`query` é fala do cliente.** Trate como tal: não grave em log.
+
+```jsonc
+{
+  "response_text": "Não tenho essa informação aqui. Posso ajudar com outra dúvida?",
+  "sentiment": "neutral",
+  "strategy": "react",
+  "usage": { "prompt_tokens": 0, "completion_tokens": 0 },
+  "knowledge_gaps": [
+    { "mode": "tool", "query": "Vocês aceitam cartão de crédito?", "best_score": 0.41 }
+  ]
+}
+```
+
+### `handoff_reason: "sensitive_topic"`
+
+`handoff_reason` leva o texto que o agente informou na tool `request-human` ou
+um dos motivos fixos que o próprio harness escreve. Eram dois
+(`no_knowledge_match` e `knowledge_unavailable`); o 1.3.0 acrescenta
+`sensitive_topic`: a busca achou um item marcado como sensível (`sensitive: true`
+no `index.upsert`, abaixo), e o harness passa a conversa para uma pessoa. O
+`/complete` vem com `strategy: "request-human"`, `response_text` vazia e
+`handoff_reason: "sensitive_topic"`.
+
+Quem trata `handoff_reason` como texto livre não precisa mudar nada. Quem
+distingue os motivos fixos ganha um valor novo.
+
+## Filas de conhecimento (contrato 1.3.0)
+
+O conteúdo de FAQ é do backend; o harness guarda só uma cópia de busca dos
+itens publicados. O contrato 1.3.0 define duas filas BullMQ, no **mesmo Redis
+da fila de execução**, para manter essa cópia em dia. Não são rotas HTTP.
+
+Contrato: seção "Filas de conhecimento" de `info.description` e os schemas
+`KnowledgeRequest`, `KnowledgeIndexUpsertPayload`, `KnowledgeIndexDeletePayload`,
+`KnowledgeIndexReconcilePayload` e `KnowledgeResult` em
+`openapi/agent-harness-v1.yaml`.
+
+| Fila (nome padrão) | Produz | Consome | Dado do job |
+|---|---|---|---|
+| `bevox.knowledge.requests` | backend | harness | `KnowledgeRequest`; o nome do job é o `kind` |
+| `bevox.knowledge.results` | harness | backend | `KnowledgeResult`: um para cada pedido terminado, `done` ou `failed` |
+
+Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambiente.
+
+### Pedido (`KnowledgeRequest`)
+
+```jsonc
+{
+  "request_id": "5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e",       // UUID; volta igual no resultado
+  "organization_id": "9b2e7c3a-4d5e-6f70-8192-a3b4c5d6e7f8",  // UUID
+  "kind": "index.upsert",                                      // igual ao nome do job
+  "payload": {
+    "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",        // UUID
+    "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",     // UUID
+    "question": "Qual é o horário de atendimento?",             // 1 a 500
+    "answer": "Atendemos de segunda a sexta, das 9h às 18h.",  // 1 a 4000
+    "keywords": ["horário", "atendimento"],                     // até 20, cada uma de 1 a 60
+    "category": "Atendimento",                                  // 1 a 80, ou null
+    "sensitive": false
+  }
+}
+```
+
+| `kind` | `payload` | Efeito na cópia de busca |
+|---|---|---|
+| `index.upsert` | os sete campos acima, todos obrigatórios | cria ou atualiza o documento do item |
+| `index.delete` | `{ "item_id" }` | apaga o documento do item |
+| `index.reconcile` | `{ "keep": [...] }`, até 2000 UUIDs | apaga todo documento `faq` da organização cujo item não está em `keep`; `keep` vazio apaga todos |
+
+- Cada item vira um documento, e só um: fonte `faq`, id externo igual ao
+  `item_id`.
+- Um pedido leva só o conteúdo publicado do item. Os objetos são fechados: uma
+  chave a mais, ou o `payload` de outro `kind`, torna o pedido inválido.
+- O harness é idempotente: repetir um pedido não faz mal.
+- Opções recomendadas do job: `attempts: 3`,
+  `backoff: { type: "exponential", delay: 5000 }`,
+  `removeOnComplete: { age: 3600 }` (1 hora) e `removeOnFail: { age: 86400 }`
+  (24 horas).
+
+### Resultado (`KnowledgeResult`)
+
+Leva `request_id`, `organization_id` e `kind` do pedido, mais `status`:
+
+- `done` vem com `result` e nunca com `error`. Os campos de `result` são os do
+  `kind`: `index.upsert` → `item_id`, `version_id`, `chunks`, `reembedded`;
+  `index.delete` → `item_id`, `deleted`; `index.reconcile` → `deleted`.
+- `failed` vem com `error` e nunca com `result`. `error` é
+  `{ code, message }`: `code` é `invalid_payload`, `embedding_failed`,
+  `store_failed` ou `internal`; `message` é uma frase fixa de até 200
+  caracteres. Nenhum dos dois leva o conteúdo do item.
+
+O harness publica `failed` quando a última tentativa falha. Para um pedido fora
+do formato ele publica `failed` na hora, sem nova tentativa. Um pedido de que
+não dá para ler `request_id`, `organization_id` e `kind` não tem resultado.

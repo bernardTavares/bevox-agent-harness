@@ -61,7 +61,7 @@ function options(redis: FakeRedis, logger = makeLogger()): HeartbeatOptions {
   return {
     redis: redis as unknown as HeartbeatOptions["redis"],
     version: "0.1.0",
-    contractVersion: "1.2.0",
+    contractVersion: "1.3.0",
     logger,
     instanceId: ID,
   };
@@ -109,7 +109,7 @@ describe("startHeartbeat", () => {
     expect(value).toEqual({
       instance_id: ID,
       version: "0.1.0",
-      contract_version: "1.2.0",
+      contract_version: "1.3.0",
       started_at: T0.toISOString(),
       beat_at: T0.toISOString(),
     });

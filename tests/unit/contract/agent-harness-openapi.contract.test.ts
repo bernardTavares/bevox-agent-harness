@@ -23,6 +23,12 @@
  *    straight from the YAML, so the accepted and refused shapes are the
  *    spec's, not a copy of it.
  *
+ *  - knowledge queues, `knowledge_gaps` and the sensitive handoff (1.3.0):
+ *    the two queue messages are not HTTP bodies, so the YAML documents them
+ *    as component schemas. The same samples go through Ajv (the YAML) and
+ *    through the Zod schemas of `src/knowledge/messages.ts`, and the limits
+ *    of the YAML are compared with the constants the code exports.
+ *
  * The YAML is the source of truth: each assertion reads it first, then checks
  * the runtime against it.
  */
@@ -41,6 +47,22 @@ import {
   sendTraces,
   updateStatus,
 } from "../../../src/integration/bevox-callback.js";
+import {
+  KNOWLEDGE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_CATEGORY_MAX_LENGTH,
+  KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
+  KNOWLEDGE_KEYWORD_MAX_LENGTH,
+  KNOWLEDGE_KEYWORDS_MAX_ITEMS,
+  KNOWLEDGE_QUESTION_MAX_LENGTH,
+  KNOWLEDGE_RECONCILE_KEEP_MAX_ITEMS,
+  KNOWLEDGE_REQUEST_KINDS,
+  KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
+  KNOWLEDGE_RESULT_ERROR_CODES,
+  KNOWLEDGE_RESULT_STATUSES,
+  KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+  knowledgeRequestSchema,
+  knowledgeResultSchema,
+} from "../../../src/knowledge/messages.js";
 import { parseExecutionPayload } from "../../../src/runtime/execution-handler.js";
 
 type Schema = {
@@ -57,10 +79,47 @@ type Schema = {
 
 const SPEC_PATH = fileURLToPath(new URL("../../../openapi/agent-harness-v1.yaml", import.meta.url));
 const spec = yaml.load(readFileSync(SPEC_PATH, "utf8")) as {
+  info: { version: string; description: string };
   paths: Record<string, Record<string, unknown>>;
   components: { schemas: Record<string, Schema> };
   "x-webhooks": Record<string, unknown>;
 };
+
+// Ajv ships as CJS; under ESM the constructor may sit on `.default`.
+type Validate = ((data: unknown) => boolean) & { errors?: unknown };
+type AjvCtor = new (opts?: Record<string, unknown>) => {
+  compile: (schema: object) => Validate;
+  addSchema: (schema: object, key?: string) => unknown;
+};
+const Ajv2020 =
+  (Ajv2020Ns as unknown as { default?: AjvCtor }).default ?? (Ajv2020Ns as unknown as AjvCtor);
+// `strict: false` tolerates the OpenAPI-only `example` keyword; formats such
+// as `date-time` and `uuid` are not checked (no ajv-formats in the dependencies).
+const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
+// The component schemas under one root, so a `$ref` between them resolves.
+const CONTRACT_ROOT = "contract";
+ajv.addSchema({ $id: CONTRACT_ROOT, components: { schemas: spec.components.schemas } });
+
+const componentValidators = new Map<string, Validate>();
+/**
+ * A validator for one component schema, with its `$ref`s to the others
+ * resolved. Called from inside a test: a schema the YAML does not have fails
+ * that test, not the whole file.
+ */
+function componentValidator(name: string): Validate {
+  let validate = componentValidators.get(name);
+  if (!validate) {
+    expect(spec.components.schemas[name], `spec has no schema ${name}`).toBeDefined();
+    validate = ajv.compile({ $ref: `${CONTRACT_ROOT}#/components/schemas/${name}` });
+    componentValidators.set(name, validate);
+  }
+  return validate;
+}
+
+// The newer schemas use keywords the local `Schema` type does not list.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Loose = Record<string, any>;
+const looseSchemas = spec.components.schemas as unknown as Record<string, Loose>;
 
 const WAMID = "wamid.HBgNNTUxMTk4ODg4Nzc3NxUCABIYFjNFQjBGNDY4QzJBRTE5NkU5RDcwOEEA";
 
@@ -281,13 +340,102 @@ describe("contract: /complete payload (components.schemas.CompletePayload)", () 
     });
     expect(payload.handoff_reason).toHaveLength(max);
   });
+
+  it("handoff_reason names the three reasons the harness itself writes", () => {
+    const text = looseSchemas["CompletePayload"]?.properties?.handoff_reason?.description as string;
+    for (const reason of ["no_knowledge_match", "knowledge_unavailable", "sensitive_topic"]) {
+      expect(text).toContain(`\`${reason}\``);
+    }
+  });
+});
+
+describe("contract: knowledge_gaps on /complete (CompletePayload, 1.3.0)", () => {
+  const gaps = (): Loose => looseSchemas["CompletePayload"]?.properties?.knowledge_gaps as Loose;
+
+  /** A /complete body as a 1.2.0 harness sends it. */
+  const completeBody = {
+    response_text: "We open at 9 am.",
+    sentiment: "neutral",
+    strategy: "react",
+    usage: { prompt_tokens: 0, completion_tokens: 0 },
+  };
+  const gap = { mode: "tool", query: "Do you take credit cards?", best_score: 0.41 };
+  const withGaps = (items: unknown[]) => ({ ...completeBody, knowledge_gaps: items });
+
+  it("knowledge_gaps is an optional list of up to 5 items", () => {
+    expect(gaps()).toBeDefined();
+    expect(gaps().type).toBe("array");
+    expect(gaps().maxItems).toBe(5);
+    expect(looseSchemas["CompletePayload"]?.required).toEqual([
+      "response_text",
+      "sentiment",
+      "strategy",
+      "usage",
+    ]);
+  });
+
+  it("each item requires mode, query and best_score", () => {
+    const item = gaps().items as Loose;
+    expect(item.type).toBe("object");
+    expect(item.required).toEqual(["mode", "query", "best_score"]);
+    expect(Object.keys(item.properties as object)).toEqual(item.required);
+  });
+
+  it("mode is auto or tool, query has 1 to 1000 characters, best_score is a number or null", () => {
+    const { mode, query, best_score: bestScore } = (gaps().items as Loose).properties as Loose;
+    expect(mode.enum).toEqual(["auto", "tool"]);
+    expect(query).toMatchObject({ type: "string", minLength: 1, maxLength: 1000 });
+    expect(bestScore.type).toEqual(["number", "null"]);
+  });
+
+  it("the description says when the field is not sent, with the names of the strategy enum", () => {
+    const strategies = spec.components.schemas["CompletePayload"]!.properties!["strategy"]!.enum!;
+    const text = gaps().description as string;
+    for (const outcome of ["failed", "aborted_timeout", "aborted_cost"]) {
+      expect(strategies).toContain(outcome);
+      expect(text).toContain(`\`${outcome}\``);
+    }
+  });
+
+  it("a /complete body without knowledge_gaps is still valid", () => {
+    const validate = componentValidator("CompletePayload");
+    expect(validate(completeBody), JSON.stringify(validate.errors)).toBe(true);
+  });
+
+  it.each([
+    ["one gap of a tool call", [gap]],
+    ["one gap of the automatic consult", [{ ...gap, mode: "auto" }]],
+    ["a gap whose search saw no score", [{ ...gap, best_score: null }]],
+    ["a query of 1000 characters", [{ ...gap, query: "q".repeat(1000) }]],
+    ["5 gaps", Array.from({ length: 5 }, () => gap)],
+  ])("a /complete body with %s is valid", (_label, items) => {
+    const validate = componentValidator("CompletePayload");
+    expect(validate(withGaps(items)), JSON.stringify(validate.errors)).toBe(true);
+  });
+
+  it.each([
+    ["6 gaps", Array.from({ length: 6 }, () => gap)],
+    ["a query over 1000 characters", [{ ...gap, query: "q".repeat(1001) }]],
+    ["an empty query", [{ ...gap, query: "" }]],
+    ["a mode outside the list", [{ ...gap, mode: "manual" }]],
+    ["a gap without mode", [{ query: gap.query, best_score: gap.best_score }]],
+    ["a gap without query", [{ mode: gap.mode, best_score: gap.best_score }]],
+    ["a gap without best_score", [{ mode: gap.mode, query: gap.query }]],
+    ["best_score as a string", [{ ...gap, best_score: "0.41" }]],
+    ["a gap that is not an object", ["Do you take credit cards?"]],
+  ])("a /complete body with %s is not valid", (_label, items) => {
+    const validate = componentValidator("CompletePayload");
+    expect(validate(withGaps(items))).toBe(false);
+  });
+
+  it("knowledge_gaps that is not a list is not valid", () => {
+    const validate = componentValidator("CompletePayload");
+    expect(validate({ ...completeBody, knowledge_gaps: gap })).toBe(false);
+  });
 });
 
 describe("contract: agent profiles (AgentConfig.agents / AgentConfig.routing, 1.1.0)", () => {
-  // The profile schemas use keywords the local `Schema` type does not list.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  type Loose = Record<string, any>;
-  const schemas = spec.components.schemas as unknown as Record<string, Loose>;
+  const schemas = looseSchemas;
 
   it("Intent lists the closed vocabulary of the harness, in the same order", () => {
     expect(schemas["Intent"]?.enum).toEqual([...INTENTS]);
@@ -385,8 +533,8 @@ describe("contract: a dispatch with agent profiles", () => {
 });
 
 describe("contract: version", () => {
-  it("the contract is at version 1.2.0", () => {
-    expect((spec as unknown as { info: { version: string } }).info.version).toBe("1.2.0");
+  it("the contract is at version 1.3.0", () => {
+    expect(spec.info.version).toBe("1.3.0");
   });
 });
 
@@ -407,17 +555,6 @@ describe("contract: heartbeat value (components.schemas.HarnessHeartbeat, 1.2.0)
 });
 
 describe("contract: trace steps and the attempt on running (1.2.0)", () => {
-  // Ajv ships as CJS; under ESM the constructor may sit on `.default`.
-  type Validate = ((data: unknown) => boolean) & { errors?: unknown };
-  type AjvCtor = new (opts?: Record<string, unknown>) => {
-    compile: (schema: object) => Validate;
-  };
-  const Ajv2020 =
-    (Ajv2020Ns as unknown as { default?: AjvCtor }).default ?? (Ajv2020Ns as unknown as AjvCtor);
-  // `strict: false` tolerates the OpenAPI-only `example` keyword; formats such
-  // as `date-time` are not checked (no ajv-formats in the dependencies).
-  const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
-
   const traceSchema = spec.components.schemas["TraceEntry"]!;
   const validateTrace = ajv.compile(traceSchema);
 
@@ -565,5 +702,307 @@ describe("contract: trace steps and the attempt on running (1.2.0)", () => {
         attemptsMade: 7,
       }),
     ).toBe(true);
+  });
+});
+
+describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)", () => {
+  // Made-up ids: the right shape for a UUID and nothing else.
+  const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
+  const ORGANIZATION_ID = "22222222-2222-4222-8222-222222222222";
+  const ITEM_ID = "33333333-3333-4333-8333-333333333333";
+  const VERSION_ID = "44444444-4444-4444-8444-444444444444";
+
+  const itemIds = (count: number): string[] =>
+    Array.from(
+      { length: count },
+      (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
+
+  const upsertPayload = {
+    item_id: ITEM_ID,
+    version_id: VERSION_ID,
+    question: "What are the opening hours?",
+    answer: "Monday to Friday, from 9 am to 6 pm.",
+    keywords: ["hours", "opening"],
+    category: "General",
+    sensitive: false,
+  };
+  const request = (kind: string, payload: unknown) => ({
+    request_id: REQUEST_ID,
+    organization_id: ORGANIZATION_ID,
+    kind,
+    payload,
+  });
+  const upsert = (over: Record<string, unknown> = {}) =>
+    request("index.upsert", { ...upsertPayload, ...over });
+
+  const doneResult = {
+    request_id: REQUEST_ID,
+    organization_id: ORGANIZATION_ID,
+    kind: "index.upsert",
+    status: "done",
+    result: { item_id: ITEM_ID, version_id: VERSION_ID, chunks: 2, reembedded: true },
+  };
+  const failedResult = {
+    request_id: REQUEST_ID,
+    organization_id: ORGANIZATION_ID,
+    kind: "index.upsert",
+    status: "failed",
+    error: { code: "embedding_failed", message: "The embedding could not be computed." },
+  };
+
+  const UUID = { type: "string", format: "uuid" };
+
+  it("the five schemas exist and are closed objects", () => {
+    for (const name of [
+      "KnowledgeRequest",
+      "KnowledgeIndexUpsertPayload",
+      "KnowledgeIndexDeletePayload",
+      "KnowledgeIndexReconcilePayload",
+      "KnowledgeResult",
+    ]) {
+      const schema = looseSchemas[name];
+      expect(schema, `spec has no schema ${name}`).toBeDefined();
+      expect(schema?.type, name).toBe("object");
+      expect(schema?.additionalProperties, name).toBe(false);
+    }
+  });
+
+  it("KnowledgeRequest requires its four fields and lists the kinds of the code", () => {
+    const schema = looseSchemas["KnowledgeRequest"];
+    expect(schema?.required).toEqual(["request_id", "organization_id", "kind", "payload"]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(schema?.required);
+    expect(schema?.properties?.request_id).toMatchObject(UUID);
+    expect(schema?.properties?.organization_id).toMatchObject(UUID);
+    expect(schema?.properties?.kind?.enum).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
+  });
+
+  it("KnowledgeRequest.payload is one of the three payloads, and the prose pairs each with its kind", () => {
+    const payload = looseSchemas["KnowledgeRequest"]?.properties?.payload as Loose;
+    expect(payload?.oneOf).toEqual([
+      { $ref: "#/components/schemas/KnowledgeIndexUpsertPayload" },
+      { $ref: "#/components/schemas/KnowledgeIndexDeletePayload" },
+      { $ref: "#/components/schemas/KnowledgeIndexReconcilePayload" },
+    ]);
+    const text = (payload?.description as string).replace(/\s+/g, " ");
+    expect(text).toContain("`index.upsert` leva `KnowledgeIndexUpsertPayload`");
+    expect(text).toContain("`index.delete` leva `KnowledgeIndexDeletePayload`");
+    expect(text).toContain("`index.reconcile` leva `KnowledgeIndexReconcilePayload`");
+  });
+
+  it("KnowledgeIndexUpsertPayload requires every field, with the limits of the code", () => {
+    const schema = looseSchemas["KnowledgeIndexUpsertPayload"];
+    expect(schema?.required).toEqual([
+      "item_id",
+      "version_id",
+      "question",
+      "answer",
+      "keywords",
+      "category",
+      "sensitive",
+    ]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(schema?.required);
+    const p = (schema?.properties ?? {}) as Loose;
+    expect(p.item_id).toMatchObject(UUID);
+    expect(p.version_id).toMatchObject(UUID);
+    expect(p.question).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_QUESTION_MAX_LENGTH,
+    });
+    expect(p.answer).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_ANSWER_MAX_LENGTH,
+    });
+    expect(p.keywords).toMatchObject({ type: "array", maxItems: KNOWLEDGE_KEYWORDS_MAX_ITEMS });
+    expect(p.keywords.items).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_KEYWORD_MAX_LENGTH,
+    });
+    expect(p.category.type).toEqual(["string", "null"]);
+    expect(p.category).toMatchObject({ minLength: 1, maxLength: KNOWLEDGE_CATEGORY_MAX_LENGTH });
+    expect(p.sensitive.type).toBe("boolean");
+  });
+
+  it("KnowledgeIndexDeletePayload carries only the item id", () => {
+    const schema = looseSchemas["KnowledgeIndexDeletePayload"];
+    expect(schema?.required).toEqual(["item_id"]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(["item_id"]);
+    expect(schema?.properties?.item_id).toMatchObject(UUID);
+  });
+
+  it("KnowledgeIndexReconcilePayload carries only keep, up to the limit of the code", () => {
+    const schema = looseSchemas["KnowledgeIndexReconcilePayload"];
+    expect(schema?.required).toEqual(["keep"]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(["keep"]);
+    const keep = schema?.properties?.keep as Loose;
+    expect(keep).toMatchObject({ type: "array", maxItems: KNOWLEDGE_RECONCILE_KEEP_MAX_ITEMS });
+    expect(keep.minItems).toBeUndefined();
+    expect(keep.items).toMatchObject(UUID);
+  });
+
+  it("KnowledgeResult requires its four fields; result and error depend on the status", () => {
+    const schema = looseSchemas["KnowledgeResult"];
+    expect(schema?.required).toEqual(["request_id", "organization_id", "kind", "status"]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual([
+      "request_id",
+      "organization_id",
+      "kind",
+      "status",
+      "result",
+      "error",
+    ]);
+    const p = (schema?.properties ?? {}) as Loose;
+    expect(p.request_id).toMatchObject(UUID);
+    expect(p.organization_id).toMatchObject(UUID);
+    expect(p.kind.enum).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
+    expect(p.status.enum).toEqual([...KNOWLEDGE_RESULT_STATUSES]);
+    expect(p.result.type).toBe("object");
+  });
+
+  it("KnowledgeResult.error is a closed pair of code and message, with the codes of the code", () => {
+    const error = looseSchemas["KnowledgeResult"]?.properties?.error as Loose;
+    expect(error.type).toBe("object");
+    expect(error.additionalProperties).toBe(false);
+    expect(error.required).toEqual(["code", "message"]);
+    expect(Object.keys(error.properties as object)).toEqual(["code", "message"]);
+    expect(error.properties.code.enum).toEqual([...KNOWLEDGE_RESULT_ERROR_CODES]);
+    expect(error.properties.message).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
+    });
+  });
+
+  it("the general description names the two queues by the defaults of the code", () => {
+    const text = spec.info.description;
+    expect(text).toContain("### Filas de conhecimento");
+    expect(text).toContain(`\`${KNOWLEDGE_REQUESTS_QUEUE_DEFAULT}\``);
+    expect(text).toContain(`\`${KNOWLEDGE_RESULTS_QUEUE_DEFAULT}\``);
+    expect(text).toContain("`KnowledgeRequest`");
+    expect(text).toContain("`KnowledgeResult`");
+  });
+
+  // The same sample goes through the YAML (Ajv) and through the Zod schema of
+  // the code: the two must give the same answer.
+  it.each([
+    ["an upsert", upsert()],
+    [
+      "an upsert at every limit",
+      upsert({
+        question: "q".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+        answer: "a".repeat(KNOWLEDGE_ANSWER_MAX_LENGTH),
+        keywords: Array.from({ length: KNOWLEDGE_KEYWORDS_MAX_ITEMS }, () =>
+          "k".repeat(KNOWLEDGE_KEYWORD_MAX_LENGTH),
+        ),
+        category: "c".repeat(KNOWLEDGE_CATEGORY_MAX_LENGTH),
+        sensitive: true,
+      }),
+    ],
+    ["an upsert with no keywords and no category", upsert({ keywords: [], category: null })],
+    ["a delete", request("index.delete", { item_id: ITEM_ID })],
+    ["a reconcile that keeps nothing", request("index.reconcile", { keep: [] })],
+    [
+      "a reconcile at the limit",
+      request("index.reconcile", { keep: itemIds(KNOWLEDGE_RECONCILE_KEEP_MAX_ITEMS) }),
+    ],
+  ])("the YAML and the code both accept %s", (_label, sample) => {
+    const validate = componentValidator("KnowledgeRequest");
+    expect(validate(sample), JSON.stringify(validate.errors)).toBe(true);
+    expect(knowledgeRequestSchema.safeParse(sample).success).toBe(true);
+  });
+
+  it.each([
+    ["an empty question", upsert({ question: "" })],
+    ["a question over the limit", upsert({ question: "q".repeat(501) })],
+    ["an empty answer", upsert({ answer: "" })],
+    ["an answer over the limit", upsert({ answer: "a".repeat(4001) })],
+    ["21 keywords", upsert({ keywords: Array.from({ length: 21 }, () => "k") })],
+    ["an empty keyword", upsert({ keywords: [""] })],
+    ["a keyword over the limit", upsert({ keywords: ["k".repeat(61)] })],
+    ["an empty category", upsert({ category: "" })],
+    ["a category over the limit", upsert({ category: "c".repeat(81) })],
+    ["sensitive as a string", upsert({ sensitive: "no" })],
+    ["an unknown key in the upsert payload", upsert({ draft: "text" })],
+    ["a delete with no item id", request("index.delete", {})],
+    ["an unknown key in the delete payload", request("index.delete", { item_id: ITEM_ID, x: 1 })],
+    ["a reconcile over the limit", request("index.reconcile", { keep: itemIds(2001) })],
+    ["a reconcile with no keep", request("index.reconcile", {})],
+    ["a kind outside the list", request("index.rebuild", { item_id: ITEM_ID })],
+    ["an unknown key in the request", { ...upsert(), priority: 1 }],
+    ["a request with no payload", { ...upsert(), payload: undefined }],
+  ])("the YAML and the code both refuse %s", (_label, sample) => {
+    // JSON on the queue has no `undefined`: drop it as the serializer would.
+    const onTheWire = JSON.parse(JSON.stringify(sample)) as unknown;
+    expect(componentValidator("KnowledgeRequest")(onTheWire)).toBe(false);
+    expect(knowledgeRequestSchema.safeParse(onTheWire).success).toBe(false);
+  });
+
+  it("the code refuses a payload that is not the one of the kind (prose in the YAML)", () => {
+    expect(
+      knowledgeRequestSchema.safeParse(request("index.upsert", { item_id: ITEM_ID })).success,
+    ).toBe(false);
+    expect(knowledgeRequestSchema.safeParse(request("index.delete", upsertPayload)).success).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    ["a done result", doneResult],
+    ["a failed result", failedResult],
+    [
+      "a failed result with a message at the limit",
+      {
+        ...failedResult,
+        error: { code: "internal", message: "m".repeat(KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH) },
+      },
+    ],
+  ])("the YAML and the code both accept %s", (_label, sample) => {
+    const validate = componentValidator("KnowledgeResult");
+    expect(validate(sample), JSON.stringify(validate.errors)).toBe(true);
+    expect(knowledgeResultSchema.safeParse(sample).success).toBe(true);
+  });
+
+  it.each([
+    [
+      "an error code outside the list",
+      { ...failedResult, error: { code: "timeout", message: "It did not work." } },
+    ],
+    ["an empty error message", { ...failedResult, error: { code: "internal", message: "" } }],
+    [
+      "an error message over the limit",
+      { ...failedResult, error: { code: "internal", message: "m".repeat(201) } },
+    ],
+    [
+      "an unknown key in the error",
+      { ...failedResult, error: { code: "internal", message: "It did not work.", stack: "x" } },
+    ],
+    ["an error without message", { ...failedResult, error: { code: "internal" } }],
+    ["an unknown key in the result message", { ...doneResult, attempts: 3 }],
+    ["a status outside the list", { ...doneResult, status: "skipped" }],
+    ["a kind outside the list", { ...doneResult, kind: "index.rebuild" }],
+    ["a result that is not an object", { ...doneResult, result: "ok" }],
+  ])("the YAML and the code both refuse %s", (_label, sample) => {
+    expect(componentValidator("KnowledgeResult")(sample)).toBe(false);
+    expect(knowledgeResultSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it("the code refuses a done result without result and a failed one without error (prose in the YAML)", () => {
+    const { result: _result, ...doneWithoutResult } = doneResult;
+    const { error: _error, ...failedWithoutError } = failedResult;
+    expect(knowledgeResultSchema.safeParse(doneWithoutResult).success).toBe(false);
+    expect(knowledgeResultSchema.safeParse(failedWithoutError).success).toBe(false);
+    expect(
+      knowledgeResultSchema.safeParse({ ...doneResult, error: failedResult.error }).success,
+    ).toBe(false);
+    expect(
+      knowledgeResultSchema.safeParse({ ...failedResult, result: doneResult.result }).success,
+    ).toBe(false);
+
+    const text = (looseSchemas["KnowledgeResult"]?.description as string).replace(/\s+/g, " ");
+    expect(text).toContain("`done` leva `result` e nunca `error`");
+    expect(text).toContain("`failed` leva `error` e nunca `result`");
   });
 });
