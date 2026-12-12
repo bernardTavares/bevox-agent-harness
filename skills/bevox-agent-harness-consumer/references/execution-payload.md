@@ -132,9 +132,11 @@ Contrato: seção "Filas de conhecimento" de `info.description` e os schemas
 | Fila (nome padrão) | Produz | Consome | Dado do job |
 |---|---|---|---|
 | `bevox.knowledge.requests` | backend | harness | `KnowledgeRequest`; o nome do job é o `kind` |
-| `bevox.knowledge.results` | harness | backend | `KnowledgeResult`: um para cada pedido terminado, `done` ou `failed` |
+| `bevox.knowledge.results` | harness | backend | `KnowledgeResult`: um para cada pedido terminado, `done` ou `failed`; o nome do job também é o `kind` |
 
 Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambiente.
+Nas duas filas quem decide é o dado do job (`data.kind`); o nome do job é só
+informativo.
 
 ### Pedido (`KnowledgeRequest`)
 
@@ -146,6 +148,7 @@ Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambie
   "payload": {
     "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",        // UUID
     "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",     // UUID
+    "revision": 3,                                              // inteiro, 1 ou mais
     "question": "Qual é o horário de atendimento?",             // 1 a 500
     "answer": "Atendemos de segunda a sexta, das 9h às 18h.",  // 1 a 4000
     "keywords": ["horário", "atendimento"],                     // até 20, cada uma de 1 a 60
@@ -157,9 +160,9 @@ Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambie
 
 | `kind` | `payload` | Efeito na cópia de busca |
 |---|---|---|
-| `index.upsert` | os sete campos acima, todos obrigatórios | cria ou atualiza o documento do item |
-| `index.delete` | `{ "item_id" }` | apaga o documento do item |
-| `index.reconcile` | `{ "keep": [...] }`, até 2000 UUIDs | apaga todo documento `faq` da organização cujo item não está em `keep`; `keep` vazio apaga todos |
+| `index.upsert` | os oito campos acima, todos obrigatórios | cria ou atualiza o documento do item |
+| `index.delete` | `{ "item_id", "revision" }` | apaga o documento do item e guarda a revisão dele |
+| `index.reconcile` | `{ "keep": [...] }`, até 2000 UUIDs | apaga todo documento `faq` da organização cujo item não está em `keep` (`keep` vazio apaga todos) e esquece a `revision` guardada dos que ficam |
 
 - Cada item vira um documento, e só um: fonte `faq`, id externo igual ao
   `item_id`.
@@ -169,19 +172,50 @@ Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambie
 - Opções recomendadas do job: `attempts: 3`,
   `backoff: { type: "exponential", delay: 5000 }`,
   `removeOnComplete: { age: 3600 }` (1 hora) e `removeOnFail: { age: 86400 }`
-  (24 horas).
+  (24 horas). Para um `index.reconcile`, `attempts: 1`: um reconcile repetido
+  poderia rodar depois de pedidos mais novos.
+
+### Ordem dos pedidos (`revision`)
+
+Pedidos sobre o mesmo item podem ser executados fora de ordem: há mais de um
+worker, e a nova tentativa de um pedido antigo pode rodar depois de um pedido
+mais novo. Por isso `index.upsert` e `index.delete` levam a `revision` do item:
+um inteiro, a partir de 1, que o backend aumenta a cada escrita no item, lido
+quando o pedido é criado.
+
+- O harness nunca volta atrás: um pedido com `revision` menor que a que a cópia
+  de busca já guarda para o item não muda nada. O resultado dele é `done` com
+  `applied: false`.
+- Uma `revision` igual é aplicada: reenviar o mesmo estado não faz mal.
+- `index.delete` guarda a `revision` do item apagado, para recusar um
+  `index.upsert` mais antigo que chegue depois. Um `index.upsert` com `revision`
+  igual ou maior traz o item de volta.
+- `index.reconcile` esquece a `revision` guardada dos itens de `keep`. Os
+  `index.upsert` enviados depois de um reconcile sempre são aplicados, com
+  qualquer `revision`: é o que faz de uma ressincronização completa a palavra
+  final (por exemplo, depois que o backend restaurou um backup). Como os
+  pedidos podem ser executados fora de ordem, isso vale para os `index.upsert`
+  enviados depois do resultado `done` do reconcile.
 
 ### Resultado (`KnowledgeResult`)
 
 Leva `request_id`, `organization_id` e `kind` do pedido, mais `status`:
 
 - `done` vem com `result` e nunca com `error`. Os campos de `result` são os do
-  `kind`: `index.upsert` → `item_id`, `version_id`, `chunks`, `reembedded`;
-  `index.delete` → `item_id`, `deleted`; `index.reconcile` → `deleted`.
+  `kind` (tabela abaixo). `applied: false` quer dizer que a cópia de busca já
+  guarda uma `revision` mais nova do item e que nada mudou: ainda é `done`.
 - `failed` vem com `error` e nunca com `result`. `error` é
   `{ code, message }`: `code` é `invalid_payload`, `embedding_failed`,
   `store_failed` ou `internal`; `message` é uma frase fixa de até 200
   caracteres. Nenhum dos dois leva o conteúdo do item.
+
+| `kind` | Campos de `result` |
+|---|---|
+| `index.upsert` | `item_id` (UUID), `version_id` (UUID), `chunks` (inteiro, 0 ou mais: os trechos que o documento do item tem depois do pedido), `reembedded` (booleano: os vetores foram calculados de novo), `applied` (booleano) |
+| `index.delete` | `item_id` (UUID), `deleted` (booleano: havia conteúdo indexado e ele saiu), `applied` (booleano) |
+| `index.reconcile` | `deleted` (inteiro, 0 ou mais: quantos documentos foram apagados) |
+
+`result` é um objeto aberto: uma versão futura pode acrescentar um campo.
 
 O harness publica `failed` quando a última tentativa falha. Para um pedido fora
 do formato ele publica `failed` na hora, sem nova tentativa. Um pedido de que

@@ -7,6 +7,7 @@ import { getHarnessConfig } from "./config/harness-config.js";
 import { readHarnessVersion } from "./config/harness-version.js";
 import { getEvalWorker } from "./evals/registry.js";
 import { HARNESS_CONTRACT_VERSION } from "./integration/contract-version.js";
+import { getKnowledgeResultsQueue, getKnowledgeWorker } from "./knowledge/registry.js";
 import { getCondenseQueue } from "./memory/registry.js";
 import { startHeartbeat } from "./observability/heartbeat.js";
 
@@ -33,7 +34,7 @@ const main = async (): Promise<void> => {
   });
 
   // 2. Thread the REAL handles. db/redis are the bootstrap-owned connections;
-  //    the three getters resolve opt-in handles lazily at signal time (each is
+  //    the getters resolve opt-in handles lazily at signal time (each is
   //    undefined when its feature flag is off — every close in shutdown.ts is
   //    guarded). Fixes BOOT-002: previously `registerShutdownHandlers({})`
   //    meant redis.quit()/db.end() never ran.
@@ -48,6 +49,8 @@ const main = async (): Promise<void> => {
     redis: ctx.redis,
     heartbeat,
     getEvalWorker,
+    getKnowledgeWorker,
+    getKnowledgeResultsQueue,
     getCondenseQueue,
     getWorkflowCleanupJob,
     forceExitAfterMs: maxExecutionTimeMs + WATCHDOG_FORCE_EXIT_GRACE_MS,

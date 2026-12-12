@@ -27,7 +27,9 @@
  *    the two queue messages are not HTTP bodies, so the YAML documents them
  *    as component schemas. The same samples go through Ajv (the YAML) and
  *    through the Zod schemas of `src/knowledge/messages.ts`, and the limits
- *    of the YAML are compared with the constants the code exports.
+ *    of the YAML are compared with the constants the code exports. Every
+ *    request about an item carries the item's `revision`, and the keys of
+ *    `result` have a type for each kind.
  *
  * The YAML is the source of truth: each assertion reads it first, then checks
  * the runtime against it.
@@ -51,6 +53,7 @@ import {
   KNOWLEDGE_ANSWER_MAX_LENGTH,
   KNOWLEDGE_CATEGORY_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
+  KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_KEYWORD_MAX_LENGTH,
   KNOWLEDGE_KEYWORDS_MAX_ITEMS,
   KNOWLEDGE_QUESTION_MAX_LENGTH,
@@ -60,6 +63,10 @@ import {
   KNOWLEDGE_RESULT_ERROR_CODES,
   KNOWLEDGE_RESULT_STATUSES,
   KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+  KNOWLEDGE_REVISION_MIN,
+  indexDeleteResultSchema,
+  indexReconcileResultSchema,
+  indexUpsertResultSchema,
   knowledgeRequestSchema,
   knowledgeResultSchema,
 } from "../../../src/knowledge/messages.js";
@@ -721,6 +728,7 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
   const upsertPayload = {
     item_id: ITEM_ID,
     version_id: VERSION_ID,
+    revision: 3,
     question: "What are the opening hours?",
     answer: "Monday to Friday, from 9 am to 6 pm.",
     keywords: ["hours", "opening"],
@@ -735,13 +743,27 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
   });
   const upsert = (over: Record<string, unknown> = {}) =>
     request("index.upsert", { ...upsertPayload, ...over });
+  const deletePayload = { item_id: ITEM_ID, revision: 4 };
+  const remove = (over: Record<string, unknown> = {}) =>
+    request("index.delete", { ...deletePayload, ...over });
+  const withoutKey = (source: Record<string, unknown>, key: string) => {
+    const copy = { ...source };
+    delete copy[key];
+    return copy;
+  };
 
   const doneResult = {
     request_id: REQUEST_ID,
     organization_id: ORGANIZATION_ID,
     kind: "index.upsert",
     status: "done",
-    result: { item_id: ITEM_ID, version_id: VERSION_ID, chunks: 2, reembedded: true },
+    result: {
+      item_id: ITEM_ID,
+      version_id: VERSION_ID,
+      chunks: 2,
+      reembedded: true,
+      applied: true,
+    },
   };
   const failedResult = {
     request_id: REQUEST_ID,
@@ -752,6 +774,9 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
   };
 
   const UUID = { type: "string", format: "uuid" };
+  const REVISION = { type: "integer", minimum: KNOWLEDGE_REVISION_MIN };
+  /** The general description as one line of text. */
+  const generalText = (): string => spec.info.description.replace(/\s+/g, " ");
 
   it("the five schemas exist and are closed objects", () => {
     for (const name of [
@@ -795,6 +820,7 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     expect(schema?.required).toEqual([
       "item_id",
       "version_id",
+      "revision",
       "question",
       "answer",
       "keywords",
@@ -805,6 +831,7 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     const p = (schema?.properties ?? {}) as Loose;
     expect(p.item_id).toMatchObject(UUID);
     expect(p.version_id).toMatchObject(UUID);
+    expect(p.revision).toMatchObject(REVISION);
     expect(p.question).toMatchObject({
       type: "string",
       minLength: 1,
@@ -826,11 +853,23 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     expect(p.sensitive.type).toBe("boolean");
   });
 
-  it("KnowledgeIndexDeletePayload carries only the item id", () => {
+  it("KnowledgeIndexDeletePayload carries only the item id and its revision", () => {
     const schema = looseSchemas["KnowledgeIndexDeletePayload"];
-    expect(schema?.required).toEqual(["item_id"]);
-    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(["item_id"]);
+    expect(schema?.required).toEqual(["item_id", "revision"]);
+    expect(Object.keys((schema?.properties ?? {}) as object)).toEqual(["item_id", "revision"]);
     expect(schema?.properties?.item_id).toMatchObject(UUID);
+    expect(schema?.properties?.revision).toMatchObject(REVISION);
+  });
+
+  it("revision is described in both payloads as the revision of the item when the request was created", () => {
+    for (const name of ["KnowledgeIndexUpsertPayload", "KnowledgeIndexDeletePayload"]) {
+      const text = (looseSchemas[name]?.properties?.revision?.description as string).replace(
+        /\s+/g,
+        " ",
+      );
+      expect(text, name).toContain("quando o pedido foi criado");
+      expect(text, name).toContain("não muda nada");
+    }
   });
 
   it("KnowledgeIndexReconcilePayload carries only keep, up to the limit of the code", () => {
@@ -885,6 +924,87 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     expect(text).toContain("`KnowledgeResult`");
   });
 
+  it("the general description gives the ordering rule: the revision, never backwards, applied", () => {
+    const text = generalText();
+    expect(text).toContain("fora de ordem");
+    expect(text).toContain("leva a `revision` do item");
+    expect(text).toContain("O harness nunca volta atrás");
+    expect(text).toContain("`applied: false`");
+    // An equal revision is the same state sent again: it applies.
+    expect(text).toContain("Uma `revision` igual é aplicada");
+    // A delete keeps the revision, so an older upsert that arrives late is refused.
+    expect(text).toContain("guarda a `revision` do item apagado");
+  });
+
+  it("the general description says the job name is the kind on both queues and that the data decides", () => {
+    const text = generalText();
+    expect(text).toContain("O nome do job é o `kind` do pedido");
+    expect(text).toContain("O nome do job também é o `kind`");
+    expect(text).toContain("`data.kind`");
+    expect(text).toContain("o nome do job é só informativo");
+  });
+
+  it("the general description says a reconcile forgets the revisions of the items it keeps", () => {
+    const text = generalText();
+    expect(text).toContain("esquece a `revision` guardada dos itens que ficam");
+    expect(text).toContain("sempre são aplicados");
+    // Requests can run out of order: the promise is for the upserts sent
+    // after the reconcile answered.
+    expect(text).toContain("enviados depois do resultado `done` do reconcile");
+    expect(text).toContain("`attempts: 1`");
+  });
+
+  it("KnowledgeResult.result stays an open object and its description types the keys of each kind", () => {
+    const result = looseSchemas["KnowledgeResult"]?.properties?.result as Loose;
+    expect(result.type).toBe("object");
+    expect(result.additionalProperties).toBe(true);
+    const text = (result.description as string).replace(/\s+/g, " ");
+
+    // The line of each kind names every key of the schema the code builds the
+    // result with, and no key of another kind.
+    const lineOf = (kind: string): string => {
+      const start = text.indexOf(`- \`${kind}\``);
+      expect(start, kind).toBeGreaterThanOrEqual(0);
+      const next = text.indexOf("- `index.", start + 1);
+      const end = next >= 0 ? next : text.indexOf("`applied: false`", start);
+      return text.slice(start, end);
+    };
+    const kinds = [
+      ["index.upsert", indexUpsertResultSchema],
+      ["index.delete", indexDeleteResultSchema],
+      ["index.reconcile", indexReconcileResultSchema],
+    ] as const;
+    const allKeys = new Set(kinds.flatMap(([, schema]) => Object.keys(schema.shape)));
+    for (const [kind, schema] of kinds) {
+      const line = lineOf(kind);
+      const keys = Object.keys(schema.shape);
+      for (const key of allKeys) {
+        expect(line.includes(`\`${key}\``), `${kind}: ${key}`).toBe(keys.includes(key));
+      }
+    }
+
+    expect(lineOf("index.upsert")).toContain("`chunks` (inteiro, 0 ou mais");
+    expect(lineOf("index.upsert")).toContain("`reembedded` (booleano");
+    expect(lineOf("index.upsert")).toContain("`applied` (booleano");
+    expect(lineOf("index.delete")).toContain("`deleted` (booleano");
+    expect(lineOf("index.delete")).toContain("`applied` (booleano");
+    expect(lineOf("index.reconcile")).toContain("`deleted` (inteiro, 0 ou mais");
+
+    expect(text).toContain("`applied: false`");
+    expect(text).toContain("Ainda é um resultado `done`");
+  });
+
+  it("the example of KnowledgeResult.result is the result of an upsert, as the code builds it", () => {
+    const example = looseSchemas["KnowledgeResult"]?.properties?.result?.example as unknown;
+    expect(indexUpsertResultSchema.safeParse(example).success).toBe(true);
+  });
+
+  it("the example message of an error code is the sentence the code sends", () => {
+    const error = looseSchemas["KnowledgeResult"]?.properties?.error as Loose;
+    const code = error.properties.code.example as keyof typeof KNOWLEDGE_ERROR_MESSAGES;
+    expect(error.properties.message.example).toBe(KNOWLEDGE_ERROR_MESSAGES[code]);
+  });
+
   // The same sample goes through the YAML (Ajv) and through the Zod schema of
   // the code: the two must give the same answer.
   it.each([
@@ -902,7 +1022,9 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
       }),
     ],
     ["an upsert with no keywords and no category", upsert({ keywords: [], category: null })],
-    ["a delete", request("index.delete", { item_id: ITEM_ID })],
+    ["an upsert at the first revision", upsert({ revision: KNOWLEDGE_REVISION_MIN })],
+    ["a delete", remove()],
+    ["a delete at the first revision", remove({ revision: KNOWLEDGE_REVISION_MIN })],
     ["a reconcile that keeps nothing", request("index.reconcile", { keep: [] })],
     [
       "a reconcile at the limit",
@@ -926,8 +1048,16 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     ["a category over the limit", upsert({ category: "c".repeat(81) })],
     ["sensitive as a string", upsert({ sensitive: "no" })],
     ["an unknown key in the upsert payload", upsert({ draft: "text" })],
-    ["a delete with no item id", request("index.delete", {})],
-    ["an unknown key in the delete payload", request("index.delete", { item_id: ITEM_ID, x: 1 })],
+    ["an upsert with no revision", request("index.upsert", withoutKey(upsertPayload, "revision"))],
+    ["an upsert with revision 0", upsert({ revision: 0 })],
+    ["an upsert with a negative revision", upsert({ revision: -2 })],
+    ["an upsert with a revision that is not an integer", upsert({ revision: 1.5 })],
+    ["an upsert with a revision that is a string", upsert({ revision: "3" })],
+    ["a delete with no item id", request("index.delete", withoutKey(deletePayload, "item_id"))],
+    ["a delete with no revision", request("index.delete", withoutKey(deletePayload, "revision"))],
+    ["a delete with revision 0", remove({ revision: 0 })],
+    ["a delete with a revision that is not an integer", remove({ revision: 2.5 })],
+    ["an unknown key in the delete payload", remove({ x: 1 })],
     ["a reconcile over the limit", request("index.reconcile", { keep: itemIds(2001) })],
     ["a reconcile with no keep", request("index.reconcile", {})],
     ["a kind outside the list", request("index.rebuild", { item_id: ITEM_ID })],
@@ -941,9 +1071,9 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
   });
 
   it("the code refuses a payload that is not the one of the kind (prose in the YAML)", () => {
-    expect(
-      knowledgeRequestSchema.safeParse(request("index.upsert", { item_id: ITEM_ID })).success,
-    ).toBe(false);
+    expect(knowledgeRequestSchema.safeParse(request("index.upsert", deletePayload)).success).toBe(
+      false,
+    );
     expect(knowledgeRequestSchema.safeParse(request("index.delete", upsertPayload)).success).toBe(
       false,
     );

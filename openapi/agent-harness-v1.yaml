@@ -46,17 +46,21 @@ info:
       nome do job é o `kind` do pedido e o dado do job é um
       `KnowledgeRequest`.
     - `bevox.knowledge.results` — o harness produz e o backend consome. O
-      dado do job é um `KnowledgeResult`: um para cada pedido que o harness
-      terminou, com `status` `done` ou `failed`.
+      nome do job também é o `kind` e o dado do job é um `KnowledgeResult`:
+      um para cada pedido que o harness terminou, com `status` `done` ou
+      `failed`.
 
     Os dois nomes são os padrões: cada lado pode trocá-los por variável de
-    ambiente.
+    ambiente. Nas duas filas quem decide é o dado do job (`data.kind`); o
+    nome do job é só informativo.
 
     Opções recomendadas para o job de um pedido: 3 tentativas
     (`attempts: 3`), espera exponencial a partir de 5 segundos
     (`backoff: { type: "exponential", delay: 5000 }`), jobs concluídos
     guardados por 1 hora (`removeOnComplete: { age: 3600 }`) e jobs com
-    falha guardados por 24 horas (`removeOnFail: { age: 86400 }`).
+    falha guardados por 24 horas (`removeOnFail: { age: 86400 }`). Para um
+    `index.reconcile`, uma tentativa só (`attempts: 1`): um reconcile
+    repetido poderia rodar depois de pedidos mais novos.
 
     O harness publica um resultado `failed` quando a última tentativa falha.
     Para um pedido fora do formato de `KnowledgeRequest` ele publica o
@@ -67,8 +71,27 @@ info:
     O harness é idempotente: um pedido repetido não faz mal.
 
     Cada item vira um documento, e só um, na cópia de busca: fonte `faq` e
-    id externo igual ao id do item. `index.reconcile` apaga todo documento
-    `faq` da organização cujo id de item não está em `keep`.
+    id externo igual ao id do item.
+
+    Pedidos sobre o mesmo item podem ser executados fora de ordem: há mais
+    de um worker, e a nova tentativa de um pedido antigo pode rodar depois
+    de um pedido mais novo. Por isso todo pedido sobre um item
+    (`index.upsert` e `index.delete`) leva a `revision` do item: um inteiro
+    que o backend aumenta a cada escrita no item. O harness nunca volta
+    atrás: um pedido com `revision` menor que a que a cópia de busca já
+    guarda para o item não muda nada, e o resultado dele é `done` com
+    `applied: false`. Uma `revision` igual é aplicada: reenviar o mesmo
+    estado não faz mal. `index.delete` guarda a `revision` do item apagado,
+    para recusar um `index.upsert` mais antigo que chegue depois.
+
+    `index.reconcile` apaga todo documento `faq` da organização cujo id de
+    item não está em `keep` e esquece a `revision` guardada dos itens que
+    ficam. Assim os `index.upsert` enviados depois de um reconcile sempre
+    são aplicados, com qualquer `revision`: é o que faz de uma
+    ressincronização completa a palavra final (por exemplo, depois que o
+    backend restaurou um backup). Como os pedidos podem ser executados fora
+    de ordem, isso vale para os `index.upsert` enviados depois do resultado
+    `done` do reconcile.
 
     Um pedido leva só o conteúdo publicado do item, e mais nada.
   contact:
@@ -2609,7 +2632,8 @@ components:
             - `index.upsert` — criar ou atualizar o documento de um item
             - `index.delete` — apagar o documento de um item
             - `index.reconcile` — apagar os documentos `faq` da organização
-              que não estão na lista `keep`
+              que não estão na lista `keep` e esquecer a `revision` guardada
+              dos que ficam
           example: "index.upsert"
         payload:
           description: |
@@ -2629,6 +2653,7 @@ components:
       required:
         - item_id
         - version_id
+        - revision
         - question
         - answer
         - keywords
@@ -2650,6 +2675,15 @@ components:
           format: uuid
           description: Identificador da versão publicada do item.
           example: "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
+        revision:
+          type: integer
+          minimum: 1
+          description: |
+            Revisão do item no backend quando o pedido foi criado: um inteiro,
+            a partir de 1, que o backend aumenta a cada escrita no item. Um
+            pedido com `revision` menor que a que a cópia de busca já guarda
+            para o item não muda nada (`applied: false` no resultado).
+          example: 3
         question:
           type: string
           minLength: 1
@@ -2694,15 +2728,26 @@ components:
       additionalProperties: false
       required:
         - item_id
+        - revision
       description: |
         `payload` de um pedido `index.delete`: o item cujo documento sai da
-        cópia de busca.
+        cópia de busca, e a revisão dele. O harness guarda essa revisão para
+        recusar um `index.upsert` mais antigo que chegue depois.
       properties:
         item_id:
           type: string
           format: uuid
           description: Identificador do item no backend.
           example: "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
+        revision:
+          type: integer
+          minimum: 1
+          description: |
+            Revisão do item no backend quando o pedido foi criado: um inteiro,
+            a partir de 1, que o backend aumenta a cada escrita no item. Um
+            pedido com `revision` menor que a que a cópia de busca já guarda
+            para o item não muda nada (`applied: false` no resultado).
+          example: 4
 
     KnowledgeIndexReconcilePayload:
       type: object
@@ -2711,7 +2756,9 @@ components:
         - keep
       description: |
         `payload` de um pedido `index.reconcile`: os itens que ficam. Todo
-        outro documento `faq` da organização é apagado.
+        outro documento `faq` da organização é apagado, e a `revision`
+        guardada dos itens que ficam é esquecida: os `index.upsert` enviados
+        depois sempre são aplicados.
       properties:
         keep:
           type: array
@@ -2773,16 +2820,27 @@ components:
           description: |
             O que foi feito. Presente só com `status: done`. Os campos são os
             do `kind`:
-            - `index.upsert` — `item_id`, `version_id`, `chunks`, `reembedded`
-            - `index.delete` — `item_id`, `deleted`
-            - `index.reconcile` — `deleted`
+            - `index.upsert` — `item_id` (uuid), `version_id` (uuid),
+              `chunks` (inteiro, 0 ou mais: os trechos que o documento do
+              item tem depois do pedido), `reembedded` (booleano: os vetores
+              do item foram calculados de novo) e `applied` (booleano)
+            - `index.delete` — `item_id` (uuid), `deleted` (booleano: havia
+              conteúdo indexado e ele saiu) e `applied` (booleano)
+            - `index.reconcile` — `deleted` (inteiro, 0 ou mais: quantos
+              documentos foram apagados)
 
+            `applied: false` quer dizer que a cópia de busca já guarda uma
+            `revision` mais nova do item e que nada mudou. Ainda é um
+            resultado `done`.
+
+            O objeto é aberto: uma versão futura pode acrescentar um campo.
             Nunca leva o conteúdo do item.
           example:
             item_id: "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b"
             version_id: "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a"
             chunks: 1
             reembedded: true
+            applied: true
         error:
           type: object
           additionalProperties: false

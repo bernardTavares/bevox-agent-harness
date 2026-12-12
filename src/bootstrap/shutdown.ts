@@ -23,6 +23,9 @@ export interface ShutdownResources {
    * null/undefined; each close is guarded.
    */
   getEvalWorker?: () => Worker | null | undefined;
+  /** Worker of the knowledge requests queue and the queue of its results. */
+  getKnowledgeWorker?: () => Worker | null | undefined;
+  getKnowledgeResultsQueue?: () => Queue | null | undefined;
   getCondenseQueue?: () => Queue | null | undefined;
   getWorkflowCleanupJob?: () => { stop(): void } | null | undefined;
   /**
@@ -124,6 +127,30 @@ export function registerShutdownHandlers(resources: ShutdownResources): void {
         }
       } catch (err) {
         logger.warn({ err }, "Error closing eval worker (continuing)");
+      }
+
+      // 1c'. Close the knowledge requests worker, then its results queue.
+      //      Opt-in (KNOWLEDGE_REQUESTS_ENABLED). The worker goes first: a
+      //      request still running publishes its result on the queue. The
+      //      worker owns its connections; the queue shares the bootstrap
+      //      Redis (shared:true), so both close BEFORE redis.quit.
+      try {
+        const knowledgeWorker = resources.getKnowledgeWorker?.();
+        if (knowledgeWorker) {
+          logger.info("Closing knowledge requests worker");
+          await knowledgeWorker.close();
+        }
+      } catch (err) {
+        logger.warn({ err }, "Error closing knowledge requests worker (continuing)");
+      }
+      try {
+        const knowledgeResultsQueue = resources.getKnowledgeResultsQueue?.();
+        if (knowledgeResultsQueue) {
+          logger.info("Closing knowledge results queue");
+          await knowledgeResultsQueue.close();
+        }
+      } catch (err) {
+        logger.warn({ err }, "Error closing knowledge results queue (continuing)");
       }
 
       // 1d. Close condense queue (BullMQ Queue). Opt-in (MEMORY_*).

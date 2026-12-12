@@ -4,6 +4,7 @@ import {
   KNOWLEDGE_ANSWER_MAX_LENGTH,
   KNOWLEDGE_CATEGORY_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
+  KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_KEYWORD_MAX_LENGTH,
   KNOWLEDGE_KEYWORDS_MAX_ITEMS,
   KNOWLEDGE_QUESTION_MAX_LENGTH,
@@ -13,11 +14,18 @@ import {
   KNOWLEDGE_RESULT_ERROR_CODES,
   KNOWLEDGE_RESULT_STATUSES,
   KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+  KNOWLEDGE_REVISION_MIN,
   indexDeletePayloadSchema,
+  indexDeleteResultSchema,
   indexReconcilePayloadSchema,
+  indexReconcileResultSchema,
   indexUpsertPayloadSchema,
+  indexUpsertResultSchema,
   knowledgeRequestSchema,
   knowledgeResultSchema,
+  type IndexDeleteResult,
+  type IndexReconcileResult,
+  type IndexUpsertResult,
   type KnowledgeRequest,
   type KnowledgeResult,
 } from "../../../src/knowledge/messages.js";
@@ -40,6 +48,7 @@ function upsertPayload(over: Record<string, unknown> = {}): Record<string, unkno
   return {
     item_id: ITEM_ID,
     version_id: VERSION_ID,
+    revision: 3,
     question: "What are the opening hours?",
     answer: "Monday to Friday, from 9 am to 6 pm.",
     keywords: ["hours", "opening"],
@@ -47,6 +56,10 @@ function upsertPayload(over: Record<string, unknown> = {}): Record<string, unkno
     sensitive: false,
     ...over,
   };
+}
+
+function deletePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return { item_id: ITEM_ID, revision: 4, ...over };
 }
 
 function request(
@@ -90,6 +103,16 @@ describe("knowledge queues: names and vocabularies", () => {
     expect(KNOWLEDGE_CATEGORY_MAX_LENGTH).toBe(80);
     expect(KNOWLEDGE_RECONCILE_KEEP_MAX_ITEMS).toBe(2000);
     expect(KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH).toBe(200);
+    expect(KNOWLEDGE_REVISION_MIN).toBe(1);
+  });
+
+  it("has one fixed sentence for each error code, within the limit", () => {
+    expect(Object.keys(KNOWLEDGE_ERROR_MESSAGES)).toEqual([...KNOWLEDGE_RESULT_ERROR_CODES]);
+    for (const code of KNOWLEDGE_RESULT_ERROR_CODES) {
+      const message = KNOWLEDGE_ERROR_MESSAGES[code];
+      expect(message.length, code).toBeGreaterThan(0);
+      expect(message.length, code).toBeLessThanOrEqual(KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH);
+    }
   });
 });
 
@@ -119,6 +142,8 @@ describe("knowledgeRequestSchema: index.upsert", () => {
     ["no category", { category: null }],
     ["a category at the limit", { category: "c".repeat(80) }],
     ["a sensitive item", { sensitive: true }],
+    ["the first revision", { revision: 1 }],
+    ["a large revision", { revision: 1_000_000 }],
   ])("accepts %s", (_label, over) => {
     expect(accepts(request("index.upsert", upsertPayload(over)))).toBe(true);
   });
@@ -138,28 +163,47 @@ describe("knowledgeRequestSchema: index.upsert", () => {
     ["sensitive as a string", { sensitive: "no" }],
     ["an item id that is not a UUID", { item_id: "item-1" }],
     ["a version id that is not a UUID", { version_id: "v1" }],
+    ["revision 0", { revision: 0 }],
+    ["a negative revision", { revision: -1 }],
+    ["a revision that is not an integer", { revision: 1.5 }],
+    ["a revision that is a string", { revision: "3" }],
+    ["a revision that is null", { revision: null }],
   ])("refuses %s", (_label, over) => {
     expect(accepts(request("index.upsert", upsertPayload(over)))).toBe(false);
   });
 
-  it.each(["item_id", "version_id", "question", "answer", "keywords", "category", "sensitive"])(
-    "refuses a payload without %s",
-    (key) => {
-      expect(accepts(request("index.upsert", without(upsertPayload(), key)))).toBe(false);
-    },
-  );
+  it.each([
+    "item_id",
+    "version_id",
+    "revision",
+    "question",
+    "answer",
+    "keywords",
+    "category",
+    "sensitive",
+  ])("refuses a payload without %s", (key) => {
+    expect(accepts(request("index.upsert", without(upsertPayload(), key)))).toBe(false);
+  });
 });
 
 describe("knowledgeRequestSchema: index.delete", () => {
   it("accepts a valid request and returns it as sent", () => {
-    const sent = request("index.delete", { item_id: ITEM_ID });
+    const sent = request("index.delete", deletePayload());
     expect(knowledgeRequestSchema.parse(sent)).toEqual(sent);
   });
 
+  it("accepts the first revision", () => {
+    expect(accepts(request("index.delete", deletePayload({ revision: 1 })))).toBe(true);
+  });
+
   it.each([
-    ["no item id", {}],
-    ["an item id that is not a UUID", { item_id: "item-1" }],
-    ["an item id that is not a string", { item_id: 7 }],
+    ["no item id", without(deletePayload(), "item_id")],
+    ["an item id that is not a UUID", deletePayload({ item_id: "item-1" })],
+    ["an item id that is not a string", deletePayload({ item_id: 7 })],
+    ["no revision", without(deletePayload(), "revision")],
+    ["revision 0", deletePayload({ revision: 0 })],
+    ["a revision that is not an integer", deletePayload({ revision: 2.5 })],
+    ["a revision that is a string", deletePayload({ revision: "4" })],
   ])("refuses %s", (_label, payload) => {
     expect(accepts(request("index.delete", payload))).toBe(false);
   });
@@ -192,7 +236,7 @@ describe("knowledgeRequestSchema: index.reconcile", () => {
 describe("knowledgeRequestSchema: the payload is the one of the kind", () => {
   const payloads: Record<string, Record<string, unknown>> = {
     "index.upsert": upsertPayload(),
-    "index.delete": { item_id: ITEM_ID },
+    "index.delete": deletePayload(),
     "index.reconcile": { keep: [ITEM_ID] },
   };
 
@@ -220,7 +264,7 @@ describe("knowledgeRequestSchema: the payload is the one of the kind", () => {
 });
 
 describe("knowledgeRequestSchema: the envelope", () => {
-  const valid = request("index.delete", { item_id: ITEM_ID });
+  const valid = request("index.delete", deletePayload());
 
   it.each([
     ["no request id", without(valid, "request_id")],
@@ -234,9 +278,9 @@ describe("knowledgeRequestSchema: the envelope", () => {
 
 describe("knowledgeRequestSchema: an unknown key is refused anywhere", () => {
   it.each([
-    ["in the request", request("index.delete", { item_id: ITEM_ID }, { priority: 1 })],
+    ["in the request", request("index.delete", deletePayload(), { priority: 1 })],
     ["in an upsert payload", request("index.upsert", upsertPayload({ draft: "text" }))],
-    ["in a delete payload", request("index.delete", { item_id: ITEM_ID, version_id: VERSION_ID })],
+    ["in a delete payload", request("index.delete", deletePayload({ version_id: VERSION_ID }))],
     ["in a reconcile payload", request("index.reconcile", { keep: [], drop: [ITEM_ID] })],
   ])("%s", (_label, value) => {
     expect(accepts(value)).toBe(false);
@@ -248,8 +292,8 @@ describe("the payload schemas on their own", () => {
     expect(indexUpsertPayloadSchema.safeParse(upsertPayload()).success).toBe(true);
     expect(indexUpsertPayloadSchema.safeParse(upsertPayload({ extra: 1 })).success).toBe(false);
 
-    expect(indexDeletePayloadSchema.safeParse({ item_id: ITEM_ID }).success).toBe(true);
-    expect(indexDeletePayloadSchema.safeParse({ item_id: ITEM_ID, extra: 1 }).success).toBe(false);
+    expect(indexDeletePayloadSchema.safeParse(deletePayload()).success).toBe(true);
+    expect(indexDeletePayloadSchema.safeParse(deletePayload({ extra: 1 })).success).toBe(false);
 
     expect(indexReconcilePayloadSchema.safeParse({ keep: [ITEM_ID] }).success).toBe(true);
     expect(indexReconcilePayloadSchema.safeParse({ keep: [], extra: 1 }).success).toBe(false);
@@ -268,7 +312,13 @@ describe("knowledgeResultSchema", () => {
 
   const done = result({
     status: "done",
-    result: { item_id: ITEM_ID, version_id: VERSION_ID, chunks: 2, reembedded: true },
+    result: {
+      item_id: ITEM_ID,
+      version_id: VERSION_ID,
+      chunks: 2,
+      reembedded: true,
+      applied: true,
+    },
   });
   const failed = result({
     status: "failed",
@@ -291,11 +341,21 @@ describe("knowledgeResultSchema", () => {
   });
 
   it.each([
-    ["index.upsert", { item_id: ITEM_ID, version_id: VERSION_ID, chunks: 1, reembedded: false }],
-    ["index.delete", { item_id: ITEM_ID, deleted: true }],
+    [
+      "index.upsert",
+      { item_id: ITEM_ID, version_id: VERSION_ID, chunks: 1, reembedded: false, applied: true },
+    ],
+    ["index.delete", { item_id: ITEM_ID, deleted: true, applied: true }],
     ["index.reconcile", { deleted: 3 }],
   ])("accepts a done result of %s", (kind, summary) => {
     expect(acceptsResult(result({ kind, status: "done", result: summary }))).toBe(true);
+  });
+
+  it("keeps result an open object: a key the kind does not list is still a valid message", () => {
+    const summary = { deleted: 3, took_ms: 12 };
+    expect(
+      acceptsResult(result({ kind: "index.reconcile", status: "done", result: summary })),
+    ).toBe(true);
   });
 
   it("accepts a failed result and returns it as sent", () => {
@@ -347,5 +407,103 @@ describe("knowledgeResultSchema", () => {
     ["no organization id", without(done, "organization_id")],
   ])("refuses %s", (_label, value) => {
     expect(acceptsResult(value)).toBe(false);
+  });
+});
+
+describe("the result of each kind", () => {
+  const upsertResult: IndexUpsertResult = {
+    item_id: ITEM_ID,
+    version_id: VERSION_ID,
+    chunks: 2,
+    reembedded: true,
+    applied: true,
+  };
+  const deleteResult: IndexDeleteResult = { item_id: ITEM_ID, deleted: true, applied: true };
+  const reconcileResult: IndexReconcileResult = { deleted: 3 };
+
+  it("index.upsert: item_id, version_id, chunks, reembedded and applied", () => {
+    expect(indexUpsertResultSchema.parse(upsertResult)).toEqual(upsertResult);
+    expect(Object.keys(indexUpsertResultSchema.shape)).toEqual([
+      "item_id",
+      "version_id",
+      "chunks",
+      "reembedded",
+      "applied",
+    ]);
+  });
+
+  it("index.upsert: a request that changed nothing has no new chunks and applied false", () => {
+    const stale = { ...upsertResult, chunks: 0, reembedded: false, applied: false };
+    expect(indexUpsertResultSchema.safeParse(stale).success).toBe(true);
+  });
+
+  it.each([
+    ["an item id that is not a UUID", { item_id: "item-1" }],
+    ["a version id that is not a UUID", { version_id: "v1" }],
+    ["negative chunks", { chunks: -1 }],
+    ["chunks that are not an integer", { chunks: 1.5 }],
+    ["reembedded as a string", { reembedded: "yes" }],
+    ["applied as a number", { applied: 1 }],
+    ["an unknown key", { question: "text" }],
+  ])("index.upsert refuses %s", (_label, over) => {
+    expect(indexUpsertResultSchema.safeParse({ ...upsertResult, ...over }).success).toBe(false);
+  });
+
+  it.each(["item_id", "version_id", "chunks", "reembedded", "applied"])(
+    "index.upsert refuses a result without %s",
+    (key) => {
+      expect(indexUpsertResultSchema.safeParse(without(upsertResult, key)).success).toBe(false);
+    },
+  );
+
+  it("index.delete: item_id, deleted and applied", () => {
+    expect(indexDeleteResultSchema.parse(deleteResult)).toEqual(deleteResult);
+    expect(Object.keys(indexDeleteResultSchema.shape)).toEqual(["item_id", "deleted", "applied"]);
+  });
+
+  it.each([
+    ["an item id that is not a UUID", { item_id: "item-1" }],
+    ["deleted as a number", { deleted: 1 }],
+    ["applied as a string", { applied: "no" }],
+    ["an unknown key", { chunks: 0 }],
+  ])("index.delete refuses %s", (_label, over) => {
+    expect(indexDeleteResultSchema.safeParse({ ...deleteResult, ...over }).success).toBe(false);
+  });
+
+  it.each(["item_id", "deleted", "applied"])("index.delete refuses a result without %s", (key) => {
+    expect(indexDeleteResultSchema.safeParse(without(deleteResult, key)).success).toBe(false);
+  });
+
+  it("index.reconcile: deleted, a count", () => {
+    expect(indexReconcileResultSchema.parse(reconcileResult)).toEqual(reconcileResult);
+    expect(indexReconcileResultSchema.safeParse({ deleted: 0 }).success).toBe(true);
+    expect(Object.keys(indexReconcileResultSchema.shape)).toEqual(["deleted"]);
+  });
+
+  it.each([
+    ["a negative count", { deleted: -1 }],
+    ["a count that is not an integer", { deleted: 0.5 }],
+    ["a boolean", { deleted: true }],
+    ["no count", {}],
+    ["an unknown key", { deleted: 1, applied: true }],
+  ])("index.reconcile refuses %s", (_label, value) => {
+    expect(indexReconcileResultSchema.safeParse(value).success).toBe(false);
+  });
+
+  it("each one fits the result of a done message", () => {
+    for (const [kind, summary] of [
+      ["index.upsert", upsertResult],
+      ["index.delete", deleteResult],
+      ["index.reconcile", reconcileResult],
+    ] as const) {
+      const message = {
+        request_id: REQUEST_ID,
+        organization_id: ORGANIZATION_ID,
+        kind,
+        status: "done",
+        result: summary,
+      };
+      expect(knowledgeResultSchema.safeParse(message).success, kind).toBe(true);
+    }
   });
 });
