@@ -111,22 +111,34 @@ export function classificationStep(facts: ClassificationFacts): TraceStep {
 // retrieval
 // ---------------------------------------------------------------------------
 
-/** The knowledge consult: status, count and, per source, ids and score. No excerpt text. */
+/**
+ * The knowledge consult: status, count and, per source, ids and score. No
+ * excerpt text, and never the text searched (it is customer speech).
+ *
+ * `found` lists the excerpts that went into the prompt. `sensitive` lists the
+ * matches that belong to an item marked sensitive: none of them was used, so
+ * the count of excerpts is zero.
+ */
 export function retrievalStep(consult: KnowledgeConsult, durationMs: number): TraceStep {
   const sources =
-    consult.status === "found"
+    consult.status === "found" || consult.status === "sensitive"
       ? consult.excerpts.map((e) => ({
           document_id: e.documentId,
           chunk_id: e.chunkId,
           score: e.score,
         }))
       : [];
+  const used = consult.status === "found" ? sources.length : 0;
+  const content =
+    consult.status === "sensitive"
+      ? `status: sensitive; excerpts used: 0; sensitive sources: ${sources.length}`
+      : `status: ${consult.status}; excerpts used: ${used}`;
   return {
     type: "retrieval",
     name: "knowledge",
-    content: `status: ${consult.status}; excerpts used: ${sources.length}`,
+    content,
     durationMs,
-    output: { status: consult.status, excerpts: sources.length, sources },
+    output: { status: consult.status, excerpts: used, sources },
   };
 }
 

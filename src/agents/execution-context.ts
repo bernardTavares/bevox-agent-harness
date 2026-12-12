@@ -3,6 +3,7 @@ import type { Logger } from "pino";
 
 import type { ExecutionMode } from "../integration/execution-payload.schema.js";
 import type { LlmRole } from "../integration/llm/llm-call.js";
+import type { KnowledgeSignals } from "../knowledge/signals.js";
 
 /**
  * LLM completion request/response shape used by pipeline agents (DirectEngine pattern).
@@ -182,4 +183,20 @@ export interface AgentExecutionContext {
    * span/log de telemetria.
    */
   costAccumulator?: { costCents: number };
+
+  /**
+   * What this execution learned from its searches of the knowledge base: the
+   * searches that found nothing and whether one matched an item marked
+   * sensitive (`src/knowledge/signals.ts`). One object per execution, created
+   * by the handler and changed in place, like `usageAccumulator`: a copy of
+   * the context shares it. The `search-faq` tool writes to it; the handler
+   * reads it when it builds `/complete`.
+   *
+   * Optional: a context built outside an execution (a test, the MCP server)
+   * has none, and the tool then records nothing.
+   *
+   * Privacy: the gaps hold what the customer said. Never log this object or
+   * put it in a trace step.
+   */
+  knowledgeSignals?: KnowledgeSignals;
 }

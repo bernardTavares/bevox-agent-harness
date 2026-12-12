@@ -93,6 +93,27 @@ a execução, com até 5 itens. Cada item tem três campos, todos obrigatórios:
   `aborted_timeout` ou `aborted_cost`.
 - **`query` é fala do cliente.** Trate como tal: não grave em log.
 
+O que conta como busca sem resultado:
+
+- a consulta automática de um perfil (`mode: "auto"`) que rodou e não achou
+  nada a partir da pontuação mínima. `query` é o texto que ela buscou: as falas
+  do cliente ainda sem resposta, cortadas em 1000 caracteres. Vale para os dois
+  valores de `on_no_match`: com `handoff`, a lista vem no mesmo `/complete` do
+  `handoff_reason: "no_knowledge_match"`;
+- uma chamada de `search-faq` (`mode: "tool"`) que voltou com a lista vazia e a
+  base no ar. `query` é o texto que o modelo buscou.
+
+Não conta: a consulta que não pôde rodar (`knowledge_unavailable`), a chamada
+de `search-faq` que voltou com `degraded: true` ou com erro, e a busca que
+achou um item sensível.
+
+A lista segue a ordem em que as buscas rodaram e para em 5: as seguintes não
+entram. Ela vem com a resposta normal e com `strategy: "request-human"`.
+
+Hoje `best_score` vem sempre `null`: a busca só devolve o que alcançou a
+pontuação mínima, então uma busca sem resultado não viu pontuação nenhuma. O
+contrato aceita um número; trate os dois casos.
+
 ```jsonc
 {
   "response_text": "Não tenho essa informação aqui. Posso ajudar com outra dúvida?",
@@ -100,7 +121,7 @@ a execução, com até 5 itens. Cada item tem três campos, todos obrigatórios:
   "strategy": "react",
   "usage": { "prompt_tokens": 0, "completion_tokens": 0 },
   "knowledge_gaps": [
-    { "mode": "tool", "query": "Vocês aceitam cartão de crédito?", "best_score": 0.41 }
+    { "mode": "tool", "query": "Vocês aceitam cartão de crédito?", "best_score": null }
   ]
 }
 ```
@@ -114,6 +135,19 @@ um dos motivos fixos que o próprio harness escreve. Eram dois
 no `index.upsert`, abaixo), e o harness passa a conversa para uma pessoa. O
 `/complete` vem com `strategy: "request-human"`, `response_text` vazia e
 `handoff_reason: "sensitive_topic"`.
+
+Vale para as duas leituras da base:
+
+- consulta automática de um perfil: se um trecho a partir da pontuação mínima é
+  de um item sensível, a execução termina antes de o agente rodar, com qualquer
+  valor de `on_no_match`. Um trecho sensível abaixo da pontuação mínima não
+  conta;
+- ferramenta `search-faq`: a chamada não devolve conteúdo nenhum (`results: []`
+  e `sensitive: true`, nem os trechos que não são sensíveis) e, ao fim da
+  execução, o que o agente tiver respondido é descartado.
+
+Nos dois casos o `/complete` não leva `proposals`, e pode levar as
+`knowledge_gaps` das buscas que não acharam nada.
 
 Quem trata `handoff_reason` como texto livre não precisa mudar nada. Quem
 distingue os motivos fixos ganha um valor novo.

@@ -1,6 +1,8 @@
 name: search-faq
 version: 1.0.0
-description: Search the FAQ knowledge base using semantic similarity and text matching.
+description: >-
+  Search the FAQ knowledge base using semantic similarity and text matching.
+  A result with `sensitive: true` has no content: the conversation is handed to a person.
 category: knowledge
 agentType: surface
 parameters:

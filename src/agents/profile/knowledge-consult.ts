@@ -1,4 +1,5 @@
 import { estimateTokens } from "../../context/tokenizer.js";
+import { isSensitiveChunk } from "../../knowledge/signals.js";
 import type { Retriever } from "../../rag/types.js";
 import { splitConversation, type ConversationTurn } from "../conversation.js";
 
@@ -11,10 +12,14 @@ export const KNOWLEDGE_QUERY_MAX_CHARS = 1_000;
 const BLOCK_HEADER =
   "Knowledge base excerpts retrieved for the customer's message, most relevant first. Use them as the source for facts.";
 
-export interface KnowledgeExcerpt {
+/** What identifies a match: where it came from and how close it was. No text. */
+export interface KnowledgeSource {
   documentId: number;
   chunkId: number;
   score: number;
+}
+
+export interface KnowledgeExcerpt extends KnowledgeSource {
   title: string | undefined;
   content: string;
 }
@@ -23,6 +28,13 @@ export type KnowledgeConsult =
   /** No consult was due: the model decides, the intent is not listed, or there is nothing to search with. */
   | { status: "skipped" }
   | { status: "found"; excerpts: KnowledgeExcerpt[]; block: string }
+  /**
+   * A match at or above the minimum score belongs to an item marked
+   * sensitive: nothing is used and the conversation goes to a person.
+   * `excerpts` are those matches, best first, by ids and score only. This
+   * status never carries a title, a content or a block.
+   */
+  | { status: "sensitive"; excerpts: KnowledgeSource[] }
   /** The search ran and nothing reached the minimum score. */
   | { status: "none" }
   /** The search could not run. */
@@ -77,6 +89,19 @@ function fitToBudget(ranked: KnowledgeExcerpt[], maxTokens: number): KnowledgeEx
 }
 
 /**
+ * The text the consult searches with: what the customer said and is still
+ * waiting an answer for, cut to the limit. Empty when there is nothing to
+ * search with. It is customer speech: keep it out of logs and trace steps.
+ */
+export function consultQuery(turns: readonly ConversationTurn[]): string {
+  return splitConversation(turns)
+    .pending.map((turn) => turn.content)
+    .join("\n")
+    .trim()
+    .slice(0, KNOWLEDGE_QUERY_MAX_CHARS);
+}
+
+/**
  * The automatic consult of a profile: searches the organization's knowledge
  * base with what the customer is waiting an answer for, before the first step
  * of the agent.
@@ -86,11 +111,7 @@ export async function consultKnowledge(input: ConsultInput): Promise<KnowledgeCo
   if (policy.mode !== "auto") return { status: "skipped" };
   if (policy.intents && !policy.intents.includes(input.intent)) return { status: "skipped" };
 
-  const query = splitConversation(input.turns)
-    .pending.map((turn) => turn.content)
-    .join("\n")
-    .trim()
-    .slice(0, KNOWLEDGE_QUERY_MAX_CHARS);
+  const query = consultQuery(input.turns);
   if (query.length === 0) return { status: "skipped" };
 
   if (!input.retriever) {
@@ -111,16 +132,34 @@ export async function consultKnowledge(input: ConsultInput): Promise<KnowledgeCo
     return { status: "unavailable", reason: err instanceof Error ? err.message : String(err) };
   }
 
-  const ranked = chunks
+  const matches = chunks
     .filter((chunk) => chunk.score >= minScore)
-    .sort((a, b) => b.score - a.score)
-    .map((chunk) => ({
-      documentId: chunk.documentId,
-      chunkId: chunk.chunkId,
-      score: chunk.score,
-      title: chunk.title,
-      content: chunk.content,
-    }));
+    .sort((a, b) => b.score - a.score);
+
+  // One sensitive match among the ones that would be used is enough: the
+  // model gets no excerpt at all, not even the ones that are not sensitive.
+  // A sensitive chunk below the minimum score was not a match and does not
+  // count. Decided before the token budget: a sensitive match counts even
+  // when its excerpt would not have fit.
+  const sensitive = matches.filter(isSensitiveChunk);
+  if (sensitive.length > 0) {
+    return {
+      status: "sensitive",
+      excerpts: sensitive.map((chunk) => ({
+        documentId: chunk.documentId,
+        chunkId: chunk.chunkId,
+        score: chunk.score,
+      })),
+    };
+  }
+
+  const ranked = matches.map((chunk) => ({
+    documentId: chunk.documentId,
+    chunkId: chunk.chunkId,
+    score: chunk.score,
+    title: chunk.title,
+    content: chunk.content,
+  }));
   if (ranked.length === 0) return { status: "none" };
 
   const excerpts = fitToBudget(ranked, policy.maxTokens);

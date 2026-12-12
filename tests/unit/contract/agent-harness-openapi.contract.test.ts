@@ -42,6 +42,7 @@ import yaml from "js-yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { INTENTS } from "../../../src/agents/intents.js";
+import { KNOWLEDGE_QUERY_MAX_CHARS } from "../../../src/agents/profile/knowledge-consult.js";
 import {
   buildCompletePayload,
   sendComplete,
@@ -70,6 +71,14 @@ import {
   knowledgeRequestSchema,
   knowledgeResultSchema,
 } from "../../../src/knowledge/messages.js";
+import {
+  KNOWLEDGE_GAPS_MAX,
+  KNOWLEDGE_GAP_QUERY_MAX,
+  SENSITIVE_HANDOFF_REASON,
+  newKnowledgeSignals,
+  recordGap,
+} from "../../../src/knowledge/signals.js";
+import { completeFromResponse } from "../../../src/runtime/complete-from-response.js";
 import { parseExecutionPayload } from "../../../src/runtime/execution-handler.js";
 
 type Schema = {
@@ -438,6 +447,105 @@ describe("contract: knowledge_gaps on /complete (CompletePayload, 1.3.0)", () =>
   it("knowledge_gaps that is not a list is not valid", () => {
     const validate = componentValidator("CompletePayload");
     expect(validate({ ...completeBody, knowledge_gaps: gap })).toBe(false);
+  });
+
+  it("the limits of the code are the limits of the spec", () => {
+    expect(KNOWLEDGE_GAPS_MAX).toBe(gaps().maxItems);
+    expect(KNOWLEDGE_GAP_QUERY_MAX).toBe((gaps().items as Loose).properties.query.maxLength);
+    // The text the automatic consult searches with always fits in a gap whole.
+    expect(KNOWLEDGE_QUERY_MAX_CHARS).toBeLessThanOrEqual(KNOWLEDGE_GAP_QUERY_MAX);
+  });
+
+  it("the reason of the sensitive handoff is one the spec names", () => {
+    const text = looseSchemas["CompletePayload"]?.properties?.handoff_reason?.description as string;
+    expect(text).toContain(`\`${SENSITIVE_HANDOFF_REASON}\``);
+  });
+
+  describe("what the harness builds is valid against the spec", () => {
+    /** More searches than fit, each with a query longer than fits, in both modes. */
+    function signalsOverTheLimits() {
+      const signals = newKnowledgeSignals();
+      for (let i = 0; i < KNOWLEDGE_GAPS_MAX + 3; i++) {
+        recordGap(signals, {
+          mode: i % 2 === 0 ? "auto" : "tool",
+          query: `${i} `.padEnd(KNOWLEDGE_GAP_QUERY_MAX + 500, "q"),
+          best_score: i % 2 === 0 ? null : 0.41,
+        });
+      }
+      return signals;
+    }
+    const agentAnswer = {
+      answer: "I do not have that here.",
+      observations: [],
+      totalSteps: 1,
+      strategy: "react" as const,
+      escalated: false,
+      retriesUsed: 0,
+      outcome: "answer" as const,
+    };
+    const base = { sentiment: "neutral", proposals: [] };
+
+    it("an answer with the most gaps the code keeps", () => {
+      const signals = signalsOverTheLimits();
+      const body = buildCompletePayload(
+        completeFromResponse(agentAnswer, { ...base, knowledgeSignals: signals }).options,
+      );
+
+      expect(body.knowledge_gaps).toHaveLength(gaps().maxItems);
+      expect(body.strategy).toBe("react");
+      const validate = componentValidator("CompletePayload");
+      expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
+    });
+
+    it("the sensitive handoff, with and without gaps", () => {
+      const validate = componentValidator("CompletePayload");
+      for (const signals of [newKnowledgeSignals(), signalsOverTheLimits()]) {
+        signals.sensitive = true;
+        const body = buildCompletePayload(
+          completeFromResponse(agentAnswer, { ...base, knowledgeSignals: signals }).options,
+        );
+
+        expect(body).toMatchObject({
+          response_text: "",
+          strategy: "request-human",
+          handoff_reason: "sensitive_topic",
+        });
+        expect("proposals" in body).toBe(false);
+        expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
+      }
+    });
+
+    it("the no-match handoff of the automatic consult, with its gap", () => {
+      const signals = newKnowledgeSignals();
+      recordGap(signals, { mode: "auto", query: "Do you take credit cards?", best_score: null });
+      const body = buildCompletePayload({
+        responseText: "",
+        sentiment: "neutral",
+        strategy: "request-human",
+        handoffReason: "no_knowledge_match",
+        knowledgeGaps: signals.gaps,
+      });
+
+      expect(body.knowledge_gaps).toEqual([
+        { mode: "auto", query: "Do you take credit cards?", best_score: null },
+      ]);
+      const validate = componentValidator("CompletePayload");
+      expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
+    });
+
+    it.each(["failed", "aborted_timeout", "aborted_cost"])(
+      "a %s outcome never carries knowledge_gaps, as the spec says",
+      (strategy) => {
+        const body = buildCompletePayload({
+          responseText: "",
+          strategy,
+          knowledgeGaps: signalsOverTheLimits().gaps,
+        });
+        expect("knowledge_gaps" in body).toBe(false);
+        const validate = componentValidator("CompletePayload");
+        expect(validate(body), JSON.stringify(validate.errors)).toBe(true);
+      },
+    );
   });
 });
 

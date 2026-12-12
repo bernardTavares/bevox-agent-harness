@@ -1,5 +1,6 @@
 import { getHarnessConfig } from "../config/harness-config.js";
 import { createLogger } from "../config/logger.js";
+import { KNOWLEDGE_GAPS_MAX, type KnowledgeGap } from "../knowledge/signals.js";
 
 const config = getHarnessConfig();
 const logger = createLogger({ name: "bevox-callback", level: config.harness.logLevel });
@@ -99,6 +100,12 @@ export interface CompletePayload {
   proposals?: unknown[];
   /** Reason for a human handoff. Only sent with `strategy: "request-human"`. */
   handoff_reason?: string;
+  /**
+   * Searches of the knowledge base that found nothing, up to 5 (contract
+   * 1.3.0). Absent when there is none and with every failure outcome. The
+   * `query` of each one is customer speech: this field is never logged.
+   */
+  knowledge_gaps?: KnowledgeGap[];
 }
 
 export interface BuildCompleteOptions {
@@ -108,10 +115,19 @@ export interface BuildCompleteOptions {
   usage?: { prompt_tokens: number; completion_tokens: number };
   proposals?: unknown[];
   handoffReason?: string;
+  /** The gaps of the execution (`KnowledgeSignals.gaps`). Sent when not empty and the outcome is not a failure. */
+  knowledgeGaps?: readonly KnowledgeGap[];
 }
 
 /** `CompletePayload.handoff_reason.maxLength` in openapi/agent-harness-v1.yaml. */
 const HANDOFF_REASON_MAX_LENGTH = 500;
+
+/** The failure outcomes: a `/complete` with one of them never carries `knowledge_gaps`. */
+const FAILURE_STRATEGIES: ReadonlySet<string> = new Set([
+  "failed",
+  "aborted_timeout",
+  "aborted_cost",
+]);
 
 /**
  * Helper canônico que SEMPRE preenche os 4 campos obrigatórios com
@@ -121,16 +137,33 @@ const HANDOFF_REASON_MAX_LENGTH = 500;
  * - `sentiment: "neutral"` quando o pipeline não computou um
  * - `strategy: "direct"` quando o engine não declarou um
  * - `usage: {0, 0}` quando o tracker não está ligado (TODO C13)
+ *
+ * `knowledge_gaps` goes in only when there is at least one gap, at most
+ * KNOWLEDGE_GAPS_MAX of them, and never with a failure outcome. Each gap is
+ * copied with the three fields of the contract.
  */
 export function buildCompletePayload(opts: BuildCompleteOptions): CompletePayload {
+  const strategy = opts.strategy ?? "direct";
+  const gaps = FAILURE_STRATEGIES.has(strategy)
+    ? []
+    : (opts.knowledgeGaps ?? []).slice(0, KNOWLEDGE_GAPS_MAX);
   return {
     response_text: opts.responseText,
     sentiment: opts.sentiment ?? "neutral",
-    strategy: opts.strategy ?? "direct",
+    strategy,
     usage: opts.usage ?? { prompt_tokens: 0, completion_tokens: 0 },
     ...(opts.proposals && opts.proposals.length > 0 ? { proposals: opts.proposals } : {}),
     ...(opts.handoffReason
       ? { handoff_reason: opts.handoffReason.slice(0, HANDOFF_REASON_MAX_LENGTH) }
+      : {}),
+    ...(gaps.length > 0
+      ? {
+          knowledge_gaps: gaps.map((gap) => ({
+            mode: gap.mode,
+            query: gap.query,
+            best_score: gap.best_score,
+          })),
+        }
       : {}),
   };
 }

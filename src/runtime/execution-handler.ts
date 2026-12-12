@@ -7,7 +7,7 @@ import { renderConversation, type ConversationTurn } from "../agents/conversatio
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
 import type { AgentStreamCallback } from "../agents/execution-context.js";
-import { consultKnowledge } from "../agents/profile/knowledge-consult.js";
+import { consultKnowledge, consultQuery } from "../agents/profile/knowledge-consult.js";
 import { AgentProfileError, resolveExecutionAgent } from "../agents/profile/resolve.js";
 import { readAgentProfiles } from "../agents/profile/schema.js";
 import { getEnv } from "../config/env.js";
@@ -84,6 +84,7 @@ import { computeCalibrationRatio } from "../context/calibration.js";
 import { estimateTokens, isUsingFallbackTokenizer } from "../context/tokenizer.js";
 import { buildContextInput, foldContext, setContextSpanAttributes } from "./context-wiring.js";
 import type { BuiltContext } from "../context/types.js";
+import { newKnowledgeSignals, recordGap, SENSITIVE_HANDOFF_REASON } from "../knowledge/signals.js";
 import {
   createTraceRecorder,
   type TraceRecorder,
@@ -679,15 +680,38 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       agentContext,
     );
 
-    agentResponseAnswer = agentResponse.answer;
-
     // 5a. Send reply (ONCE — no double-respond). Same outcome rule as the
     // main path: a run with nothing usable throws NoUsableAnswerError here,
     // before any callback, and the caller's boundary emits /complete(failed).
+    // The agent of this path can call search-faq, so the signals of the
+    // execution apply as on the main path: a sensitive match ends with a
+    // person, a search that found nothing is reported.
     const completion = completeFromResponse(agentResponse, {
       sentiment: "neutral",
       proposals: mcProposals,
+      knowledgeSignals: agentContext.knowledgeSignals,
     });
+    // What the cadence is told is what was sent: the answer, or nothing when
+    // the run ended with a person (the engine's answer is then empty, and an
+    // answer dropped by a sensitive match is not passed on).
+    agentResponseAnswer = completion.options.responseText;
+    if (completion.harnessHandoff) {
+      // PERM-03 — audit the escalation BEFORE the callback (see the
+      // request-human branch above). The reason is a fixed label.
+      emitExecutionAudit({
+        executionId,
+        organizationId,
+        agentName: agentDef.name,
+        toolName: "request-human",
+        actionType: "escalation",
+        actionDetails: {
+          escalation_reason: completion.harnessHandoff,
+          path: "model_c",
+          strategy: "request-human",
+        },
+        result: "pending_approval",
+      });
+    }
     const completing = sendComplete(
       executionId,
       executionToken,
@@ -695,7 +719,14 @@ async function _dispatchModelCImpl(args: DispatchModelCArgs): Promise<void> {
       completeKey(executionId, organizationId, completion.keyKind),
     );
     // Recorded once /complete is on its way (see the request-human branch).
-    trace.record(() => outcomeStep({ strategy: completion.options.strategy ?? "direct" }));
+    // A handoff the harness decided carries its fixed reason; a reason the
+    // agent wrote stays out.
+    trace.record(() =>
+      outcomeStep({
+        strategy: completion.options.strategy ?? "direct",
+        ...(completion.harnessHandoff ? { detail: completion.harnessHandoff } : {}),
+      }),
+    );
     await completing;
 
     // C.8 — Mark the reply as sent AFTER confirmed sendComplete.
@@ -1452,6 +1483,12 @@ export async function handleExecution(
       // by-reference do usageAccumulator. Threaded no agentContext (Task 7)
       // e lido pelo cost gate (Task 6) + telemetria (Task 11).
       const costAccumulator = { costCents: 0 };
+      // What this execution learns from its searches of the knowledge base:
+      // the ones that found nothing and whether one matched an item marked
+      // sensitive. Changed in place by the consult block below and by the
+      // search-faq tool (through the agent context), read when /complete is
+      // built. Its gaps hold customer speech: never logged, never traced.
+      const knowledgeSignals = newKnowledgeSignals();
       // CTX-04 Option C: captured AFTER the budget gate (~:1730) by reference;
       // the closure reads it on the first LLM response to compare our estimate
       // against the provider's real `input_tokens`. 0 until the gate runs.
@@ -1665,6 +1702,7 @@ export async function handleExecution(
         originalExecutionId: payload.original_execution_id,
         usageAccumulator,
         costAccumulator, // J9
+        knowledgeSignals,
         deadlineMs, // J8
         costCeilingCents, // J9
       };
@@ -2089,7 +2127,7 @@ export async function handleExecution(
               intent: analyzerOutput.intent,
               knowledge: consult.status,
               sources:
-                consult.status === "found"
+                consult.status === "found" || consult.status === "sensitive"
                   ? consult.excerpts.map((e) => ({
                       document_id: e.documentId,
                       chunk_id: e.chunkId,
@@ -2106,10 +2144,32 @@ export async function handleExecution(
             );
           }
 
+          // What the consult adds to the signals of the execution. A search
+          // that ran and found nothing is a gap, whatever `on_no_match` says;
+          // the text is the one the consult searched with. The search only
+          // returns what reached the minimum score, so no score is known. A
+          // consult that could not run is not a gap.
+          if (consult.status === "none") {
+            recordGap(knowledgeSignals, {
+              mode: "auto",
+              query: consultQuery(payload.messages),
+              best_score: null,
+            });
+          }
+          if (consult.status === "sensitive") knowledgeSignals.sensitive = true;
+
+          // A sensitive match always ends with a person: `on_no_match` only
+          // decides what happens when there is nothing to use.
           const nothingToUse = consult.status === "none" || consult.status === "unavailable";
-          if (nothingToUse && resolution.knowledge.onNoMatch === "handoff") {
-            const handoffReason =
-              consult.status === "none" ? "no_knowledge_match" : "knowledge_unavailable";
+          const handoffReason =
+            consult.status === "sensitive"
+              ? SENSITIVE_HANDOFF_REASON
+              : nothingToUse && resolution.knowledge.onNoMatch === "handoff"
+                ? consult.status === "none"
+                  ? "no_knowledge_match"
+                  : "knowledge_unavailable"
+                : undefined;
+          if (handoffReason !== undefined) {
             // PERM-03 — audit the escalation BEFORE the callback, as the
             // router's handoff does above. No excerpt or customer text.
             emitExecutionAudit({
@@ -2135,11 +2195,12 @@ export async function handleExecution(
                 sentiment: analyzerOutput.sentiment,
                 strategy: "request-human",
                 handoffReason,
+                knowledgeGaps: knowledgeSignals.gaps,
               }),
               completeKey(execution_id, organizationId, "request-human"),
             );
             // Recorded once /complete is on its way. The handoff reason here
-            // is one of two labels the harness writes.
+            // is one of three labels the harness writes.
             trace.record(() => outcomeStep({ strategy: "request-human", detail: handoffReason }));
             await completing;
             await sessionStore.update(execution_id, {
@@ -2538,11 +2599,41 @@ export async function handleExecution(
         // modes, EM-03) or a human handoff. A run with nothing usable throws
         // NoUsableAnswerError, so the boundary below emits the single
         // terminal /complete(failed).
+        // When a search of this run matched an item marked sensitive
+        // (`knowledgeSignals.sensitive`, set by the search-faq tool), the
+        // outcome is a human handoff with the reason `sensitive_topic`,
+        // whatever the agent produced. The searches that found nothing go
+        // with the answer and with a handoff alike.
         const completion = completeFromResponse(agentResponse, {
           sentiment: analyzerOutput.sentiment,
           usage: finalUsage,
           proposals: proposalsAccumulator,
+          knowledgeSignals,
         });
+        if (completion.harnessHandoff) {
+          // PERM-03 — audit the escalation BEFORE the callback, as the
+          // consult's handoff does above. The reason is a fixed label: no
+          // text of the item, of the search or of the agent's answer.
+          emitExecutionAudit({
+            executionId: execution_id,
+            organizationId,
+            agentName: agentDef.name,
+            toolName: "request-human",
+            actionType: "escalation",
+            actionDetails: {
+              escalation_reason: completion.harnessHandoff,
+              path: "main",
+              strategy: "request-human",
+              intent: analyzerOutput.intent,
+              ...(resolution.kind === "profile" ? { profile: resolution.name } : {}),
+            },
+            result: "pending_approval",
+          });
+          logger.info(
+            { execution_id, agent: agentDef.name, handoff_reason: completion.harnessHandoff },
+            "A knowledge search matched a sensitive item: the answer is dropped and the conversation goes to a person",
+          );
+        }
         await withSpan(
           "execution.callback.complete",
           { "execution.id": execution_id },
@@ -2557,8 +2648,15 @@ export async function handleExecution(
             );
             // Recorded once /complete is on its way: the batch that carries
             // the outcome never leaves before it. Only the strategy: a
-            // handoff reason here is text the agent wrote.
-            trace.record(() => outcomeStep({ strategy: completion.options.strategy ?? "direct" }));
+            // handoff reason here is text the agent wrote, unless the
+            // harness itself decided the handoff, whose reason is a fixed
+            // label.
+            trace.record(() =>
+              outcomeStep({
+                strategy: completion.options.strategy ?? "direct",
+                ...(completion.harnessHandoff ? { detail: completion.harnessHandoff } : {}),
+              }),
+            );
             return completing;
           },
         );
@@ -2589,7 +2687,9 @@ export async function handleExecution(
         await runPostExecutionHooks([createEvalSamplingHook()], {
           payload,
           agentResponse,
-          finalResponse: agentResponse.answer,
+          // What was sent: the answer, or nothing when the run ended with a
+          // person (an answer dropped by a sensitive match is not sampled).
+          finalResponse: completion.options.responseText,
           lastUserMessage,
           organizationId,
           agentName,
