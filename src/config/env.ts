@@ -1,6 +1,11 @@
 import dotenv from "dotenv";
 import { z } from "zod";
 
+import {
+  KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
+  KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+} from "../knowledge/messages.js";
+
 dotenv.config();
 
 const envSchema = z
@@ -162,6 +167,18 @@ const envSchema = z
     RAG_EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
     RAG_TOP_K_DEFAULT: z.coerce.number().int().positive().default(5),
     RAG_MIN_SCORE: z.coerce.number().min(0).max(1).default(0.5),
+    // Knowledge queues (contract 1.3.0). The worker consumes the requests the
+    // backend puts on the requests queue, keeps the search copy of the FAQ in
+    // step (upsert, delete, reconcile) and answers on the results queue.
+    // Default OFF. Needs RAG_ENABLED=true: it writes what the retriever reads.
+    // Enum + transform, not z.coerce.boolean(): the string "false" stays false.
+    KNOWLEDGE_REQUESTS_ENABLED: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((v) => v === "true"),
+    KNOWLEDGE_REQUESTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_REQUESTS_QUEUE_DEFAULT),
+    KNOWLEDGE_RESULTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_RESULTS_QUEUE_DEFAULT),
+    KNOWLEDGE_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(2),
     // Sprint D.3 — Semantic + Observational Memory
     // All flags default OFF: D.3 adds capability without changing behaviour
     // unless explicitly enabled.

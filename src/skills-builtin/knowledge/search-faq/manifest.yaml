@@ -1,6 +1,10 @@
 name: search-faq
 version: 1.0.0
-description: Search the FAQ knowledge base using semantic similarity and text matching.
+description: >-
+  Search the FAQ knowledge base using semantic similarity and text matching.
+  Items marked sensitive are never returned. When one matches the search,
+  whatever `minScore` is passed, the result has `sensitive: true` and no
+  content: the conversation is handed to a person and no other tool runs.
 category: knowledge
 agentType: surface
 parameters:
@@ -17,7 +21,9 @@ parameters:
       maximum: 20
     minScore:
       type: number
-      description: Minimum cosine similarity (0..1). Default 0.5.
+      description: >-
+        Minimum cosine similarity (0..1) of what is returned. Default: the
+        minimum score of the process (0.5 unless configured).
       minimum: 0
       maximum: 1
 permissions:

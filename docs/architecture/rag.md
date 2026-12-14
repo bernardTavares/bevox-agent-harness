@@ -171,12 +171,109 @@ When `RAG_ENABLED=false` (default), the stage logs a skip and
 `search-faq` returns `{ degraded: true, results: [] }` — surface agents
 fall back to LLM-only answers.
 
+## FAQ search copy (knowledge queues, contract 1.3.0)
+
+The backend owns the FAQ of each organization. The harness keeps a search
+copy of the published items in the same tables, source `faq`, and the
+backend keeps that copy in step over two BullMQ queues on the Redis of the
+execution queue (`KnowledgeRequest` in, `KnowledgeResult` out; shapes in
+`openapi/agent-harness-v1.yaml`, section "Filas de conhecimento", and in
+`src/knowledge/messages.ts`).
+
+| Module                               | Responsibility                                                    |
+| ------------------------------------ | ----------------------------------------------------------------- |
+| `src/knowledge/messages.ts`          | Zod schemas and limits of the two messages                        |
+| `src/knowledge/faq-index-store.ts`   | `PgFaqIndexStore` — the SQL of the copy, one transaction per item |
+| `src/knowledge/indexer.ts`           | `FaqKnowledgeIndexer` — upsert, delete, reconcile                 |
+| `src/integration/knowledge-queue.ts` | The worker of the requests queue and the results producer         |
+| `src/knowledge/signals.ts`           | What an execution learned from its searches (gaps, sensitive)     |
+
+**One document per item.** `source = "faq"`, `external_id` = the item id,
+`title` = the question. The indexed text is the question, the keywords (one
+line, omitted when there are none) and the answer. The document and every
+chunk carry `item_id`, `version_id`, `sensitive` and `category` in
+`metadata`; the document also carries `revision`.
+
+**The copy never goes backwards.** Every `index.upsert` and `index.delete`
+carries the item's `revision`. A request with a revision lower than the
+one the copy holds changes nothing and answers `done` with
+`applied: false`. Requests of one item can therefore arrive in any order.
+
+**Unchanged content is not embedded again.** Same content hash: only the
+metadata is updated, and only when it changed.
+
+**Delete leaves a tombstone:** the same row with empty text, empty hash, no
+chunks and `metadata.deleted = true`. It keeps the revision, so an older
+upsert that arrives late is refused. A tombstone has no chunk and never
+appears in a search.
+
+**Reconcile** removes every `faq` document of the organization that is not
+in `keep` (tombstones and hand-ingested documents included) and forgets the
+revision of the ones that stay, so what the backend sends after it always
+applies.
+
+**Writes are atomic.** Embeddings are computed before any write; the
+document and its chunks (or the tombstone) are written in one transaction
+under an advisory lock on the item, which checks the revision again.
+
+**Opt-in.** The worker runs inside the main process, in the bootstrap stage
+`init-knowledge-requests` (right after `init-rag`), and needs
+`RAG_ENABLED=true`: enabled without it, the process does not start.
+
+```env
+KNOWLEDGE_REQUESTS_ENABLED=true
+KNOWLEDGE_REQUESTS_QUEUE_NAME=bevox.knowledge.requests
+KNOWLEDGE_RESULTS_QUEUE_NAME=bevox.knowledge.results
+KNOWLEDGE_WORKER_CONCURRENCY=2
+```
+
+Logs of the worker carry ids, the kind, the status, counts and an error
+code. They never carry the question, the answer, a keyword or the category.
+
+**`rag:ingest` and the source `faq`.** The CLI still writes any source,
+`faq` included. A `faq` document it writes has empty metadata (it is never
+sensitive) and is removed by the next `index.reconcile` of that
+organization. With the queues enabled, the backend is the only writer the
+source `faq` should have.
+
+### Sensitive items
+
+An item published with `sensitive: true` is indexed like any other, but its
+content never reaches the model or the customer:
+
+- **Automatic consult** (`knowledge.mode: auto`): a sensitive chunk at or
+  above the profile's cut gives the consult status `sensitive`. The
+  execution ends with `strategy: "request-human"`,
+  `handoff_reason: "sensitive_topic"` and an empty `response_text`,
+  whatever `on_no_match` says.
+- **`search-faq`**: a sensitive chunk is never returned. When one scores at
+  or above the cut of the process (`RAG_MIN_SCORE`, whatever `minScore`
+  the model passed), the tool returns `{ sensitive: true, results: [] }`
+  and marks the execution. From then on the loop makes no further model
+  call, every other tool call is refused without running
+  (`SENSITIVE_HANDOFF`), and the outcome is the same handoff.
+- Declarative workflows do not read the mark: the tool still withholds the
+  content, but the workflow goes on.
+
+### Searches that found nothing
+
+Every search that returned nothing while the base was up is kept for the
+execution (`knowledgeSignals.gaps`, at most 5, each query cut to 1,000
+characters, repeats ignored) and sent in `/complete` as `knowledge_gaps`
+with the answer or with a human handoff, never with a failure outcome. The
+text is customer speech: it travels only in `/complete`. No log line and no
+trace step added for it carries the text.
+
 ## search-faq schema versioning
 
 `search-faq` result schema bumped to `schema_version: 2`. Consumers can
 discriminate on this field. v1 emitted `{ id, question, answer, score }`;
 v2 emits `{ id, chunkId, documentId, content, title, score }` where `id`
 is aliased to `chunkId` for backward compat.
+
+The data also carries `sensitive` (boolean), added without a version bump
+because it is additive: `true` only in the sensitive case above, with an
+empty `results`. The default of the `minScore` parameter is `RAG_MIN_SCORE`.
 
 When the RAG schema is not applied yet (partial deploy), the tool
 catches the relation-does-not-exist error and returns `degraded: true`

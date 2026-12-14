@@ -1,0 +1,230 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The worker and the results queue are replaced: the stage is what is under
+// test, and it must open no Redis connection here.
+const queueMock = vi.hoisted(() => ({
+  startKnowledgeWorker: vi.fn(),
+  createKnowledgeResultsQueue: vi.fn(),
+}));
+vi.mock("../../../src/integration/knowledge-queue.js", () => queueMock);
+
+// The stage logs through the central logger factory.
+const logSpies = vi.hoisted(() => ({
+  trace: vi.fn(),
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+  fatal: vi.fn(),
+}));
+vi.mock("../../../src/config/logger.js", () => ({ createLogger: vi.fn(() => logSpies) }));
+
+// `init-rag` builds the embedder of the search, which asks for the credential
+// pool; an empty one is enough, no provider is called here.
+vi.mock("../../../src/integration/llm/credential-pool.js", async () => {
+  const actual = await vi.importActual<
+    typeof import("../../../src/integration/llm/credential-pool.js")
+  >("../../../src/integration/llm/credential-pool.js");
+  const pool = new actual.CredentialPool();
+  return { ...actual, getCredentialPool: () => pool };
+});
+
+import {
+  buildStages,
+  type BootstrapContext,
+  type BootstrapStage,
+} from "../../../src/bootstrap/stages.js";
+import { resetEnvCacheForTests } from "../../../src/config/env.js";
+import { PgFaqIndexStore } from "../../../src/knowledge/faq-index-store.js";
+import { FaqKnowledgeIndexer } from "../../../src/knowledge/indexer.js";
+import {
+  KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
+  KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+} from "../../../src/knowledge/messages.js";
+import {
+  getKnowledgeResultsQueue,
+  getKnowledgeWorker,
+  resetKnowledgeRegistryForTests,
+} from "../../../src/knowledge/registry.js";
+import { RecursiveChunker } from "../../../src/rag/chunker.js";
+import { CachingEmbedder } from "../../../src/rag/embedder.js";
+import { getRetriever, resetRetrieverForTests } from "../../../src/rag/registry.js";
+
+const FLAGS = [
+  "RAG_ENABLED",
+  "KNOWLEDGE_REQUESTS_ENABLED",
+  "KNOWLEDGE_REQUESTS_QUEUE_NAME",
+  "KNOWLEDGE_RESULTS_QUEUE_NAME",
+  "KNOWLEDGE_WORKER_CONCURRENCY",
+] as const;
+
+function makeContext() {
+  // `init-rag` asks whether the vector extension is there: it is.
+  const db = { query: vi.fn(async () => ({ rows: [{ ok: 1 }], rowCount: 1 })) };
+  const redis = { ping: vi.fn(async () => "PONG") };
+  return { ctx: { db, redis } as unknown as BootstrapContext, db, redis };
+}
+
+function stageOf(stages: BootstrapStage[], name: string): BootstrapStage {
+  const stage = stages.find((s) => s.name === name);
+  if (!stage) throw new Error(`no stage ${name}`);
+  return stage;
+}
+
+/** What the stage handed to `startKnowledgeWorker`. */
+function workerOptions(): Record<string, unknown> {
+  expect(queueMock.startKnowledgeWorker).toHaveBeenCalledTimes(1);
+  return queueMock.startKnowledgeWorker.mock.calls[0]![0] as Record<string, unknown>;
+}
+
+describe("bootstrap stage init-knowledge-requests", () => {
+  const saved: Record<string, string | undefined> = {};
+  const fakeWorker = { close: vi.fn(async () => {}) };
+  const fakeQueue = { close: vi.fn(async () => {}) };
+
+  function setFlags(flags: Partial<Record<(typeof FLAGS)[number], string>>): void {
+    for (const name of FLAGS) {
+      const value = flags[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    resetEnvCacheForTests();
+  }
+
+  beforeEach(() => {
+    for (const name of FLAGS) saved[name] = process.env[name];
+    resetKnowledgeRegistryForTests();
+    resetRetrieverForTests();
+    queueMock.startKnowledgeWorker.mockReset().mockReturnValue(fakeWorker);
+    queueMock.createKnowledgeResultsQueue.mockReset().mockReturnValue(fakeQueue);
+    for (const spy of Object.values(logSpies)) spy.mockClear();
+    // The older stages announce themselves on the console.
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    for (const name of FLAGS) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+    resetEnvCacheForTests();
+    resetKnowledgeRegistryForTests();
+    resetRetrieverForTests();
+  });
+
+  it("comes right after init-rag", () => {
+    const names = buildStages(makeContext().ctx).map((s) => s.name);
+
+    expect(names).toContain("init-knowledge-requests");
+    expect(names.indexOf("init-knowledge-requests")).toBe(names.indexOf("init-rag") + 1);
+    // Before the consumer of the executions starts.
+    expect(names.indexOf("init-knowledge-requests")).toBeLessThan(names.indexOf("start-consumer"));
+  });
+
+  it("disabled (the default): logs one line and starts nothing", async () => {
+    setFlags({});
+    const { ctx } = makeContext();
+
+    await stageOf(buildStages(ctx), "init-knowledge-requests").execute();
+
+    expect(logSpies.info).toHaveBeenCalledTimes(1);
+    expect(logSpies.info.mock.calls[0]?.at(-1)).toContain("KNOWLEDGE_REQUESTS_ENABLED=false");
+    expect(queueMock.startKnowledgeWorker).not.toHaveBeenCalled();
+    expect(queueMock.createKnowledgeResultsQueue).not.toHaveBeenCalled();
+    expect(getKnowledgeWorker()).toBeNull();
+    expect(getKnowledgeResultsQueue()).toBeNull();
+  });
+
+  it('the string "false" is disabled, even with the search on', async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "false", RAG_ENABLED: "true" });
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    expect(queueMock.startKnowledgeWorker).not.toHaveBeenCalled();
+    expect(getKnowledgeWorker()).toBeNull();
+  });
+
+  it("enabled without RAG_ENABLED=true: the stage throws and says why", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true" });
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await expect(stageOf(stages, "init-knowledge-requests").execute()).rejects.toThrow(
+      /KNOWLEDGE_REQUESTS_ENABLED=true requires RAG_ENABLED=true/,
+    );
+
+    expect(queueMock.startKnowledgeWorker).not.toHaveBeenCalled();
+    expect(queueMock.createKnowledgeResultsQueue).not.toHaveBeenCalled();
+    expect(getKnowledgeWorker()).toBeNull();
+    expect(getKnowledgeResultsQueue()).toBeNull();
+  });
+
+  it("enabled: starts the worker over the pool and the embedder of the search", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true" });
+    const { ctx, db, redis } = makeContext();
+    const stages = buildStages(ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    // The results queue is on the Redis of the bootstrap, under its default name.
+    expect(queueMock.createKnowledgeResultsQueue).toHaveBeenCalledTimes(1);
+    expect(queueMock.createKnowledgeResultsQueue).toHaveBeenCalledWith(
+      redis,
+      KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
+    );
+
+    const options = workerOptions();
+    expect(options["requestsQueueName"]).toBe(KNOWLEDGE_REQUESTS_QUEUE_DEFAULT);
+    expect(options["concurrency"]).toBe(2);
+    expect(options["results"]).toBe(fakeQueue);
+    expect(options["logger"]).toBe(logSpies);
+    // The worker gets connection options, not the bootstrap client: BullMQ
+    // then opens (and closes) the worker's own connections.
+    expect(options["connection"]).toEqual({ url: process.env.REDIS_URL });
+
+    // One embedder for the search and for the index: the vectors compare.
+    const indexer = options["indexer"] as unknown as {
+      store: unknown;
+      chunker: unknown;
+      embedder: unknown;
+    };
+    expect(indexer).toBeInstanceOf(FaqKnowledgeIndexer);
+    const retriever = getRetriever() as unknown as { embedder: unknown };
+    expect(retriever.embedder).toBeInstanceOf(CachingEmbedder);
+    expect(indexer.embedder).toBe(retriever.embedder);
+    expect(indexer.chunker).toBeInstanceOf(RecursiveChunker);
+    expect(indexer.store).toBeInstanceOf(PgFaqIndexStore);
+    expect((indexer.store as { pool: unknown }).pool).toBe(db);
+
+    // Shutdown finds both handles.
+    expect(getKnowledgeWorker()).toBe(fakeWorker);
+    expect(getKnowledgeResultsQueue()).toBe(fakeQueue);
+    expect(logSpies.info).toHaveBeenCalledTimes(1);
+  });
+
+  it("enabled: takes the queue names and the concurrency from the environment", async () => {
+    setFlags({
+      KNOWLEDGE_REQUESTS_ENABLED: "true",
+      RAG_ENABLED: "true",
+      KNOWLEDGE_REQUESTS_QUEUE_NAME: "test.knowledge.requests",
+      KNOWLEDGE_RESULTS_QUEUE_NAME: "test.knowledge.results",
+      KNOWLEDGE_WORKER_CONCURRENCY: "5",
+    });
+    const { ctx, redis } = makeContext();
+    const stages = buildStages(ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    expect(queueMock.createKnowledgeResultsQueue).toHaveBeenCalledWith(
+      redis,
+      "test.knowledge.results",
+    );
+    const options = workerOptions();
+    expect(options["requestsQueueName"]).toBe("test.knowledge.requests");
+    expect(options["concurrency"]).toBe(5);
+  });
+});

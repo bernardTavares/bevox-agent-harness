@@ -70,3 +70,199 @@ errado → job vai para `failed` queue com motivo estruturado.
 - `execution_mode` ausente → "ZodError: Required" (Wave 7 fecha gap G1)
 - `workspace_id` não-UUID → "ZodError: Invalid uuid" (Wave 7 fecha gap G3)
 - `idempotency_key` aleatório → duplicação de execuções em retry
+
+## Callback `/complete`: o que o contrato 1.3.0 acrescenta
+
+O corpo do `/complete` é `CompletePayload` em `openapi/agent-harness-v1.yaml`.
+O contrato 1.3.0 acrescenta dois pontos, os dois aditivos: quem consome o 1.2.0
+continua válido.
+
+### `knowledge_gaps`
+
+Lista opcional das buscas na base de conhecimento que não acharam nada durante
+a execução, com até 5 itens. Cada item tem três campos, todos obrigatórios:
+
+| Campo | Tipo | Observação |
+|---|---|---|
+| `mode` | `auto` ou `tool` | `auto`: consulta automática de um perfil de agente (`knowledge.mode: auto`); `tool`: chamada da ferramenta `search-faq` |
+| `query` | string, 1 a 1000 caracteres | texto buscado |
+| `best_score` | número ou `null` | melhor pontuação de semelhança que a busca viu; `null` quando ela não viu nenhuma |
+
+- O campo fica **ausente** quando nenhuma busca ficou sem resultado.
+- Ele nunca vem com os desfechos de falha: `strategy` `failed`,
+  `aborted_timeout` ou `aborted_cost`.
+- **`query` é fala do cliente.** Trate como tal: não grave em log.
+
+O que conta como busca sem resultado:
+
+- a consulta automática de um perfil (`mode: "auto"`) que rodou e não achou
+  nada a partir da pontuação mínima. `query` é o texto que ela buscou: as falas
+  do cliente ainda sem resposta, cortadas em 1000 caracteres. Vale para os dois
+  valores de `on_no_match`: com `handoff`, a lista vem no mesmo `/complete` do
+  `handoff_reason: "no_knowledge_match"`;
+- uma chamada de `search-faq` (`mode: "tool"`) que voltou com a lista vazia e a
+  base no ar. `query` é o texto que o modelo buscou.
+
+Não conta: a consulta que não pôde rodar (`knowledge_unavailable`), a chamada
+de `search-faq` que voltou com `degraded: true` ou com erro, e a busca que
+achou um item sensível.
+
+A lista segue a ordem em que as buscas rodaram e para em 5: as seguintes não
+entram. Uma busca repetida (mesmo `mode` e mesma `query`) entra uma vez só. Ela
+vem com a resposta normal e com `strategy: "request-human"`.
+
+`best_score` vem quase sempre `null`: a busca só devolve o que alcançou a
+pontuação mínima, então uma busca sem resultado não viu pontuação nenhuma. Vem
+um número em um caso só: quando o modelo pediu a `search-faq` uma pontuação
+mínima acima da do processo e a busca viu trechos entre as duas. Trate os dois
+casos.
+
+```jsonc
+{
+  "response_text": "Não tenho essa informação aqui. Posso ajudar com outra dúvida?",
+  "sentiment": "neutral",
+  "strategy": "react",
+  "usage": { "prompt_tokens": 0, "completion_tokens": 0 },
+  "knowledge_gaps": [
+    { "mode": "tool", "query": "Vocês aceitam cartão de crédito?", "best_score": null }
+  ]
+}
+```
+
+### `handoff_reason: "sensitive_topic"`
+
+`handoff_reason` leva o texto que o agente informou na tool `request-human` ou
+um dos motivos fixos que o próprio harness escreve. Eram dois
+(`no_knowledge_match` e `knowledge_unavailable`); o 1.3.0 acrescenta
+`sensitive_topic`: a busca achou um item marcado como sensível (`sensitive: true`
+no `index.upsert`, abaixo), e o harness passa a conversa para uma pessoa. O
+`/complete` vem com `strategy: "request-human"`, `response_text` vazia e
+`handoff_reason: "sensitive_topic"`.
+
+Vale para as duas leituras da base. Nas duas, achar é ter um trecho de item
+sensível a partir da pontuação mínima; um trecho sensível abaixo dela não
+conta.
+
+- consulta automática de um perfil: a execução termina antes de o agente rodar,
+  com qualquer valor de `on_no_match`. A pontuação mínima é a do perfil
+  (`knowledge.min_score`) ou, sem ela, a do processo;
+- ferramenta `search-faq`: a pontuação mínima é a do processo
+  (`RAG_MIN_SCORE`), qualquer que seja o `minScore` que o modelo passou. A
+  chamada não devolve conteúdo nenhum (`results: []` e `sensitive: true`, nem
+  os trechos que não são sensíveis). Daí em diante nada mais roda na execução:
+  o modelo não é chamado de novo e nenhuma ferramenta executa, nem
+  `send-message` nem mutação de agenda. O que rodou antes fica como está, e o
+  que o agente tiver respondido ou proposto é descartado.
+
+Um trecho de item sensível nunca é devolvido pela `search-faq`: abaixo da
+pontuação mínima do processo ele fica de fora sem aviso e a busca segue como
+uma busca comum.
+
+Nos dois casos o `/complete` não leva `proposals`, e pode levar as
+`knowledge_gaps` das buscas que não acharam nada.
+
+Quem trata `handoff_reason` como texto livre não precisa mudar nada. Quem
+distingue os motivos fixos ganha um valor novo.
+
+## Filas de conhecimento (contrato 1.3.0)
+
+O conteúdo de FAQ é do backend; o harness guarda só uma cópia de busca dos
+itens publicados. O contrato 1.3.0 define duas filas BullMQ, no **mesmo Redis
+da fila de execução**, para manter essa cópia em dia. Não são rotas HTTP.
+
+Contrato: seção "Filas de conhecimento" de `info.description` e os schemas
+`KnowledgeRequest`, `KnowledgeIndexUpsertPayload`, `KnowledgeIndexDeletePayload`,
+`KnowledgeIndexReconcilePayload` e `KnowledgeResult` em
+`openapi/agent-harness-v1.yaml`.
+
+| Fila (nome padrão) | Produz | Consome | Dado do job |
+|---|---|---|---|
+| `bevox.knowledge.requests` | backend | harness | `KnowledgeRequest`; o nome do job é o `kind` |
+| `bevox.knowledge.results` | harness | backend | `KnowledgeResult`: um para cada pedido terminado, `done` ou `failed`; o nome do job também é o `kind` |
+
+Os dois nomes são os padrões; cada lado pode trocá-los por variável de ambiente.
+Nas duas filas quem decide é o dado do job (`data.kind`); o nome do job é só
+informativo.
+
+### Pedido (`KnowledgeRequest`)
+
+```jsonc
+{
+  "request_id": "5d1c9e2a-3b4f-4a6d-8c7e-9f0a1b2c3d4e",       // UUID; volta igual no resultado
+  "organization_id": "9b2e7c3a-4d5e-6f70-8192-a3b4c5d6e7f8",  // UUID
+  "kind": "index.upsert",                                      // igual ao nome do job
+  "payload": {
+    "item_id": "2f6a8c1e-7b3d-4e5f-9a0b-1c2d3e4f5a6b",        // UUID
+    "version_id": "7e4b2d9c-1a3f-4c6e-8b5d-0f9e8d7c6b5a",     // UUID
+    "revision": 3,                                              // inteiro, 1 ou mais
+    "question": "Qual é o horário de atendimento?",             // 1 a 500
+    "answer": "Atendemos de segunda a sexta, das 9h às 18h.",  // 1 a 4000
+    "keywords": ["horário", "atendimento"],                     // até 20, cada uma de 1 a 60
+    "category": "Atendimento",                                  // 1 a 80, ou null
+    "sensitive": false
+  }
+}
+```
+
+| `kind` | `payload` | Efeito na cópia de busca |
+|---|---|---|
+| `index.upsert` | os oito campos acima, todos obrigatórios | cria ou atualiza o documento do item |
+| `index.delete` | `{ "item_id", "revision" }` | apaga o documento do item e guarda a revisão dele |
+| `index.reconcile` | `{ "keep": [...] }`, até 2000 UUIDs | apaga todo documento `faq` da organização cujo item não está em `keep` (`keep` vazio apaga todos) e esquece a `revision` guardada dos que ficam |
+
+- Cada item vira um documento, e só um: fonte `faq`, id externo igual ao
+  `item_id`.
+- Um pedido leva só o conteúdo publicado do item. Os objetos são fechados: uma
+  chave a mais, ou o `payload` de outro `kind`, torna o pedido inválido.
+- O harness é idempotente: repetir um pedido não faz mal.
+- Opções recomendadas do job: `attempts: 3`,
+  `backoff: { type: "exponential", delay: 5000 }`,
+  `removeOnComplete: { age: 3600 }` (1 hora) e `removeOnFail: { age: 86400 }`
+  (24 horas). Para um `index.reconcile`, `attempts: 1`: um reconcile repetido
+  poderia rodar depois de pedidos mais novos.
+
+### Ordem dos pedidos (`revision`)
+
+Pedidos sobre o mesmo item podem ser executados fora de ordem: há mais de um
+worker, e a nova tentativa de um pedido antigo pode rodar depois de um pedido
+mais novo. Por isso `index.upsert` e `index.delete` levam a `revision` do item:
+um inteiro, a partir de 1, que o backend aumenta a cada escrita no item, lido
+quando o pedido é criado.
+
+- O harness nunca volta atrás: um pedido com `revision` menor que a que a cópia
+  de busca já guarda para o item não muda nada. O resultado dele é `done` com
+  `applied: false`.
+- Uma `revision` igual é aplicada: reenviar o mesmo estado não faz mal.
+- `index.delete` guarda a `revision` do item apagado, para recusar um
+  `index.upsert` mais antigo que chegue depois. Um `index.upsert` com `revision`
+  igual ou maior traz o item de volta.
+- `index.reconcile` esquece a `revision` guardada dos itens de `keep`. Os
+  `index.upsert` enviados depois de um reconcile sempre são aplicados, com
+  qualquer `revision`: é o que faz de uma ressincronização completa a palavra
+  final (por exemplo, depois que o backend restaurou um backup). Como os
+  pedidos podem ser executados fora de ordem, isso vale para os `index.upsert`
+  enviados depois do resultado `done` do reconcile.
+
+### Resultado (`KnowledgeResult`)
+
+Leva `request_id`, `organization_id` e `kind` do pedido, mais `status`:
+
+- `done` vem com `result` e nunca com `error`. Os campos de `result` são os do
+  `kind` (tabela abaixo). `applied: false` quer dizer que a cópia de busca já
+  guarda uma `revision` mais nova do item e que nada mudou: ainda é `done`.
+- `failed` vem com `error` e nunca com `result`. `error` é
+  `{ code, message }`: `code` é `invalid_payload`, `embedding_failed`,
+  `store_failed` ou `internal`; `message` é uma frase fixa de até 200
+  caracteres. Nenhum dos dois leva o conteúdo do item.
+
+| `kind` | Campos de `result` |
+|---|---|
+| `index.upsert` | `item_id` (UUID), `version_id` (UUID), `chunks` (inteiro, 0 ou mais: os trechos que o documento do item tem depois do pedido), `reembedded` (booleano: os vetores foram calculados de novo), `applied` (booleano) |
+| `index.delete` | `item_id` (UUID), `deleted` (booleano: havia conteúdo indexado e ele saiu), `applied` (booleano) |
+| `index.reconcile` | `deleted` (inteiro, 0 ou mais: quantos documentos foram apagados) |
+
+`result` é um objeto aberto: uma versão futura pode acrescentar um campo.
+
+O harness publica `failed` quando a última tentativa falha. Para um pedido fora
+do formato ele publica `failed` na hora, sem nova tentativa. Um pedido de que
+não dá para ler `request_id`, `organization_id` e `kind` não tem resultado.

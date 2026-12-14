@@ -124,6 +124,46 @@ describe("retrievalStep", () => {
     expect(JSON.stringify(step)).not.toContain(MARKER);
   });
 
+  it("writes the sensitive status with its sources by ids and score, and that nothing was used", () => {
+    const consult: KnowledgeConsult = {
+      status: "sensitive",
+      excerpts: [
+        { documentId: 9, chunkId: 21, score: 0.8 },
+        { documentId: 9, chunkId: 22, score: 0.7 },
+      ],
+    };
+    const step = retrievalStep(consult, 12);
+    expect(step).toEqual({
+      type: "retrieval",
+      name: "knowledge",
+      content: "status: sensitive; excerpts used: 0; sensitive sources: 2",
+      durationMs: 12,
+      output: {
+        status: "sensitive",
+        excerpts: 0,
+        sources: [
+          { document_id: 9, chunk_id: 21, score: 0.8 },
+          { document_id: 9, chunk_id: 22, score: 0.7 },
+        ],
+      },
+    });
+  });
+
+  it("keeps no text of a sensitive source, even if the consult result carried some", () => {
+    const consult = {
+      status: "sensitive",
+      excerpts: [{ documentId: 9, chunkId: 21, score: 0.8, title: MARKER, content: MARKER }],
+      block: MARKER,
+    } as unknown as KnowledgeConsult;
+    const step = retrievalStep(consult, 1);
+    expect(JSON.stringify(step)).not.toContain(MARKER);
+    expect(step.output).toEqual({
+      status: "sensitive",
+      excerpts: 0,
+      sources: [{ document_id: 9, chunk_id: 21, score: 0.8 }],
+    });
+  });
+
   it("writes zero excerpts and no source for every other status, without the reason text", () => {
     for (const consult of [
       { status: "skipped" },

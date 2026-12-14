@@ -13,13 +13,22 @@ import { getEnv } from "../config/env.js";
 import { getHarnessConfig } from "../config/harness-config.js";
 import { isDevModeEnabled } from "../dev/event-bus.js";
 import { startDevWsServer } from "../dev/ws-server.js";
+import {
+  createKnowledgeResultsQueue,
+  startKnowledgeWorker,
+} from "../integration/knowledge-queue.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
 import { createLLMEmbedder } from "../integration/llm/embedder.js";
 import { createCondenseQueue } from "../integration/condense-queue.js";
+import { PgFaqIndexStore } from "../knowledge/faq-index-store.js";
+import { FaqKnowledgeIndexer } from "../knowledge/indexer.js";
+import { setKnowledgeResultsQueue, setKnowledgeWorker } from "../knowledge/registry.js";
 import { MessageEmbeddingIndexer } from "../memory/message-embedding-indexer.js";
 import { setCondenseQueue, setMessageIndexer, setSemanticRecall } from "../memory/registry.js";
 import { RagSemanticRecall } from "../memory/semantic-recall.js";
+import { RecursiveChunker } from "../rag/chunker.js";
 import { CachingEmbedder } from "../rag/embedder.js";
+import type { Embedder } from "../rag/types.js";
 import { PgVectorStore } from "../rag/vector-store.js";
 import { RagRetriever } from "../rag/retriever.js";
 import { setRetriever } from "../rag/registry.js";
@@ -171,7 +180,70 @@ export async function loadMcpClientsStage(): Promise<void> {
   startMcpHealthLoop();
 }
 
+/**
+ * Contract 1.3.0 — starts the worker of the knowledge requests queue. It
+ * keeps the search copy of the FAQ in step with what the backend publishes
+ * (upsert, delete, reconcile) and answers each request on the results queue.
+ *
+ * Opt-in via KNOWLEDGE_REQUESTS_ENABLED=true. The worker writes the tables
+ * the retriever reads, with the retriever's embedder and pool, so it needs
+ * RAG_ENABLED=true: without it this throws and the process does not start.
+ *
+ * @param ragEmbedder The embedder `init-rag` built; undefined when RAG is off.
+ */
+function initKnowledgeRequests(ctx: BootstrapContext, ragEmbedder: Embedder | undefined): void {
+  const env = getEnv();
+  const logger = createLogger({
+    name: "knowledge-worker",
+    level: getHarnessConfig().harness.logLevel,
+  });
+  if (!env.KNOWLEDGE_REQUESTS_ENABLED) {
+    logger.info("knowledge requests worker disabled (KNOWLEDGE_REQUESTS_ENABLED=false)");
+    return;
+  }
+  if (!env.RAG_ENABLED || !ragEmbedder) {
+    throw new Error(
+      "init-knowledge-requests: KNOWLEDGE_REQUESTS_ENABLED=true requires RAG_ENABLED=true. " +
+        "The worker writes the search copy that the RAG retriever reads, with the same embedder.",
+    );
+  }
+
+  const indexer = new FaqKnowledgeIndexer({
+    store: new PgFaqIndexStore(ctx.db),
+    // The chunker of the CLI ingest, with its defaults.
+    chunker: new RecursiveChunker(),
+    embedder: ragEmbedder,
+  });
+  // The results queue shares the bootstrap Redis, as the condense queue does.
+  // The worker gets connection options instead: BullMQ refuses to make a
+  // blocking connection out of a client that retries per request, and with
+  // options it opens, and closes, the worker's own connections.
+  const results = createKnowledgeResultsQueue(ctx.redis, env.KNOWLEDGE_RESULTS_QUEUE_NAME);
+  setKnowledgeResultsQueue(results);
+  const worker = startKnowledgeWorker({
+    connection: { url: getHarnessConfig().redis.url },
+    requestsQueueName: env.KNOWLEDGE_REQUESTS_QUEUE_NAME,
+    indexer,
+    results,
+    logger,
+    concurrency: env.KNOWLEDGE_WORKER_CONCURRENCY,
+  });
+  setKnowledgeWorker(worker);
+  logger.info(
+    {
+      requests_queue: env.KNOWLEDGE_REQUESTS_QUEUE_NAME,
+      results_queue: env.KNOWLEDGE_RESULTS_QUEUE_NAME,
+      concurrency: env.KNOWLEDGE_WORKER_CONCURRENCY,
+    },
+    "knowledge requests worker started",
+  );
+}
+
 export function buildStages(ctx: BootstrapContext): BootstrapStage[] {
+  // Set by `init-rag` and read by `init-knowledge-requests`: the index is
+  // written with the embedder the search reads with, never a second one.
+  let ragEmbedder: Embedder | undefined;
+
   return [
     {
       name: "infra-check",
@@ -420,10 +492,18 @@ export function buildStages(ctx: BootstrapContext): BootstrapStage[] {
         const store = new PgVectorStore(ctx.db);
         const retriever = new RagRetriever(cachingEmbedder, store);
         setRetriever(retriever);
+        ragEmbedder = cachingEmbedder;
         console.log(
           `[bootstrap] RAG retriever wired: model=${env.RAG_EMBEDDING_MODEL} dim=${env.RAG_EMBEDDING_DIM} top_k=${env.RAG_TOP_K_DEFAULT}`,
         );
       },
+    },
+    {
+      // Contract 1.3.0 — the worker of the knowledge requests queue, with the
+      // embedder `init-rag` built. Nothing in it waits, so it is not `async`;
+      // the promise makes a throw a rejection, as in the other stages.
+      name: "init-knowledge-requests",
+      execute: () => Promise.resolve().then(() => initKnowledgeRequests(ctx, ragEmbedder)),
     },
     {
       // Sprint D.3 — wires the message indexer, semantic recall, and the

@@ -257,10 +257,12 @@ Return ONLY the JSON.`;
   // -------------------------------------------------------------------------
 
   async observe(stepResult: StepResult, context: AgentExecutionContext): Promise<Observation> {
-    // Compute divergence score via lightweight micro-call
+    // Compute divergence score via lightweight micro-call. Not once a search
+    // of the run matched an item marked sensitive: the run is over, the score
+    // would decide nothing, and the model is not called again.
     let divergenceScore = 0;
 
-    if (stepResult.success) {
+    if (stepResult.success && !context.knowledgeSignals?.sensitive) {
       divergenceScore = await this.scoreDivergence(stepResult, context);
     }
 

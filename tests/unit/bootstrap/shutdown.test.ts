@@ -184,6 +184,63 @@ describe("registerShutdownHandlers — opt-in lifecycle handles (Gap 2)", () => 
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
+  it("closes the knowledge worker, then its results queue, BEFORE redis.quit", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const knowledgeWorker = { close: vi.fn(async () => {}) };
+    const knowledgeResultsQueue = { close: vi.fn(async () => {}) };
+
+    registerShutdownHandlers({
+      db: db as never,
+      redis: redis as never,
+      getKnowledgeWorker: () => knowledgeWorker as never,
+      getKnowledgeResultsQueue: () => knowledgeResultsQueue as never,
+    });
+
+    await emitSignal("SIGTERM");
+
+    expect(knowledgeWorker.close).toHaveBeenCalledTimes(1);
+    expect(knowledgeResultsQueue.close).toHaveBeenCalledTimes(1);
+
+    const drainOrder = vi.mocked(stopConsumer).mock.invocationCallOrder[0]!;
+    const workerOrder = knowledgeWorker.close.mock.invocationCallOrder[0]!;
+    const queueOrder = knowledgeResultsQueue.close.mock.invocationCallOrder[0]!;
+    const quitOrder = redis.quit.mock.invocationCallOrder[0]!;
+
+    // The worker first: a job still running publishes its result on the queue.
+    expect(drainOrder).toBeLessThan(workerOrder);
+    expect(workerOrder).toBeLessThan(queueOrder);
+    expect(queueOrder).toBeLessThan(quitOrder);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it("a knowledge worker close() that rejects does not prevent the rest of the shutdown", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const knowledgeWorker = { close: vi.fn(async () => Promise.reject(new Error("stuck"))) };
+    const knowledgeResultsQueue = { close: vi.fn(async () => {}) };
+
+    registerShutdownHandlers({
+      db: db as never,
+      redis: redis as never,
+      getKnowledgeWorker: () => knowledgeWorker as never,
+      getKnowledgeResultsQueue: () => knowledgeResultsQueue as never,
+    });
+
+    await emitSignal("SIGTERM");
+
+    expect(knowledgeResultsQueue.close).toHaveBeenCalledTimes(1);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(db.end).toHaveBeenCalledTimes(1);
+    expect(logSpies.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error) }),
+      expect.any(String),
+    );
+    expect(logSpies.error).not.toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
   it("skips absent opt-in handles (getters undefined / returning undefined) without throwing", async () => {
     const redis = makeFakeRedis();
     const db = makeFakePool();
@@ -193,6 +250,8 @@ describe("registerShutdownHandlers — opt-in lifecycle handles (Gap 2)", () => 
       // all-flags-off: getters return undefined
       getEvalWorker: () => undefined,
       getCondenseQueue: () => null,
+      getKnowledgeWorker: () => null,
+      getKnowledgeResultsQueue: () => undefined,
       getWorkflowCleanupJob: () => undefined,
     });
 

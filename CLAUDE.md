@@ -40,6 +40,7 @@ src/
   config/           — Env (Zod) + harness config
   context/          — Context builder com 5 layers (4 vivos via CONTEXT_BUILDER_ENABLED=true; CalendarLayer adiada — requer CalendarContextAdapter, follow-up de #39) + tokenizer + budget-enforcer
   integration/      — BullMQ consumer, LLM Gateway, Calendar Client, Callbacks
+  knowledge/        — Cópia de busca da FAQ: mensagens das filas, indexador, sinais da execução
   memory/           — Repositories (contact_profiles, contact_facts)
   permissions/      — Evaluator com 3 camadas
   reasoning/        — 5 engines (Direct, ReAct, Plan&Execute, ReWOO, Reflexion)
@@ -143,6 +144,8 @@ UnifiedToolRegistry.getInstance().register(skill);
 
 Falha em qualquer estágio → `process.exit(1)`
 
+Entre eles há estágios opcionais, ligados por variável e desligados por padrão (`src/bootstrap/stages.ts`). Dois importam para a FAQ: `init-rag` (`RAG_ENABLED`) e, logo depois, `init-knowledge-requests` (`KNOWLEDGE_REQUESTS_ENABLED`), que sobe o worker das filas de conhecimento. Ligado sem `RAG_ENABLED=true`, o processo não sobe.
+
 ## Dev Environment
 
 ```bash
@@ -167,6 +170,10 @@ HARNESS_QUEUE_NAME=bevox.execution.dispatch
 HARNESS_MAX_EXECUTION_TIME_MS=90000
 HARNESS_LOG_LEVEL=info
 TRACE_CONTENT=summary                    # summary | none — trace step input/output
+KNOWLEDGE_REQUESTS_ENABLED=false         # worker das filas de conhecimento (exige RAG_ENABLED=true)
+KNOWLEDGE_REQUESTS_QUEUE_NAME=bevox.knowledge.requests
+KNOWLEDGE_RESULTS_QUEUE_NAME=bevox.knowledge.results
+KNOWLEDGE_WORKER_CONCURRENCY=2
 ```
 
 ## Repositório público — segredos
@@ -207,6 +214,8 @@ Manifest, smoke scripts e runbook: repositório de infraestrutura (privado). Top
   - `POST /executions/{id}/traces` — passos de cada tentativa (`llm`, `classification`, `retrieval`, `tool_call`, `observation`, `outcome`), em lotes e em segundo plano, sem texto do cliente, do prompt nem da resposta (`TRACE_CONTENT`; ver `docs/architecture/integracoes-externas.md`)
   - `POST /executions/{id}/stream` — chunks incrementais (streaming)
   - `POST /executions/{id}/complete` — resultado final (campos obrigatórios pelo backend: `response_text`, `sentiment`, `strategy`, `usage`)
+- `/complete` no contrato 1.3.0: `knowledge_gaps` (até 5 buscas na base que não acharam nada; o texto é fala do cliente e só sai nesse callback) e `handoff_reason: "sensitive_topic"` (uma busca achou item de FAQ marcado como sensível: resposta vazia, conversa para uma pessoa, nenhuma ferramenta roda depois). Ver `docs/architecture/rag.md`.
+- Filas de conhecimento (não são rotas HTTP, contrato 1.3.0): o backend põe `KnowledgeRequest` (`index.upsert`, `index.delete`, `index.reconcile`) em `bevox.knowledge.requests` e o harness responde com `KnowledgeResult` em `bevox.knowledge.results`. Um documento por item na fonte `faq`; cada pedido leva a `revision` do item e a cópia nunca anda para trás; apagar deixa uma marca sem texto. Logs do worker nunca levam pergunta, resposta, palavra-chave ou categoria (`src/knowledge/`, `src/integration/knowledge-queue.ts`, `docs/architecture/rag.md`)
 - Batimento (não é rota HTTP): cada instância grava `harness:heartbeat:<instance_id>` (`EX 45`, a cada 15 s, valor `HarnessHeartbeat`) e o índice `harness:heartbeat:index` no Redis da fila; viva = a chave existe (`src/observability/heartbeat.ts`, `skills/bevox-agent-harness-consumer/references/heartbeat.md`)
 
 ## Documentação

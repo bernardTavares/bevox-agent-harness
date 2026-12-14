@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   KNOWLEDGE_QUERY_MAX_CHARS,
   consultKnowledge,
+  consultQuery,
   renderKnowledgeBlock,
 } from "../../../../src/agents/profile/knowledge-consult.js";
 import type { KnowledgePolicy } from "../../../../src/agents/profile/resolve.js";
@@ -176,6 +177,132 @@ describe("consultKnowledge", () => {
     expect(result.excerpts).toHaveLength(1);
     expect(result.excerpts[0]?.content.length).toBeLessThan(big.content.length);
     expect(result.excerpts[0]?.content.length).toBeGreaterThan(0);
+  });
+});
+
+describe("consultKnowledge with an item marked sensitive", () => {
+  const SECRET = "Refunds above the limit need the manager's code.";
+  const SECRET_TITLE = "Refund exceptions";
+  /** Metadata as the indexer writes it for a FAQ item. */
+  function itemMetadata(sensitive: boolean) {
+    return {
+      item_id: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a01",
+      version_id: "018f3a2b-7c4d-7e1f-9a2b-3c4d5e6f7a02",
+      sensitive,
+      category: null,
+    };
+  }
+  function sensitiveChunk(over: Partial<RetrievedChunk> = {}): RetrievedChunk {
+    return chunk({
+      chunkId: 21,
+      documentId: 9,
+      score: 0.8,
+      title: SECRET_TITLE,
+      content: SECRET,
+      metadata: itemMetadata(true),
+      ...over,
+    });
+  }
+
+  it("reports sensitive, with the source and no text, when a match at or above the cut is sensitive", async () => {
+    const result = await consult({ retriever: retrieverWith([sensitiveChunk()]) });
+
+    expect(result).toEqual({
+      status: "sensitive",
+      excerpts: [{ documentId: 9, chunkId: 21, score: 0.8 }],
+    });
+    expect(result).not.toHaveProperty("block");
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+    expect(JSON.stringify(result)).not.toContain(SECRET_TITLE);
+  });
+
+  it("counts a sensitive match that sits exactly on the cut", async () => {
+    const result = await consult({ retriever: retrieverWith([sensitiveChunk({ score: 0.5 })]) });
+    expect(result.status).toBe("sensitive");
+  });
+
+  it("reports sensitive even when a better match is not: nothing is used", async () => {
+    const result = await consult({
+      retriever: retrieverWith([
+        chunk({ score: 0.95, metadata: itemMetadata(false) }),
+        sensitiveChunk({ score: 0.6 }),
+        sensitiveChunk({ chunkId: 22, score: 0.7 }),
+      ]),
+    });
+
+    // Only the matches that made the consult stop, best first.
+    expect(result).toEqual({
+      status: "sensitive",
+      excerpts: [
+        { documentId: 9, chunkId: 22, score: 0.7 },
+        { documentId: 9, chunkId: 21, score: 0.6 },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain("We open at 10am");
+  });
+
+  it("reports sensitive even when the excerpt would not fit in the budget", async () => {
+    const result = await consult({
+      retriever: retrieverWith([
+        chunk({ score: 0.95, content: "Yes." }),
+        sensitiveChunk({ content: "word ".repeat(2000) }),
+      ]),
+      policy: policy({ maxTokens: 100 }),
+    });
+    expect(result.status).toBe("sensitive");
+  });
+
+  it("does not count a sensitive match below the cut: the rest is used as before", async () => {
+    const result = await consult({
+      retriever: retrieverWith([chunk(), sensitiveChunk({ score: 0.3 })]),
+    });
+
+    if (result.status !== "found") throw new Error("expected excerpts");
+    expect(result.excerpts.map((e) => e.chunkId)).toEqual([7]);
+    expect(result.block).not.toContain(SECRET);
+  });
+
+  it("stays none when the only match is sensitive and below the cut", async () => {
+    expect(await consult({ retriever: retrieverWith([sensitiveChunk({ score: 0.3 })]) })).toEqual({
+      status: "none",
+    });
+  });
+
+  it("uses the profile's own cut to decide what counts", async () => {
+    const retriever = retrieverWith([sensitiveChunk({ score: 0.6 })]);
+    expect((await consult({ retriever, policy: policy({ minScore: 0.8 }) })).status).toBe("none");
+    expect((await consult({ retriever, policy: policy({ minScore: 0.6 }) })).status).toBe(
+      "sensitive",
+    );
+  });
+
+  it.each([
+    ["a document ingested by hand (no metadata fields)", {}],
+    ["an item that is not sensitive", itemMetadata(false)],
+    ["a mark that is the text true", { sensitive: "true" }],
+  ])("treats %s as an ordinary excerpt", async (_label, metadata) => {
+    const result = await consult({ retriever: retrieverWith([chunk({ metadata })]) });
+    expect(result.status).toBe("found");
+  });
+});
+
+describe("consultQuery", () => {
+  it("is the text consultKnowledge searches with", async () => {
+    const retriever = retrieverWith([chunk()]);
+    await consult({ retriever });
+    const sent = retriever.retrieve.mock.calls[0]?.[0] as { query: string };
+    expect(consultQuery(TURNS)).toBe(sent.query);
+    expect(consultQuery(TURNS)).toBe("what time do you open?\nand on Saturdays?");
+  });
+
+  it("is cut at the character limit", () => {
+    expect(consultQuery([{ role: "user", content: "a".repeat(3000) }])).toHaveLength(
+      KNOWLEDGE_QUERY_MAX_CHARS,
+    );
+  });
+
+  it("is empty when no customer message waits for an answer", () => {
+    expect(consultQuery([{ role: "assistant", content: "Hello!" }])).toBe("");
   });
 });
 
