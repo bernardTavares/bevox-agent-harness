@@ -1,5 +1,5 @@
 /**
- * The knowledge queues (contract 1.3.0): the worker that consumes the
+ * The knowledge queues (contract 1.4.0): the worker that consumes the
  * requests queue and the producer of the results queue.
  *
  * The backend puts a `KnowledgeRequest` on the requests queue. The worker
@@ -12,7 +12,11 @@
  *    the job fails without retry. When `request_id`, `organization_id` and
  *    `kind` cannot be read there is no result: a result needs the three;
  *  - the operation fails: nothing before the last attempt (BullMQ retries);
- *    on the last attempt, `failed` with the code of the failure.
+ *    on the last attempt, `failed` with the code of the failure;
+ *  - valid request of a kind that calls a model (`ai.*`, contract 1.4.0):
+ *    `failed` with `internal`, at once, and the job fails without retry.
+ *    The worker does not run these tasks yet: they arrive with the next
+ *    change.
  *
  * A result that cannot be published fails the job, which is retried: every
  * operation is idempotent.
@@ -35,12 +39,15 @@ import { z } from "zod";
 import { getEnv } from "../config/env.js";
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../knowledge/indexer.js";
 import {
+  KNOWLEDGE_AI_KINDS,
   KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_REQUEST_KINDS,
   indexDeleteResultSchema,
   indexReconcileResultSchema,
   indexUpsertResultSchema,
   knowledgeRequestSchema,
+  type KnowledgeAiRequest,
+  type KnowledgeIndexRequest,
   type KnowledgeRequest,
   type KnowledgeRequestKind,
   type KnowledgeResult,
@@ -125,15 +132,20 @@ function describeCause(err: unknown): { cause_name?: string; cause_code?: string
   return out;
 }
 
+/** A request of a kind that calls a model (`ai.*`), which the worker does not run yet. */
+function isAiRequest(request: KnowledgeRequest): request is KnowledgeAiRequest {
+  return (KNOWLEDGE_AI_KINDS as readonly string[]).includes(request.kind);
+}
+
 /** The item of a request, for the log: a reconcile has none. */
-function itemOf(request: KnowledgeRequest): { item_id?: string } {
+function itemOf(request: KnowledgeIndexRequest): { item_id?: string } {
   return request.kind === "index.reconcile" ? {} : { item_id: request.payload.item_id };
 }
 
 /** Runs the operation of the kind and returns the `result` of a done message and its counts. */
 async function run(
   indexer: KnowledgeIndexer,
-  request: KnowledgeRequest,
+  request: KnowledgeIndexRequest,
 ): Promise<{ result: Record<string, unknown>; counts: Record<string, number | boolean> }> {
   const organizationId = request.organization_id;
   switch (request.kind) {
@@ -207,6 +219,26 @@ export function createKnowledgeProcessor(
     }
 
     const request = parsed.data;
+
+    if (isAiRequest(request)) {
+      // The tasks that call a model arrive with the next change. Until then
+      // such a request is answered at once and is not retried: another
+      // attempt would end the same way. The log carries ids and the kind,
+      // never the payload: the text of an `ai.triage` is customer speech.
+      const fields = {
+        job_id: job.id,
+        request_id: request.request_id,
+        organization_id: request.organization_id,
+        kind: request.kind,
+      };
+      logger.warn(
+        { ...fields, status: "failed", error_code: "internal" },
+        "knowledge request refused: the kind is not implemented yet",
+      );
+      await publish(failedResult(request, "internal"), fields);
+      throw new UnrecoverableError("knowledge request: kind not implemented");
+    }
+
     const attempt = job.attemptsMade + 1;
     const attempts = job.opts.attempts ?? 1;
     const fields = {

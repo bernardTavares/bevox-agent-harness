@@ -60,6 +60,9 @@ const MARKERS = {
   keyword: "MARKER-KEYWORD-TEXT",
   category: "MARKER-CATEGORY-TEXT",
   error: "MARKER-ERROR-TEXT",
+  instructions: "MARKER-INSTRUCTIONS-TEXT",
+  service: "MARKER-SERVICE-TEXT",
+  search: "MARKER-SEARCH-TEXT",
 };
 
 function upsertPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -72,6 +75,48 @@ function upsertPayload(over: Record<string, unknown> = {}): Record<string, unkno
     keywords: ["hours", MARKERS.keyword],
     category: MARKERS.category,
     sensitive: false,
+    ...over,
+  };
+}
+
+// Invented content: no organization, service or person is real.
+function suggestPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    question: `Do you open on Saturdays? ${MARKERS.question}`,
+    category: MARKERS.category,
+    locale: "pt-BR",
+    instructions: `Answer in a friendly tone. ${MARKERS.instructions}`,
+    services: [
+      {
+        name: `Consultation ${MARKERS.service}`,
+        duration_minutes: 30,
+        price_amount: 120.5,
+        currency: "BRL",
+      },
+    ],
+    ...over,
+  };
+}
+
+function validatePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    item_id: ITEM,
+    version_id: VERSION,
+    question: `What are the opening hours? ${MARKERS.question}`,
+    answer: `Monday to Friday. ${MARKERS.answer}`,
+    category: MARKERS.category,
+    keywords: ["hours", MARKERS.keyword],
+    sensitive: false,
+    locale: "pt-BR",
+    ...over,
+  };
+}
+
+function triagePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    text: `do you open on saturday ${MARKERS.search}`,
+    locale: "pt-BR",
+    candidates: [{ item_id: OTHER_ITEM, question: `Do you open on weekends? ${MARKERS.question}` }],
     ...over,
   };
 }
@@ -320,6 +365,145 @@ describe("knowledge worker: invalid data", () => {
     // Not unrecoverable: the next attempt publishes the result.
     expect(failure).toBe(down);
     expect(failure).not.toBeInstanceOf(UnrecoverableError);
+  });
+});
+
+describe("knowledge worker: a request of a kind that calls a model", () => {
+  // The three tasks are not in the worker yet: until they are, a valid
+  // request of one of these kinds is answered `failed` with `internal`.
+  const aiRequests = [
+    ["ai.suggest_answer", suggestPayload()],
+    ["ai.validate", validatePayload()],
+    ["ai.triage", triagePayload()],
+  ] as const;
+
+  it.each(aiRequests)(
+    "%s: publishes failed with internal and fails the job without retry",
+    async (kind, payload) => {
+      const { indexer, processor, published } = setup();
+
+      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
+        (e: unknown) => e,
+      );
+
+      // Another attempt would end the same way: the job is not retried.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(indexer.upsert).not.toHaveBeenCalled();
+      expect(indexer.delete).not.toHaveBeenCalled();
+      expect(indexer.reconcile).not.toHaveBeenCalled();
+      const { name, data: result, opts } = published();
+      expect(name).toBe(kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      // No model was called: the result carries no usage.
+      expect(result).not.toHaveProperty("usage");
+      expectNoMarker(JSON.stringify(result));
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it.each(aiRequests)(
+    "%s: logs the ids, the kind and the code, and no content",
+    async (kind, payload) => {
+      const { processor, spies, everything } = setup();
+
+      await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(() => undefined);
+
+      expect(spies.warn).toHaveBeenCalledTimes(1);
+      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
+        job_id: "job-1",
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error_code: "internal",
+      });
+      expect(spies.info).not.toHaveBeenCalled();
+      expect(spies.error).not.toHaveBeenCalled();
+      // The instructions, the questions and the customer's search text stay out of the log.
+      expectNoMarker(everything());
+    },
+  );
+
+  it("the data of the job decides, not its name", async () => {
+    const { indexer, processor, published } = setup();
+
+    await processor(
+      makeJob(request("ai.triage", triagePayload()), { name: "index.reconcile" }),
+    ).catch(() => undefined);
+
+    expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(published()).toMatchObject({
+      name: "ai.triage",
+      data: { kind: "ai.triage", status: "failed", error: { code: "internal" } },
+    });
+  });
+
+  it.each([
+    ["a triage with no text", request("ai.triage", triagePayload({ text: undefined }))],
+    ["an unknown key in a triage payload", request("ai.triage", triagePayload({ contact: "x" }))],
+    ["a suggestion with the payload of a triage", request("ai.suggest_answer", triagePayload())],
+    ["a validation with a revision", request("ai.validate", validatePayload({ revision: 3 }))],
+  ])(
+    "%s: out of the format, it is answered with invalid_payload, as an index request is",
+    async (_label, data) => {
+      const { processor, published, everything } = setup();
+      // On the queue the data is JSON: an undefined key is not there.
+      const onTheWire = JSON.parse(JSON.stringify(data)) as { kind: string };
+
+      const failure = await processor(makeJob(onTheWire, { attempts: 3 })).catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      const { name, data: result } = published();
+      expect(name).toBe(onTheWire.kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: onTheWire.kind,
+        status: "failed",
+        error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expectNoMarker(everything());
+    },
+  );
+
+  it("is retried when the failed result cannot be published", async () => {
+    const { add, processor } = setup();
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+    const job = makeJob(request("ai.validate", validatePayload()), { attempts: 3 });
+
+    const failure = await processor(job).catch((e: unknown) => e);
+
+    // Not unrecoverable: the next attempt publishes the result.
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
+
+    await processor(job).catch(() => undefined);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({
+      kind: "ai.validate",
+      status: "failed",
+      error: { code: "internal" },
+    });
+  });
+
+  it("an index request next to them still runs", async () => {
+    const { indexer, add, processor } = setup();
+
+    await processor(makeJob(request("ai.triage", triagePayload()))).catch(() => undefined);
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+
+    expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
   });
 });
 
