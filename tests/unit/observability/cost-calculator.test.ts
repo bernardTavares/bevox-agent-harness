@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   calculateCostCents,
   calculateCostMicros,
+  isModelPriced,
   _resetWarnedModelsForTest } from
 "../../../src/observability/cost-calculator.js";
 
@@ -94,6 +95,36 @@ describe("calculateCostMicros", () => {
     const logger = { warn: vi.fn() };
     expect(calculateCostMicros("unknown-model", 1000, 1000, logger)).toBe(0);
     expect(calculateCostCents("unknown-model", 1000, 1000, logger)).toBe(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("isModelPriced", () => {
+  beforeEach(() => _resetWarnedModelsForTest());
+
+  it("tells a model of the price table from one that is not there", () => {
+    expect(isModelPriced("gpt-4o-mini")).toBe(true);
+    expect(isModelPriced("unknown-model")).toBe(false);
+  });
+
+  it("finds a router id by the model after the last slash", () => {
+    expect(isModelPriced("openai/gpt-4o-mini")).toBe(true);
+    expect(isModelPriced("openai/unknown-model")).toBe(false);
+  });
+
+  it("is what tells a cost of zero from a model with no price", () => {
+    // Both figures are 0: only the table says which one is an estimate.
+    expect(calculateCostMicros("gpt-4o-mini", 0, 0)).toBe(0);
+    expect(calculateCostMicros("unknown-model", 1000, 1000)).toBe(0);
+    expect(isModelPriced("gpt-4o-mini")).toBe(true);
+    expect(isModelPriced("unknown-model")).toBe(false);
+  });
+
+  it("never warns: asking is not pricing", () => {
+    const logger = { warn: vi.fn() };
+    isModelPriced("mystery-model");
+    expect(calculateCostMicros("mystery-model", 1, 1, logger)).toBe(0);
+    // The warning of the first priced call is still there to be given.
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });

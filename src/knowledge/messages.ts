@@ -130,7 +130,7 @@ export const KNOWLEDGE_USAGE_MODEL_MAX_LENGTH = 120;
 export const KNOWLEDGE_ERROR_MESSAGES = {
   invalid_payload: "The request does not have the format of the contract.",
   embedding_failed: "The embedding could not be computed.",
-  store_failed: "The search copy could not be written.",
+  store_failed: "The search copy could not be read or written.",
   internal: "The request failed inside the harness.",
   llm_failed: "The model call failed.",
   llm_invalid_output: "The model did not answer in the expected format.",

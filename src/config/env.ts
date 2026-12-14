@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
 import { z } from "zod";
 
+import { isValidModelString } from "../integration/llm/model-id.js";
 import {
   KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
   KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
@@ -179,6 +180,22 @@ const envSchema = z
     KNOWLEDGE_REQUESTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_REQUESTS_QUEUE_DEFAULT),
     KNOWLEDGE_RESULTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_RESULTS_QUEUE_DEFAULT),
     KNOWLEDGE_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(2),
+    // Model of the knowledge tasks that call a model (contract 1.4.0:
+    // ai.suggest_answer, ai.validate, ai.triage), with its provider prefix
+    // (openai/, gemini/ or anthropic/, in lower case). Absent or empty = the
+    // default model of the process. The gateway reads the provider from the
+    // prefix and falls back to the default model without one, so any other
+    // value is refused and the process does not start.
+    KNOWLEDGE_TASK_MODEL: z
+      .string()
+      .optional()
+      .transform((value) => (value === undefined || value.trim() === "" ? undefined : value.trim()))
+      .refine(
+        (model) =>
+          model === undefined ||
+          (isValidModelString(model) && /^(?:openai|gemini|anthropic)\/./.test(model)),
+        "KNOWLEDGE_TASK_MODEL is a model id after a provider prefix (openai/, gemini/ or anthropic/)",
+      ),
     // Sprint D.3 — Semantic + Observational Memory
     // All flags default OFF: D.3 adds capability without changing behaviour
     // unless explicitly enabled.

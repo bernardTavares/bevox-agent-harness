@@ -15,10 +15,15 @@
  * (`metadata.revision`). A deleted item keeps its row as a tombstone: empty
  * text, empty hash, no chunks, `metadata.deleted = true`. A tombstone has no
  * chunk, so no search ever finds it.
+ *
+ * The tasks that call a model (contract 1.4.0) read the copy and never write
+ * it: `readItems` gives them the text of the items a search found.
  */
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 
 import { toVectorLiteral } from "../rag/embedder.js";
+
+import { isSensitiveChunk } from "./signals.js";
 
 /** `rag_documents.source` of every document this store reads or writes. */
 export const FAQ_SOURCE = "faq";
@@ -91,6 +96,26 @@ export interface FaqIndexStore {
   reconcile(organizationId: string, keep: readonly string[]): Promise<number>;
 }
 
+/** What the copy holds of one live item: all a task that shows items to a model needs. */
+export interface FaqItemContent {
+  itemId: string;
+  /** The title of the document: the question. Empty for a document that has none. */
+  question: string;
+  /** The whole indexed text: the question, the keywords and the answer. */
+  content: string;
+  /** Marked sensitive: only `metadata.sensitive === true`, as the search reads it. */
+  sensitive: boolean;
+}
+
+/** The reading side of the copy, for the tasks that show published items to a model. */
+export interface FaqItemReader {
+  /**
+   * The live items among `itemIds`, in no particular order: an item the copy
+   * never saw, and a deleted one (a tombstone has no chunks), are left out.
+   */
+  readItems(organizationId: string, itemIds: readonly string[]): Promise<FaqItemContent[]>;
+}
+
 interface DocumentRow {
   id: string | number;
   content_hash: string;
@@ -106,6 +131,24 @@ const READ_SQL = `SELECT d.id,
                    WHERE d.organization_id = $1
                      AND d.source = $2
                      AND d.external_id = $3`;
+
+interface ItemRow {
+  item_id: string;
+  title: string | null;
+  content: string;
+  metadata: Record<string, unknown> | null;
+}
+
+// A document counts while it has chunks, which is what a search can find.
+const READ_ITEMS_SQL = `SELECT d.external_id AS item_id,
+                               d.title,
+                               d.content,
+                               d.metadata
+                          FROM rag_documents d
+                         WHERE d.organization_id = $1
+                           AND d.source = $2
+                           AND d.external_id = ANY($3::text[])
+                           AND EXISTS (SELECT 1 FROM rag_chunks c WHERE c.document_id = d.id)`;
 
 /** The pool, outside a transaction, or the client of one. */
 interface Queryable {
@@ -220,11 +263,26 @@ class PgFaqItemTransaction implements FaqItemTransaction {
   }
 }
 
-export class PgFaqIndexStore implements FaqIndexStore {
+export class PgFaqIndexStore implements FaqIndexStore, FaqItemReader {
   constructor(private readonly pool: Pool) {}
 
   read(organizationId: string, itemId: string): Promise<FaqDocumentState | null> {
     return readDocument(this.pool, organizationId, itemId);
+  }
+
+  async readItems(organizationId: string, itemIds: readonly string[]): Promise<FaqItemContent[]> {
+    if (itemIds.length === 0) return [];
+    const result = await this.pool.query<ItemRow>(READ_ITEMS_SQL, [
+      organizationId,
+      FAQ_SOURCE,
+      [...itemIds],
+    ]);
+    return result.rows.map((row) => ({
+      itemId: row.item_id,
+      question: row.title ?? "",
+      content: row.content,
+      sensitive: isSensitiveChunk(row),
+    }));
   }
 
   withItem<T>(
