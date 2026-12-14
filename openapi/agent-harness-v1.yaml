@@ -2937,14 +2937,19 @@ components:
               description: |
                 - `invalid_payload` — o pedido está fora do formato de
                   `KnowledgeRequest`
-                - `embedding_failed` — o cálculo dos vetores do item falhou
-                - `store_failed` — a operação na cópia de busca (gravar ou
-                  apagar) falhou
+                - `embedding_failed` — o cálculo dos vetores falhou: os do
+                  item, num pedido `index.*`; os da busca dos itens
+                  parecidos, num pedido `ai.*`
+                - `store_failed` — a operação na cópia de busca falhou:
+                  gravar ou apagar, num pedido `index.*`; ler os itens
+                  parecidos, num pedido `ai.*`
                 - `internal` — outro erro do harness
-                - `llm_failed` — o modelo não pôde ser chamado, ou falhou
-                  (1.4.0)
+                - `llm_failed` — o modelo não pôde ser chamado, ou falhou;
+                  inclui o processo que não tem modelo configurado para
+                  essas tarefas (1.4.0)
                 - `llm_invalid_output` — o modelo respondeu fora do formato
-                  depois das tentativas (1.4.0)
+                  duas vezes no mesmo pedido: o harness pede de novo uma
+                  vez e não tenta mais (1.4.0)
               example: "embedding_failed"
             message:
               type: string
