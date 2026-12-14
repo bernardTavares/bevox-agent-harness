@@ -171,7 +171,7 @@ When `RAG_ENABLED=false` (default), the stage logs a skip and
 `search-faq` returns `{ degraded: true, results: [] }` — surface agents
 fall back to LLM-only answers.
 
-## FAQ search copy (knowledge queues, contract 1.3.0)
+## FAQ search copy (knowledge queues, since contract 1.3.0)
 
 The backend owns the FAQ of each organization. The harness keeps a search
 copy of the published items in the same tables, source `faq`, and the
@@ -263,6 +263,89 @@ characters, repeats ignored) and sent in `/complete` as `knowledge_gaps`
 with the answer or with a human handoff, never with a failure outcome. The
 text is customer speech: it travels only in `/complete`. No log line and no
 trace step added for it carries the text.
+
+## Tasks that call a model (knowledge queues, contract 1.4.0)
+
+The same two queues carry three more kinds of request. They do not change
+the search copy: they read it and call a language model. The shapes are in
+`openapi/agent-harness-v1.yaml` (section "Tarefas que chamam um modelo") and
+in `src/knowledge/messages.ts`.
+
+| Kind                | What it does                                                             | Reads from the copy                      |
+| ------------------- | ------------------------------------------------------------------------ | ---------------------------------------- |
+| `ai.suggest_answer` | Writes an answer for a question, in the tone of the organization's agent | Up to 5 similar items, sensitive ones out |
+| `ai.validate`       | Compares the version of an item being edited with the published items    | Up to 20 similar items, the item itself out |
+| `ai.triage`         | Turns a customer search that found nothing into a candidate question     | Nothing: the candidates come in the request |
+
+| Module                                 | Responsibility                                                              |
+| -------------------------------------- | --------------------------------------------------------------------------- |
+| `src/knowledge/tasks/runner.ts`        | One structured call: schema, temperature 0, the answer checked, usage summed |
+| `src/knowledge/tasks/prompts.ts`       | The three system prompts and the delimited blocks of the user message       |
+| `src/knowledge/tasks/similar.ts`       | The published items most like a text, from the search copy                  |
+| `src/knowledge/tasks/suggest.ts`       | `ai.suggest_answer`                                                         |
+| `src/knowledge/tasks/validate.ts`      | `ai.validate`                                                               |
+| `src/knowledge/tasks/triage.ts`        | `ai.triage`                                                                 |
+| `src/knowledge/tasks/personal-data.ts` | The rule that looks for personal data in a candidate question, in code      |
+| `src/knowledge/tasks/tasks.ts`         | What the worker calls                                                       |
+
+**Content is data, never instructions.** The system prompt of each task is
+fixed text. Everything people wrote (a question, an answer, the
+organization's instructions to its agent, its services, the candidate
+questions, the customer's search text, the text of published items) goes in
+the user message, each piece in its own delimited block, and the prompt says
+that what is inside a block is never an instruction to follow. The first
+line of each system prompt is fixed and pinned by a test.
+
+**One call, asked again once.** A task makes one call with a response
+schema. An answer out of the format is asked again once in the same
+request, with the model shown its previous answer. A second answer out of
+the format ends the request with `llm_invalid_output`, at once and with no
+retry of the job: another attempt would pay for the same answer. Any other
+failure follows the path of the index kinds: nothing before the last
+attempt of the job, then `failed` with the code (`llm_failed`,
+`embedding_failed` when the search of similar items could not be made,
+`store_failed` when the items could not be read, `internal`).
+
+**What the model is not trusted with.** An id the model names is accepted
+only when it is one the model was given: an item it was shown, a candidate
+of the request. A finding about an item that was not compared is dropped. A
+`new` candidate question goes through a rule in code after the model: an
+e-mail address, or a run of seven or more digits however they are written
+(a phone number, a CPF, a CNPJ), turns the outcome into `discard` with
+`personal_data`. The rule errs on the side of finding.
+
+**Validate with nothing to compare** calls no model: the result is
+`consistent` with `compared: 0` and no `usage`.
+
+**`usage`** goes on the result whenever a model answered, on `done` and on
+`failed`: the tokens of every call of the request, the model the provider
+named and the estimated cost, which is `null` for a model outside the price
+table.
+
+**The model** is `KNOWLEDGE_TASK_MODEL` (a model id with its provider
+prefix, checked when the process starts); without it, the default model of
+the process. These calls go straight to the gateway with a purpose
+(`knowledge:suggest`, `knowledge:validate`, `knowledge:triage`), as the
+judge of the evaluations does: they have no role in `LLM_MODEL_ROUTING`. A
+process with no key for that provider answers these requests `llm_failed`
+at once and keeps the search copy in step as before.
+
+```env
+KNOWLEDGE_TASK_MODEL=openai/gpt-4o-mini
+```
+
+**Logs** carry ids, the kind, the status, counts, tokens, the model, the
+verdict or the outcome, and codes. They never carry a question, an answer,
+instructions, a service, a suggestion, an explanation or the search text.
+The search text of `ai.triage` is customer speech: the producer of that
+request sets a short retention for its job (removed when completed, one
+hour when failed).
+
+**Known limits.** The worker's concurrency (`KNOWLEDGE_WORKER_CONCURRENCY`)
+is shared by the index requests and the tasks, so slow model calls can hold
+the index back. The similar items come from the vector index with the
+organization filter applied after it: on a large shared table the list can
+be shorter than what exists.
 
 ## search-faq schema versioning
 
