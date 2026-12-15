@@ -40,6 +40,13 @@
  *    YAML, as `KnowledgeResult.result` is, and a strict one in the code that
  *    builds it.
  *
+ *  - test questions and evaluation rounds (1.5.0): two long request kinds,
+ *    `ai.generate_questions` and `ai.evaluate`, that travel on a third queue,
+ *    the batch queue. They are compared with the code as the 1.4.0 kinds
+ *    are. A rule the YAML gives in words (the sum of every `want`, an id
+ *    that comes twice, the rules of one entry of an evaluation result) is
+ *    checked in the code and read in the description.
+ *
  * The YAML is the source of truth: each assertion reads it first, then checks
  * the runtime against it.
  */
@@ -52,6 +59,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { INTENTS } from "../../../src/agents/intents.js";
 import { KNOWLEDGE_QUERY_MAX_CHARS } from "../../../src/agents/profile/knowledge-consult.js";
+import { agentConfigSchema } from "../../../src/agents/profile/schema.js";
 import {
   buildCompletePayload,
   sendComplete,
@@ -62,9 +70,33 @@ import {
 import {
   KNOWLEDGE_AI_KINDS,
   KNOWLEDGE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_BATCH_KINDS,
+  KNOWLEDGE_BATCH_QUEUE_DEFAULT,
   KNOWLEDGE_CATEGORY_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGES,
+  KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+  KNOWLEDGE_EVALUATE_MODES,
+  KNOWLEDGE_EVALUATE_OUTCOMES,
+  KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_SCORE_MAX,
+  KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
+  KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX,
+  KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_WANT_TOTAL_MAX,
   KNOWLEDGE_INDEX_KINDS,
   KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH,
   KNOWLEDGE_KEYWORD_MAX_LENGTH,
@@ -95,6 +127,16 @@ import {
   KNOWLEDGE_VALIDATE_FINDING_TYPES,
   KNOWLEDGE_VALIDATE_FINDINGS_MAX_ITEMS,
   KNOWLEDGE_VALIDATE_VERDICTS,
+  aiEvaluateChangeSchema,
+  aiEvaluatePayloadSchema,
+  aiEvaluateQuestionSchema,
+  aiEvaluateResultEntrySchema,
+  aiEvaluateResultSchema,
+  aiGenerateQuestionsItemSchema,
+  aiGenerateQuestionsOffBaseSchema,
+  aiGenerateQuestionsPayloadSchema,
+  aiGenerateQuestionsResultSchema,
+  aiGeneratedQuestionSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
   aiTriagePayloadSchema,
@@ -118,7 +160,10 @@ import {
   recordGap,
 } from "../../../src/knowledge/signals.js";
 import { completeFromResponse } from "../../../src/runtime/complete-from-response.js";
-import { parseExecutionPayload } from "../../../src/runtime/execution-handler.js";
+import {
+  executionPayloadSchema,
+  parseExecutionPayload,
+} from "../../../src/runtime/execution-handler.js";
 
 type Schema = {
   type?: string;
@@ -687,8 +732,14 @@ describe("contract: a dispatch with agent profiles", () => {
 });
 
 describe("contract: version", () => {
-  it("the contract is at version 1.4.0", () => {
-    expect(spec.info.version).toBe("1.4.0");
+  it("the contract is at version 1.5.0", () => {
+    expect(spec.info.version).toBe("1.5.0");
+  });
+
+  it("the example of a heartbeat announces the version of the contract", () => {
+    expect(looseSchemas["HarnessHeartbeat"]?.properties?.contract_version?.example).toBe(
+      spec.info.version,
+    );
   });
 });
 
@@ -949,9 +1000,10 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
     expect(schema?.properties?.kind?.enum).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
   });
 
-  it("KnowledgeRequest.payload is one of the six payloads, and the prose pairs each with its kind", () => {
+  it("KnowledgeRequest.payload is one of the eight payloads, and the prose pairs each with its kind", () => {
     const payload = looseSchemas["KnowledgeRequest"]?.properties?.payload as Loose;
-    // The three of 1.3.0, then the three of the kinds that call a model (1.4.0).
+    // The three of 1.3.0, the three of the kinds that call a model (1.4.0),
+    // then the two of the batch queue (1.5.0): one for each kind, in its order.
     expect(payload?.oneOf).toEqual([
       { $ref: "#/components/schemas/KnowledgeIndexUpsertPayload" },
       { $ref: "#/components/schemas/KnowledgeIndexDeletePayload" },
@@ -959,7 +1011,10 @@ describe("contract: knowledge queues (KnowledgeRequest / KnowledgeResult, 1.3.0)
       { $ref: "#/components/schemas/KnowledgeAiSuggestAnswerPayload" },
       { $ref: "#/components/schemas/KnowledgeAiValidatePayload" },
       { $ref: "#/components/schemas/KnowledgeAiTriagePayload" },
+      { $ref: "#/components/schemas/KnowledgeAiGenerateQuestionsPayload" },
+      { $ref: "#/components/schemas/KnowledgeAiEvaluatePayload" },
     ]);
+    expect(payload?.oneOf).toHaveLength(KNOWLEDGE_REQUEST_KINDS.length);
     const text = (payload?.description as string).replace(/\s+/g, " ");
     expect(text).toContain("`index.upsert` leva `KnowledgeIndexUpsertPayload`");
     expect(text).toContain("`index.delete` leva `KnowledgeIndexDeletePayload`");
@@ -1397,9 +1452,16 @@ describe("contract: knowledge tasks that call a model (ai.* kinds and usage, 1.4
     ...rest,
   });
 
-  it("the kinds are the three of 1.3.0 followed by the three that call a model", () => {
+  it("the kinds are the three of 1.3.0 followed by the ones that call a model", () => {
     expect([...KNOWLEDGE_INDEX_KINDS]).toEqual(["index.upsert", "index.delete", "index.reconcile"]);
-    expect([...KNOWLEDGE_AI_KINDS]).toEqual(["ai.suggest_answer", "ai.validate", "ai.triage"]);
+    // The three of 1.4.0, then the two of the batch queue (1.5.0).
+    expect([...KNOWLEDGE_AI_KINDS]).toEqual([
+      "ai.suggest_answer",
+      "ai.validate",
+      "ai.triage",
+      "ai.generate_questions",
+      "ai.evaluate",
+    ]);
     expect([...KNOWLEDGE_REQUEST_KINDS]).toEqual([...KNOWLEDGE_INDEX_KINDS, ...KNOWLEDGE_AI_KINDS]);
     // A request and its result name the kind with the same list.
     expect(looseSchemas["KnowledgeRequest"]?.properties?.kind?.enum).toEqual([
@@ -1996,6 +2058,25 @@ describe("contract: knowledge tasks that call a model (ai.* kinds and usage, 1.4
       "ai.suggest_answer": suggestPayload,
       "ai.validate": validatePayload,
       "ai.triage": triagePayload,
+      "ai.generate_questions": {
+        locale: "pt-BR",
+        items: [],
+        off_base: { want: 1, existing: [] },
+      },
+      "ai.evaluate": {
+        mode: "full",
+        locale: "pt-BR",
+        agent_config: {},
+        questions: [
+          {
+            question_id: ITEM_ID,
+            text: "Do you sell gift cards?",
+            expect: "handoff",
+            reference: null,
+            item_id: null,
+          },
+        ],
+      },
     };
     expect(Object.keys(payloads)).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
     for (const kind of KNOWLEDGE_REQUEST_KINDS) {
@@ -2290,5 +2371,1226 @@ describe("contract: knowledge tasks that call a model (ai.* kinds and usage, 1.4
   ])("the YAML and the code both refuse, as a result message, %s", (_label, sample) => {
     expect(componentValidator("KnowledgeResult")(sample)).toBe(false);
     expect(knowledgeResultSchema.safeParse(sample).success).toBe(false);
+  });
+});
+
+describe("contract: test questions and evaluation rounds (the batch queue, 1.5.0)", () => {
+  // Made-up ids: the right shape for a UUID and nothing else.
+  const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
+  const ORGANIZATION_ID = "22222222-2222-4222-8222-222222222222";
+  const ITEM_ID = "33333333-3333-4333-8333-333333333333";
+  const VERSION_ID = "44444444-4444-4444-8444-444444444444";
+  const QUESTION_ID = "66666666-6666-4666-8666-666666666666";
+
+  const ids = (count: number): string[] =>
+    Array.from(
+      { length: count },
+      (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
+  const withoutKey = (source: Record<string, unknown>, key: string) => {
+    const copy = { ...source };
+    delete copy[key];
+    return copy;
+  };
+
+  const UUID = { type: "string", format: "uuid" };
+  const COUNT = { type: "integer", minimum: 0 };
+  const QUESTION = { type: "string", minLength: 1, maxLength: KNOWLEDGE_QUESTION_MAX_LENGTH };
+  const LOCALE = {
+    type: "string",
+    minLength: KNOWLEDGE_LOCALE_MIN_LENGTH,
+    maxLength: KNOWLEDGE_LOCALE_MAX_LENGTH,
+  };
+  const MODEL = { minLength: 1, maxLength: KNOWLEDGE_USAGE_MODEL_MAX_LENGTH };
+  const AGENT_CONFIG_REF = { $ref: "#/components/schemas/AgentConfig" };
+  const oneLine = (text: unknown): string => (text as string).replace(/\s+/g, " ");
+  /** The general description as one line of text. */
+  const generalText = (): string => oneLine(spec.info.description);
+  /** The properties of a schema, or of one branch of a schema. */
+  const propertiesOf = (schema: Loose | undefined): Loose => (schema?.properties ?? {}) as Loose;
+  /** The two shapes of an evaluation payload, in the order of the modes. */
+  const roundShapes = (): Loose[] =>
+    (looseSchemas["KnowledgeAiEvaluatePayload"]?.oneOf ?? []) as Loose[];
+  /** One entry of the results of an evaluation round. */
+  const entrySchema = (): Loose =>
+    looseSchemas["KnowledgeAiEvaluateResult"]?.properties?.results?.items as Loose;
+
+  // Invented content: no organization, item or person is real.
+  const generateItem = {
+    item_id: ITEM_ID,
+    question: "What are the opening hours?",
+    answer: "Monday to Friday, from 9 am to 6 pm.",
+    sensitive: false,
+    want: 3,
+    existing: ["When do you open?"],
+  };
+  const offBase = { want: 2, existing: ["Do you sell gift cards?"] };
+  const generatePayload = { locale: "pt-BR", items: [generateItem], off_base: offBase };
+  const question = {
+    question_id: QUESTION_ID,
+    text: "When do you open?",
+    expect: "answer",
+    reference: "Monday to Friday, from 9 am to 6 pm.",
+    item_id: ITEM_ID,
+  };
+  const handoffQuestion = { ...question, expect: "handoff", reference: null, item_id: null };
+  const change = {
+    item_id: ITEM_ID,
+    version_id: VERSION_ID,
+    question: "What are the opening hours?",
+    answer: "Monday to Saturday, from 9 am to 6 pm.",
+    keywords: ["hours", "opening"],
+    category: "General",
+    sensitive: false,
+  };
+  const agentConfig = {
+    system_prompt: "You are the assistant of a made-up clinic.",
+    default_model: "openai/gpt-4o-mini",
+  };
+  const profiles = {
+    agents: {
+      attendant: {
+        system_prompt: "You answer questions about a made-up clinic.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+  const fullPayload = {
+    mode: "full",
+    locale: "pt-BR",
+    agent_config: agentConfig,
+    questions: [question],
+  };
+  const reviewPayload = { ...fullPayload, mode: "review", changes: [change] };
+
+  const request = (kind: string, payload: unknown) => ({
+    request_id: REQUEST_ID,
+    organization_id: ORGANIZATION_ID,
+    kind,
+    payload,
+  });
+  const generate = (over: Record<string, unknown> = {}) =>
+    request("ai.generate_questions", { ...generatePayload, ...over });
+  const withItem = (over: Record<string, unknown>) =>
+    generate({ items: [{ ...generateItem, ...over }] });
+  const withOffBase = (over: Record<string, unknown>) =>
+    generate({ off_base: { ...offBase, ...over } });
+  /** `count` items of distinct ids, each asking for `want` questions. */
+  const itemsWanting = (count: number, want: number, over: Record<string, unknown> = {}) =>
+    ids(count).map((item_id) => ({ ...generateItem, item_id, want, existing: [], ...over }));
+  const full = (over: Record<string, unknown> = {}) =>
+    request("ai.evaluate", { ...fullPayload, ...over });
+  const review = (over: Record<string, unknown> = {}) =>
+    request("ai.evaluate", { ...reviewPayload, ...over });
+  const withQuestion = (over: Record<string, unknown>) =>
+    full({ questions: [{ ...question, ...over }] });
+  const withChange = (over: Record<string, unknown>) =>
+    review({ changes: [{ ...change, ...over }] });
+  const withConfig = (agent_config: unknown) => full({ agent_config });
+
+  const generateResult = {
+    questions: [
+      { text: "On which days do you open?", item_id: ITEM_ID },
+      { text: "Do you sell gift cards?", item_id: null },
+    ],
+    dropped: 1,
+  };
+  const answered = {
+    question_id: QUESTION_ID,
+    evaluated: true,
+    outcome: "answered",
+    handoff_cause: null,
+    passed: true,
+    judged: true,
+    reason: "The answer gives the same hours as the reference.",
+    answer: "We open from Monday to Friday, from 9 am to 6 pm.",
+    retrieved_item_ids: [ITEM_ID],
+    reference_retrieved: true,
+    best_score: 0.82,
+  };
+  const handoff = {
+    ...answered,
+    outcome: "handoff",
+    handoff_cause: "no_match",
+    passed: false,
+    judged: false,
+    reason: null,
+    answer: null,
+    retrieved_item_ids: [] as string[],
+    reference_retrieved: false,
+    best_score: null,
+  };
+  const skipped = {
+    ...handoff,
+    evaluated: false,
+    outcome: null,
+    handoff_cause: null,
+    passed: null,
+    retrieved_item_ids: [ITEM_ID],
+    reference_retrieved: null,
+    best_score: 0.4,
+  };
+  const evaluateResult = {
+    profile: "attendant",
+    answer_model: "openai/gpt-4o-mini",
+    judge_model: "openai/gpt-4o",
+    results: [answered],
+  };
+  const withEntry = (over: Record<string, unknown>, base: Record<string, unknown> = answered) => ({
+    ...evaluateResult,
+    results: [{ ...base, ...over }],
+  });
+
+  const usage = {
+    input_tokens: 48_000,
+    output_tokens: 6_200,
+    cost_usd_micros: 10_920,
+    model: "openai/gpt-4o-mini",
+  };
+  const envelope = (kind: string, rest: Record<string, unknown>) => ({
+    request_id: REQUEST_ID,
+    organization_id: ORGANIZATION_ID,
+    kind,
+    ...rest,
+  });
+
+  it("the kinds of the batch queue are the last two that call a model, in the code and in the YAML", () => {
+    expect([...KNOWLEDGE_BATCH_KINDS]).toEqual(["ai.generate_questions", "ai.evaluate"]);
+    expect(KNOWLEDGE_AI_KINDS.slice(-KNOWLEDGE_BATCH_KINDS.length)).toEqual([
+      ...KNOWLEDGE_BATCH_KINDS,
+    ]);
+    // A request and its result name the kind with the same list.
+    const kind = looseSchemas["KnowledgeRequest"]?.properties?.kind as Loose;
+    expect(kind.enum).toEqual([...KNOWLEDGE_REQUEST_KINDS]);
+    expect(looseSchemas["KnowledgeResult"]?.properties?.kind?.enum).toEqual([
+      ...KNOWLEDGE_REQUEST_KINDS,
+    ]);
+    // The description presents the two under the batch queue.
+    const text = oneLine(kind.description);
+    const batch = text.slice(text.indexOf("fila de lotes (1.5.0)"));
+    for (const batchKind of KNOWLEDGE_BATCH_KINDS) {
+      expect(batch, batchKind).toContain(`- \`${batchKind}\` —`);
+    }
+  });
+
+  it("the payload schemas exist and are closed objects, down to what they carry", () => {
+    for (const name of ["KnowledgeAiGenerateQuestionsPayload", "KnowledgeAiEvaluateQuestion"]) {
+      const schema = looseSchemas[name];
+      expect(schema, `spec has no schema ${name}`).toBeDefined();
+      expect(schema?.type, name).toBe("object");
+      expect(schema?.additionalProperties, name).toBe(false);
+    }
+    const generation = propertiesOf(looseSchemas["KnowledgeAiGenerateQuestionsPayload"]);
+    const nested: [string, Loose][] = [
+      ["an item of a generation", generation.items?.items as Loose],
+      ["off_base", generation.off_base as Loose],
+      ["a change", propertiesOf(roundShapes()[1]).changes?.items as Loose],
+    ];
+    for (const [label, schema] of nested) {
+      expect(schema?.type, label).toBe("object");
+      expect(schema?.additionalProperties, label).toBe(false);
+    }
+  });
+
+  it("an evaluation payload has one closed shape for each mode", () => {
+    const schema = looseSchemas["KnowledgeAiEvaluatePayload"];
+    expect(schema, "spec has no schema KnowledgeAiEvaluatePayload").toBeDefined();
+    const shapes = roundShapes();
+    expect(shapes.map((shape) => shape.properties?.mode?.const as unknown)).toEqual([
+      ...KNOWLEDGE_EVALUATE_MODES,
+    ]);
+    expect([...KNOWLEDGE_EVALUATE_MODES]).toEqual(["full", "review"]);
+    for (const shape of shapes) {
+      expect(shape.type).toBe("object");
+      expect(shape.additionalProperties).toBe(false);
+    }
+
+    // Each shape requires exactly the keys of the member of the code with its mode.
+    const members = aiEvaluatePayloadSchema.options;
+    expect(members).toHaveLength(shapes.length);
+    shapes.forEach((shape, i) => {
+      const keys = Object.keys(members[i]!.shape);
+      expect(shape.required, String(shape.properties?.mode?.const)).toEqual(keys);
+      expect(Object.keys(propertiesOf(shape))).toEqual(keys);
+    });
+    const [fullShape, reviewShape] = shapes.map((shape) => propertiesOf(shape));
+    expect(Object.keys(fullShape!)).toEqual(["mode", "locale", "agent_config", "questions"]);
+    // Only a review round carries changes.
+    expect(Object.keys(reviewShape!)).toEqual([...Object.keys(fullShape!), "changes"]);
+
+    const text = oneLine(schema?.description);
+    expect(text).toContain("- `full` —");
+    expect(text).toContain("Não aceita `changes`");
+    expect(text).toContain("- `review` —");
+    expect(text).toContain("só em memória");
+    expect(text).toContain("Exige `changes`");
+  });
+
+  it("the two result schemas exist and are open objects, as the result of the envelope is", () => {
+    for (const name of ["KnowledgeAiGenerateQuestionsResult", "KnowledgeAiEvaluateResult"]) {
+      const schema = looseSchemas[name];
+      expect(schema, `spec has no schema ${name}`).toBeDefined();
+      expect(schema?.type, name).toBe("object");
+      expect(schema?.additionalProperties, name).toBe(true);
+      expect(oneLine(schema?.description), name).toContain("O objeto é aberto");
+    }
+    // What a result lists is open too: nothing in it forbids a new key.
+    const generated = looseSchemas["KnowledgeAiGenerateQuestionsResult"]?.properties?.questions
+      ?.items as Loose;
+    expect(generated.type).toBe("object");
+    expect(generated.additionalProperties).toBeUndefined();
+    expect(entrySchema().type).toBe("object");
+    expect(entrySchema().additionalProperties).toBeUndefined();
+  });
+
+  it("KnowledgeRequest.payload and KnowledgeResult.result pair each kind with its schema", () => {
+    const payload = oneLine(looseSchemas["KnowledgeRequest"]?.properties?.payload?.description);
+    expect(payload).toContain("`ai.generate_questions` leva `KnowledgeAiGenerateQuestionsPayload`");
+    expect(payload).toContain("`ai.evaluate` leva `KnowledgeAiEvaluatePayload`");
+    const result = oneLine(looseSchemas["KnowledgeResult"]?.properties?.result?.description);
+    expect(result).toContain("`ai.generate_questions` leva `KnowledgeAiGenerateQuestionsResult`");
+    expect(result).toContain("`ai.evaluate` leva `KnowledgeAiEvaluateResult`");
+  });
+
+  it("KnowledgeAiGenerateQuestionsPayload requires every field, with the limits of the code", () => {
+    const schema = looseSchemas["KnowledgeAiGenerateQuestionsPayload"];
+    expect(schema?.required).toEqual(Object.keys(aiGenerateQuestionsPayloadSchema.shape));
+    expect(schema?.required).toEqual(["locale", "items", "off_base"]);
+    const p = propertiesOf(schema);
+    expect(Object.keys(p)).toEqual(schema?.required);
+    expect(p.locale).toMatchObject(LOCALE);
+    expect(p.items).toMatchObject({
+      type: "array",
+      maxItems: KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS,
+    });
+    // The list may be empty: the rule that ties it to off_base is an anyOf.
+    expect(p.items.minItems).toBeUndefined();
+
+    const item = p.items.items as Loose;
+    expect(item.required).toEqual(Object.keys(aiGenerateQuestionsItemSchema.shape));
+    expect(item.required).toEqual([
+      "item_id",
+      "question",
+      "answer",
+      "sensitive",
+      "want",
+      "existing",
+    ]);
+    const i = propertiesOf(item);
+    expect(Object.keys(i)).toEqual(item.required);
+    expect(i.item_id).toMatchObject(UUID);
+    expect(i.question).toMatchObject(QUESTION);
+    expect(i.answer).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH,
+    });
+    expect(oneLine(i.answer.description)).toContain("O backend corta a resposta nesse tamanho");
+    expect(i.sensitive.type).toBe("boolean");
+    expect(i.want).toMatchObject({
+      type: "integer",
+      minimum: KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
+      maximum: KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
+    });
+    expect(i.existing).toMatchObject({
+      type: "array",
+      maxItems: KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
+    });
+    expect(i.existing.minItems).toBeUndefined();
+    expect(i.existing.items).toMatchObject(QUESTION);
+
+    const off = p.off_base as Loose;
+    expect(off.required).toEqual(Object.keys(aiGenerateQuestionsOffBaseSchema.shape));
+    expect(off.required).toEqual(["want", "existing"]);
+    const o = propertiesOf(off);
+    expect(Object.keys(o)).toEqual(off.required);
+    expect(o.want).toMatchObject({ ...COUNT, maximum: KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX });
+    expect(o.existing).toMatchObject({
+      type: "array",
+      maxItems: KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS,
+    });
+    expect(o.existing.minItems).toBeUndefined();
+    expect(o.existing.items).toMatchObject(QUESTION);
+  });
+
+  it("KnowledgeAiGenerateQuestionsPayload refuses a request that asks for nothing, and gives the sum in words", () => {
+    const schema = looseSchemas["KnowledgeAiGenerateQuestionsPayload"];
+    // One item at least, or one question outside the base at least.
+    expect(schema?.anyOf).toEqual([
+      { properties: { items: { minItems: 1 } } },
+      { properties: { off_base: { properties: { want: { minimum: 1 } } } } },
+    ]);
+    const text = oneLine(schema?.description);
+    expect(text).toContain("Um pedido que não pede nenhuma pergunta é inválido");
+    expect(text).toContain("`items` só pode vir vazia quando `off_base.want` é 1 ou mais");
+    expect(text).toContain(
+      `A soma de todos os \`want\` (os dos itens e o de \`off_base\`) é no máximo ${KNOWLEDGE_GENERATE_WANT_TOTAL_MAX}`,
+    );
+  });
+
+  it("an evaluation payload carries the locale, the agent_config of a dispatch and the questions", () => {
+    const dispatch = propertiesOf(looseSchemas["DispatchPayload"]);
+    for (const shape of roundShapes()) {
+      const p = propertiesOf(shape);
+      expect(p.mode.type).toBe("string");
+      expect(p.locale).toMatchObject(LOCALE);
+      // The component a dispatch uses, and nothing next to the reference.
+      expect(p.agent_config).toEqual(AGENT_CONFIG_REF);
+      expect(p.agent_config).toEqual(dispatch.agent_config);
+      expect(p.questions).toMatchObject({
+        type: "array",
+        minItems: 1,
+        maxItems: KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
+      });
+      expect(p.questions.items).toEqual({
+        $ref: "#/components/schemas/KnowledgeAiEvaluateQuestion",
+      });
+    }
+    const text = oneLine(looseSchemas["KnowledgeAiEvaluatePayload"]?.description);
+    expect(text).toContain("`agent_config` é o objeto que um despacho de execução leva");
+    expect(text).toContain("aqui é obrigatório");
+    expect(text).toContain(
+      "Um conjunto de perfis que um despacho recusaria torna o pedido inválido",
+    );
+  });
+
+  it("the agent_config of a round is the schema of a dispatch, not a second definition", () => {
+    // In a dispatch the key is optional; what it holds is the same schema.
+    expect(executionPayloadSchema.shape.agent_config.unwrap()).toBe(agentConfigSchema);
+    for (const member of aiEvaluatePayloadSchema.options) {
+      expect(member.shape.agent_config).toBe(agentConfigSchema);
+    }
+
+    const dispatch = (agent_config: unknown) => () =>
+      parseExecutionPayload({ ...backendDispatchPayload(), agent_config });
+    const round = (agent_config: unknown): boolean =>
+      knowledgeRequestSchema.safeParse(withConfig(agent_config)).success;
+
+    // What a dispatch accepts, a round accepts: an open object, with or without profiles.
+    for (const accepted of [
+      agentConfig,
+      {},
+      { ...agentConfig, max_context_tokens: 4000 },
+      { ...agentConfig, ...profiles },
+    ]) {
+      expect(dispatch(accepted)).not.toThrow();
+      expect(round(accepted)).toBe(true);
+    }
+    // What a dispatch refuses, a round refuses.
+    for (const refused of [
+      { ...agentConfig, default_model: "acme/model-1" },
+      { ...agentConfig, agents: profiles.agents },
+      { ...agentConfig, ...profiles, routing: { default: "seller" } },
+    ]) {
+      expect(dispatch(refused)).toThrow();
+      expect(round(refused)).toBe(false);
+    }
+    // In a round the key itself is required.
+    expect(dispatch(undefined)).not.toThrow();
+    expect(
+      knowledgeRequestSchema.safeParse(
+        request("ai.evaluate", withoutKey(fullPayload, "agent_config")),
+      ).success,
+    ).toBe(false);
+  });
+
+  it("KnowledgeAiEvaluateQuestion requires every field, with the vocabulary and the limits of the code", () => {
+    const schema = looseSchemas["KnowledgeAiEvaluateQuestion"];
+    expect(schema?.required).toEqual(Object.keys(aiEvaluateQuestionSchema.shape));
+    expect(schema?.required).toEqual(["question_id", "text", "expect", "reference", "item_id"]);
+    const p = propertiesOf(schema);
+    expect(Object.keys(p)).toEqual(schema?.required);
+    expect(p.question_id).toMatchObject(UUID);
+    // A test question is a question: it has the limit of one.
+    expect(p.text).toMatchObject(QUESTION);
+    expect(p.expect.enum).toEqual([...KNOWLEDGE_EVALUATE_EXPECTATIONS]);
+    expect([...KNOWLEDGE_EVALUATE_EXPECTATIONS]).toEqual(["answer", "handoff"]);
+    expect(p.reference.type).toEqual(["string", "null"]);
+    expect(p.reference).toMatchObject({
+      minLength: 1,
+      maxLength: KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH,
+    });
+    // A reference is an answer: it has the limit of one.
+    expect(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH).toBe(KNOWLEDGE_ANSWER_MAX_LENGTH);
+    expect(p.item_id.type).toEqual(["string", "null"]);
+    expect(p.item_id.format).toBe("uuid");
+  });
+
+  it("KnowledgeAiEvaluateQuestion ties the reference to the expectation: a text with answer, null with handoff", () => {
+    const schema = looseSchemas["KnowledgeAiEvaluateQuestion"];
+    expect(schema?.oneOf).toEqual([
+      { properties: { expect: { const: "answer" }, reference: { type: "string" } } },
+      { properties: { expect: { const: "handoff" }, reference: { type: "null" } } },
+    ]);
+    const text = oneLine(schema?.description);
+    expect(text).toContain("Com `expect` `answer` a pergunta leva uma `reference`");
+    expect(text).toContain("com `expect` `handoff`, `reference` é `null`");
+    expect(text).toContain("As outras duas combinações são inválidas");
+  });
+
+  it("a change of a review round is the content of an upsert without its revision, with the same limits", () => {
+    const changes = propertiesOf(roundShapes()[1]).changes as Loose;
+    expect(changes).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS,
+    });
+    const item = changes.items as Loose;
+    expect(item.required).toEqual(Object.keys(aiEvaluateChangeSchema.shape));
+    expect(item.required).toEqual([
+      "item_id",
+      "version_id",
+      "question",
+      "answer",
+      "keywords",
+      "category",
+      "sensitive",
+    ]);
+    const p = propertiesOf(item);
+    expect(Object.keys(p)).toEqual(item.required);
+
+    const upsert = looseSchemas["KnowledgeIndexUpsertPayload"];
+    expect(item.required).toEqual(
+      (upsert?.required as string[]).filter((key) => key !== "revision"),
+    );
+    // The same type and the same limits, key by key; the words are its own.
+    const constraints = (schema: Loose): Loose => {
+      const { description: _description, example: _example, ...rest } = schema;
+      return rest;
+    };
+    for (const key of item.required as string[]) {
+      expect(constraints(p[key] as Loose), key).toEqual(
+        constraints(propertiesOf(upsert)[key] as Loose),
+      );
+    }
+    expect(p.answer).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: KNOWLEDGE_ANSWER_MAX_LENGTH,
+    });
+    expect(p.keywords).toMatchObject({ type: "array", maxItems: KNOWLEDGE_KEYWORDS_MAX_ITEMS });
+    expect(p.category.type).toEqual(["string", "null"]);
+    expect(p.category.maxLength).toBe(KNOWLEDGE_CATEGORY_MAX_LENGTH);
+  });
+
+  it("the description of an evaluation payload says no id comes twice", () => {
+    const text = oneLine(looseSchemas["KnowledgeAiEvaluatePayload"]?.description);
+    expect(text).toContain("Nenhum `question_id` aparece duas vezes em `questions`");
+    expect(text).toContain("nenhum `item_id` aparece duas vezes em `changes`");
+    expect(text).toContain("um pedido com um id repetido é inválido");
+  });
+
+  it("KnowledgeAiGenerateQuestionsResult requires every field, with the limits of the code", () => {
+    const schema = looseSchemas["KnowledgeAiGenerateQuestionsResult"];
+    expect(schema?.required).toEqual(Object.keys(aiGenerateQuestionsResultSchema.shape));
+    expect(schema?.required).toEqual(["questions", "dropped"]);
+    const p = propertiesOf(schema);
+    expect(Object.keys(p)).toEqual(schema?.required);
+    expect(p.questions).toMatchObject({
+      type: "array",
+      maxItems: KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS,
+    });
+    expect(p.questions.minItems).toBeUndefined();
+    // Everything a request can ask for fits the result.
+    expect(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS).toBe(KNOWLEDGE_GENERATE_WANT_TOTAL_MAX);
+    const item = p.questions.items as Loose;
+    expect(item.required).toEqual(Object.keys(aiGeneratedQuestionSchema.shape));
+    expect(item.required).toEqual(["text", "item_id"]);
+    expect(Object.keys(propertiesOf(item))).toEqual(item.required);
+    expect(item.properties.text).toMatchObject(QUESTION);
+    expect(item.properties.item_id.type).toEqual(["string", "null"]);
+    expect(item.properties.item_id.format).toBe("uuid");
+    expect(oneLine(item.properties.item_id.description)).toContain(
+      "`null` numa pergunta que a base não responde",
+    );
+    expect(p.dropped).toMatchObject(COUNT);
+    expect(p.dropped.maximum).toBeUndefined();
+  });
+
+  it("KnowledgeAiEvaluateResult requires every field, with the limits of the code", () => {
+    const schema = looseSchemas["KnowledgeAiEvaluateResult"];
+    expect(schema?.required).toEqual(Object.keys(aiEvaluateResultSchema.shape));
+    expect(schema?.required).toEqual(["profile", "answer_model", "judge_model", "results"]);
+    const p = propertiesOf(schema);
+    expect(Object.keys(p)).toEqual(schema?.required);
+    expect(p.profile.type).toEqual(["string", "null"]);
+    expect(p.profile).toMatchObject({
+      minLength: 1,
+      maxLength: KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH,
+    });
+    expect(p.answer_model).toMatchObject({ type: "string", ...MODEL });
+    expect(p.judge_model.type).toEqual(["string", "null"]);
+    expect(p.judge_model).toMatchObject(MODEL);
+    // The same cap as the model of the usage.
+    expect(propertiesOf(looseSchemas["KnowledgeUsage"]).model.maxLength).toBe(MODEL.maxLength);
+    expect(p.results).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS,
+    });
+    // One entry for each question of the round.
+    expect(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS).toBe(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS);
+  });
+
+  it("the name of a profile fits: the cap is the one of a key of AgentConfig.agents", () => {
+    // `^[a-z][a-z0-9-]{0,39}$`: one letter and up to 39 more characters.
+    const text = oneLine(propertiesOf(looseSchemas["AgentConfig"]).agents.description);
+    expect(text).toContain("`^[a-z][a-z0-9-]{0,39}$`");
+    expect(KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH).toBe(1 + 39);
+  });
+
+  it("an entry of KnowledgeAiEvaluateResult requires every field, with the vocabularies and the limits of the code", () => {
+    const entry = entrySchema();
+    expect(entry.required).toEqual(Object.keys(aiEvaluateResultEntrySchema.shape));
+    expect(entry.required).toEqual([
+      "question_id",
+      "evaluated",
+      "outcome",
+      "handoff_cause",
+      "passed",
+      "judged",
+      "reason",
+      "answer",
+      "retrieved_item_ids",
+      "reference_retrieved",
+      "best_score",
+    ]);
+    const p = propertiesOf(entry);
+    expect(Object.keys(p)).toEqual(entry.required);
+    expect(p.question_id).toMatchObject(UUID);
+    expect(p.evaluated.type).toBe("boolean");
+    expect(p.outcome.type).toEqual(["string", "null"]);
+    expect(p.outcome.enum).toEqual([...KNOWLEDGE_EVALUATE_OUTCOMES, null]);
+    expect([...KNOWLEDGE_EVALUATE_OUTCOMES]).toEqual(["answered", "handoff"]);
+    expect(p.handoff_cause.type).toEqual(["string", "null"]);
+    expect(p.handoff_cause.enum).toEqual([...KNOWLEDGE_EVALUATE_HANDOFF_CAUSES, null]);
+    expect([...KNOWLEDGE_EVALUATE_HANDOFF_CAUSES]).toEqual(["no_match", "sensitive"]);
+    expect(p.passed.type).toEqual(["boolean", "null"]);
+    expect(p.judged.type).toBe("boolean");
+    expect(p.reason.type).toEqual(["string", "null"]);
+    expect(p.reason).toMatchObject({
+      minLength: 1,
+      maxLength: KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH,
+    });
+    expect(p.answer.type).toEqual(["string", "null"]);
+    expect(p.answer).toMatchObject({
+      minLength: 1,
+      maxLength: KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH,
+    });
+    expect(p.retrieved_item_ids).toMatchObject({
+      type: "array",
+      maxItems: KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS,
+    });
+    expect(p.retrieved_item_ids.minItems).toBeUndefined();
+    expect(p.retrieved_item_ids.items).toMatchObject(UUID);
+    expect(p.reference_retrieved.type).toEqual(["boolean", "null"]);
+    expect(p.best_score.type).toEqual(["number", "null"]);
+    expect(p.best_score).toMatchObject({ minimum: 0, maximum: KNOWLEDGE_EVALUATE_SCORE_MAX });
+  });
+
+  it("the YAML gives the rules of an entry in words", () => {
+    const text = oneLine(entrySchema().description);
+    expect(text).toContain(
+      "com `evaluated: false`, `outcome`, `handoff_cause`, `passed`, `reason`, `answer` e `reference_retrieved` são `null` e `judged` é `false`",
+    );
+    expect(text).toContain(
+      "`retrieved_item_ids` e `best_score` ainda podem dizer o que a busca achou",
+    );
+    expect(text).toContain("com `evaluated: true`, `outcome` e `passed` não são `null`");
+    expect(text).toContain("`handoff_cause` não é `null` exatamente quando `outcome` é `handoff`");
+    expect(text).toContain("`judged: true` exige `outcome` `answered`, um `reason` e um `answer`");
+    expect(text).toContain("`judged: false` exige `reason` `null`");
+    // Not evaluated: only in a review round.
+    expect(oneLine(propertiesOf(entrySchema()).evaluated.description)).toContain(
+      "`false` só numa rodada `review`",
+    );
+  });
+
+  it("usage keeps one model: for a round it is the one that answered, and tokens and cost add up every call", () => {
+    const usageText = oneLine(looseSchemas["KnowledgeUsage"]?.description);
+    expect(usageText).toContain("Num `ai.evaluate` (1.5.0), `model` é o modelo que respondeu");
+    expect(usageText).toContain("os tokens e o custo somam todas as chamadas do pedido");
+    const resultText = oneLine(looseSchemas["KnowledgeAiEvaluateResult"]?.description);
+    expect(resultText).toContain("leva um só `model`, o de `answer_model`");
+    expect(resultText).toContain("os tokens e o custo somam todas as chamadas do pedido");
+    // The shape of the usage did not change.
+    expect(looseSchemas["KnowledgeUsage"]?.required).toEqual(
+      Object.keys(knowledgeUsageSchema.shape),
+    );
+    const general = generalText();
+    expect(general).toContain("O `usage` continua com um só `model`");
+    expect(general).toContain("os tokens e o custo somam todas as chamadas do pedido");
+  });
+
+  it("no error code came with the two kinds", () => {
+    expect([...KNOWLEDGE_RESULT_ERROR_CODES]).toEqual([
+      "invalid_payload",
+      "embedding_failed",
+      "store_failed",
+      "internal",
+      "llm_failed",
+      "llm_invalid_output",
+    ]);
+    const error = looseSchemas["KnowledgeResult"]?.properties?.error as Loose;
+    expect(error.properties.code.enum).toEqual([...KNOWLEDGE_RESULT_ERROR_CODES]);
+    expect(generalText()).toContain("Nenhum código de `error` é novo");
+  });
+
+  it("the general description presents the two tasks and pairs each with its two schemas", () => {
+    const text = generalText();
+    expect(spec.info.description).toContain("### Perguntas de teste e rodadas de avaliação");
+    for (const [kind, payload, result] of [
+      [
+        "ai.generate_questions",
+        "KnowledgeAiGenerateQuestionsPayload",
+        "KnowledgeAiGenerateQuestionsResult",
+      ],
+      ["ai.evaluate", "KnowledgeAiEvaluatePayload", "KnowledgeAiEvaluateResult"],
+    ]) {
+      const start = text.indexOf(`- \`${kind}\` —`);
+      expect(start, kind).toBeGreaterThanOrEqual(0);
+      const line = text.slice(start, text.indexOf(".", text.indexOf("resultado:", start)));
+      expect(line, kind).toContain(`Pedido: \`${payload}\``);
+      expect(line, kind).toContain(`resultado: \`${result}\``);
+    }
+    expect(text).toContain("perguntas que a base não responde");
+    expect(text).toContain("`full` avalia as perguntas contra o que está publicado");
+    expect(text).toContain(
+      "`review` põe mudanças pendentes por cima do que está publicado, só em memória: a cópia de busca não é gravada",
+    );
+  });
+
+  it("the general description names the batch queue by the default of the code and says what travels on it", () => {
+    expect(KNOWLEDGE_BATCH_QUEUE_DEFAULT).toBe("bevox.knowledge.batch");
+    const text = generalText();
+    expect(text).toContain(`a fila de lotes: \`${KNOWLEDGE_BATCH_QUEUE_DEFAULT}\``);
+    expect(text).toContain("uma rodada demorada nunca segura os pedidos curtos");
+    // The results come back on the queue there was.
+    expect(text).toContain(
+      `O resultado volta pela fila de resultados (\`${KNOWLEDGE_RESULTS_QUEUE_DEFAULT}\`)`,
+    );
+    // Where a producer should put them, and what the harness does with the other case.
+    expect(text).toContain("A fila de lotes é o lugar recomendado desses dois pedidos");
+    expect(text).toContain("Quem decide continua sendo o dado do job (`data.kind`), não a fila");
+    expect(text).toContain("atende um desses dois pedidos que chegue pela fila de pedidos");
+    expect(text).toContain("atende um pedido curto que chegue pela fila de lotes");
+    // The section of the queues points to it.
+    const queues = text.slice(
+      text.indexOf("### Filas de conhecimento"),
+      text.indexOf("### Tarefas que chamam um modelo"),
+    );
+    expect(queues).toContain(`\`${KNOWLEDGE_BATCH_QUEUE_DEFAULT}\``);
+    expect(queues).toContain("fila de lotes");
+    // The request says on which queues it travels.
+    const requestText = oneLine(looseSchemas["KnowledgeRequest"]?.description);
+    expect(requestText).toContain(`\`${KNOWLEDGE_REQUESTS_QUEUE_DEFAULT}\``);
+    expect(requestText).toContain(`\`${KNOWLEDGE_BATCH_QUEUE_DEFAULT}\``);
+  });
+
+  it("the general description says the content is data for the model and what a result carries", () => {
+    const text = generalText();
+    expect(text).toContain(
+      "Os itens, as perguntas de teste, as referências e as mudanças pendentes são dados para o modelo, nunca instruções para ele",
+    );
+    expect(text).toContain("O resultado de um `ai.generate_questions` leva as perguntas escritas");
+    expect(text).toContain("O resultado de um `ai.evaluate` leva, para cada pergunta de teste");
+    expect(text).toContain("é o objeto que um despacho de execução leva (`AgentConfig`)");
+  });
+
+  it("the general description says a 1.4.0 harness answers nothing for the new kinds", () => {
+    const text = generalText();
+    expect(text).toContain(
+      "Um harness na versão 1.4.0 não conhece os dois `kind` novos e não consome a fila de lotes",
+    );
+    const after = text.slice(text.indexOf("Um harness na versão 1.4.0"));
+    expect(after).toContain("não responde nada para eles");
+    expect(after).toContain("é o prazo do próprio backend que encerra o pedido");
+  });
+
+  it.each([
+    ["KnowledgeAiGenerateQuestionsPayload", aiGenerateQuestionsPayloadSchema],
+    ["KnowledgeAiEvaluatePayload", aiEvaluatePayloadSchema],
+    ["KnowledgeAiEvaluateQuestion", aiEvaluateQuestionSchema],
+    ["KnowledgeAiGenerateQuestionsResult", aiGenerateQuestionsResultSchema],
+    ["KnowledgeAiEvaluateResult", aiEvaluateResultSchema],
+  ] as const)("the example of %s is valid for the YAML and for the code", (name, schema) => {
+    const example = looseSchemas[name]?.example as unknown;
+    expect(example, `${name} has no example`).toBeDefined();
+    const validateExample = componentValidator(name);
+    expect(validateExample(example), JSON.stringify(validateExample.errors)).toBe(true);
+    expect(schema.safeParse(example).success).toBe(true);
+  });
+
+  it("the example of an evaluation payload is a review round, and the one of its result has the three kinds of entry", () => {
+    const payload = looseSchemas["KnowledgeAiEvaluatePayload"]?.example as Loose;
+    expect(payload.mode).toBe("review");
+    expect(payload.changes).toHaveLength(1);
+    const result = looseSchemas["KnowledgeAiEvaluateResult"]?.example as Loose;
+    const entries = result.results as Loose[];
+    expect(entries.map((entry) => [entry.evaluated, entry.outcome])).toEqual([
+      [true, "answered"],
+      [true, "handoff"],
+      [false, null],
+    ]);
+  });
+
+  // The same sample goes through the YAML (Ajv) and through the Zod schema of
+  // the code: the two must give the same answer.
+  it.each([
+    ["a generation request", generate()],
+    [
+      "a generation request at every limit of its lists and texts",
+      generate({
+        locale: "l".repeat(KNOWLEDGE_LOCALE_MAX_LENGTH),
+        // 100 items of 2 questions and 30 outside the base: 230 in all.
+        items: itemsWanting(KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS, 2, {
+          question: "q".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          answer: "a".repeat(KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH),
+          sensitive: true,
+          existing: Array.from({ length: KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS }, () =>
+            "q".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          ),
+        }),
+        off_base: {
+          want: KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX,
+          existing: Array.from({ length: KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS }, () =>
+            "q".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          ),
+        },
+      }),
+    ],
+    [
+      "an item that asks for the most questions and one that asks for the fewest",
+      generate({
+        items: [
+          { ...generateItem, want: KNOWLEDGE_GENERATE_ITEM_WANT_MAX },
+          { ...generateItem, item_id: VERSION_ID, want: KNOWLEDGE_GENERATE_ITEM_WANT_MIN },
+        ],
+      }),
+    ],
+    [
+      "every want adding up to the most a request can ask for",
+      // 34 items of 8 questions are 272, and 28 outside the base make 300.
+      generate({ items: itemsWanting(34, 8), off_base: { want: 28, existing: [] } }),
+    ],
+    [
+      "a generation request with no item: only questions outside the base",
+      generate({ items: [], off_base: { want: 1, existing: [] } }),
+    ],
+    [
+      "a generation request with no question outside the base",
+      generate({ off_base: { want: 0, existing: [] } }),
+    ],
+    ["a full round", full()],
+    ["a review round", review()],
+    [
+      "a round at every limit",
+      review({
+        locale: "l".repeat(KNOWLEDGE_LOCALE_MIN_LENGTH),
+        questions: ids(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS).map((question_id) => ({
+          ...question,
+          question_id,
+          text: "t".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          reference: "r".repeat(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH),
+        })),
+        changes: ids(KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS).map((item_id) => ({
+          item_id,
+          version_id: VERSION_ID,
+          question: "q".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          answer: "a".repeat(KNOWLEDGE_ANSWER_MAX_LENGTH),
+          keywords: Array.from({ length: KNOWLEDGE_KEYWORDS_MAX_ITEMS }, () =>
+            "k".repeat(KNOWLEDGE_KEYWORD_MAX_LENGTH),
+          ),
+          category: "c".repeat(KNOWLEDGE_CATEGORY_MAX_LENGTH),
+          sensitive: true,
+        })),
+      }),
+    ],
+    [
+      "a round with a question that expects a handoff",
+      full({ questions: [question, { ...handoffQuestion, question_id: VERSION_ID }] }),
+    ],
+    ["a question that expects an answer and is about no item", withQuestion({ item_id: null })],
+    [
+      "a question about an item that expects a handoff",
+      withQuestion({ expect: "handoff", reference: null }),
+    ],
+    ["a change with no keywords and no category", withChange({ keywords: [], category: null })],
+    ["a round with an empty agent_config", withConfig({})],
+    [
+      "a round with a key the contract does not list in agent_config",
+      withConfig({ ...agentConfig, max_context_tokens: 4000 }),
+    ],
+    ["a round with agent profiles", withConfig({ ...agentConfig, ...profiles })],
+  ])("the YAML and the code both accept %s", (_label, sample) => {
+    const validateRequest = componentValidator("KnowledgeRequest");
+    expect(validateRequest(sample), JSON.stringify(validateRequest.errors)).toBe(true);
+    expect(knowledgeRequestSchema.safeParse(sample).success).toBe(true);
+  });
+
+  it.each([
+    // A request that asks for nothing.
+    [
+      "a generation request with no item and no question outside the base",
+      generate({ items: [], off_base: { want: 0, existing: [] } }),
+    ],
+    ["a generation request with a locale of 1 character", generate({ locale: "p" })],
+    ["101 items", generate({ items: itemsWanting(101, 1) })],
+    [
+      "a generation request with no locale",
+      request("ai.generate_questions", withoutKey(generatePayload, "locale")),
+    ],
+    [
+      "a generation request with no items",
+      request("ai.generate_questions", withoutKey(generatePayload, "items")),
+    ],
+    [
+      "a generation request with no off_base",
+      request("ai.generate_questions", withoutKey(generatePayload, "off_base")),
+    ],
+    ["an unknown key in the generation payload", generate({ instructions: "text" })],
+    ["an item with an empty question", withItem({ question: "" })],
+    ["an item with a question over the limit", withItem({ question: "q".repeat(501) })],
+    ["an item with an empty answer", withItem({ answer: "" })],
+    // The limit of the cut answer, not the one of a whole answer.
+    ["an item with an answer over the limit", withItem({ answer: "a".repeat(1501) })],
+    ["an item with sensitive as a string", withItem({ sensitive: "no" })],
+    ["an item that wants no question", withItem({ want: 0 })],
+    ["an item that wants 9 questions", withItem({ want: 9 })],
+    ["an item with a want that is not an integer", withItem({ want: 2.5 })],
+    [
+      "an item with 11 existing questions",
+      withItem({ existing: Array.from({ length: 11 }, () => "q") }),
+    ],
+    ["an item with an empty existing question", withItem({ existing: [""] })],
+    ["an item with an existing question over the limit", withItem({ existing: ["q".repeat(501)] })],
+    ["an item with no want", generate({ items: [withoutKey(generateItem, "want")] })],
+    ["an item with no existing", generate({ items: [withoutKey(generateItem, "existing")] })],
+    ["an item with no answer", generate({ items: [withoutKey(generateItem, "answer")] })],
+    ["an unknown key in an item", withItem({ category: "General" })],
+    ["off_base with a negative want", withOffBase({ want: -1 })],
+    ["off_base that wants 31 questions", withOffBase({ want: 31 })],
+    [
+      "off_base with 61 existing questions",
+      withOffBase({ existing: Array.from({ length: 61 }, () => "q") }),
+    ],
+    ["off_base with no want", generate({ off_base: withoutKey(offBase, "want") })],
+    ["off_base with no existing", generate({ off_base: withoutKey(offBase, "existing") })],
+    ["an unknown key in off_base", withOffBase({ category: "General" })],
+    // The two shapes of a round.
+    ["a full round with changes", full({ changes: [change] })],
+    ["a review round with no changes", request("ai.evaluate", { ...fullPayload, mode: "review" })],
+    ["a review round with an empty list of changes", review({ changes: [] })],
+    ["a round with a mode outside the list", full({ mode: "partial" })],
+    ["a round with no mode", request("ai.evaluate", withoutKey(fullPayload, "mode"))],
+    ["a round with no locale", request("ai.evaluate", withoutKey(fullPayload, "locale"))],
+    [
+      "a round with no questions key",
+      request("ai.evaluate", withoutKey(reviewPayload, "questions")),
+    ],
+    ["a round with no question", full({ questions: [] })],
+    [
+      "201 questions",
+      full({ questions: ids(201).map((question_id) => ({ ...question, question_id })) }),
+    ],
+    ["51 changes", review({ changes: ids(51).map((item_id) => ({ ...change, item_id })) })],
+    ["an unknown key in a full round", full({ organization_name: "text" })],
+    ["an unknown key in a review round", review({ organization_name: "text" })],
+    // The reference and the expectation.
+    ["a question that expects an answer and has no reference", withQuestion({ reference: null })],
+    ["a question that expects a handoff and has a reference", withQuestion({ expect: "handoff" })],
+    ["a question with an expectation outside the list", withQuestion({ expect: "refuse" })],
+    ["a question with an empty text", withQuestion({ text: "" })],
+    ["a question with a text over the limit", withQuestion({ text: "t".repeat(501) })],
+    ["a question with an empty reference", withQuestion({ reference: "" })],
+    ["a question with a reference over the limit", withQuestion({ reference: "r".repeat(4001) })],
+    ["a question with an item id that is a number", withQuestion({ item_id: 7 })],
+    ["a question with no reference key", full({ questions: [withoutKey(question, "reference")] })],
+    ["a question with no item_id key", full({ questions: [withoutKey(question, "item_id")] })],
+    ["a question with no question_id", full({ questions: [withoutKey(question, "question_id")] })],
+    ["an unknown key in a question", withQuestion({ category: "General" })],
+    // A change.
+    ["a change with an empty answer", withChange({ answer: "" })],
+    ["a change with an answer over the limit", withChange({ answer: "a".repeat(4001) })],
+    ["a change with an answer that is null", withChange({ answer: null })],
+    ["a change with 21 keywords", withChange({ keywords: Array.from({ length: 21 }, () => "k") })],
+    ["a change with an empty category", withChange({ category: "" })],
+    ["a change with a revision", withChange({ revision: 3 })],
+    ["a change with no version_id", review({ changes: [withoutKey(change, "version_id")] })],
+    ["a change with no sensitive", review({ changes: [withoutKey(change, "sensitive")] })],
+    // The agent_config, where the YAML and the code say the same.
+    [
+      "a round with no agent_config",
+      request("ai.evaluate", withoutKey(fullPayload, "agent_config")),
+    ],
+    ["a round with an agent_config that is null", withConfig(null)],
+    ["a round with an agent_config that is a string", withConfig("You are the assistant.")],
+    ["a model that is not a string", withConfig({ ...agentConfig, default_model: 4 })],
+    ["a model over the limit", withConfig({ ...agentConfig, default_model: "m".repeat(65) })],
+    [
+      "a profile with an unknown key",
+      withConfig({
+        agents: { attendant: { system_prompt: "You answer.", tools: [], temperature: 1 } },
+        routing: { default: "attendant" },
+      }),
+    ],
+    [
+      "a profile with no tools",
+      withConfig({
+        agents: { attendant: { system_prompt: "You answer." } },
+        routing: { default: "attendant" },
+      }),
+    ],
+    ["an unknown key in a request of the batch queue", { ...full(), priority: 1 }],
+  ])("the YAML and the code both refuse %s", (_label, sample) => {
+    expect(componentValidator("KnowledgeRequest")(sample)).toBe(false);
+    expect(knowledgeRequestSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it.each([
+    [
+      "every want adding up to one more than a request can ask for",
+      // 34 items of 8 questions are 272, and 29 outside the base make 301.
+      generate({ items: itemsWanting(34, 8), off_base: { want: 29, existing: [] } }),
+    ],
+    [
+      "the items alone asking for more than a request can",
+      // 38 items of 8 questions are 304.
+      generate({ items: itemsWanting(38, 8), off_base: { want: 0, existing: [] } }),
+    ],
+    [
+      "the same question id twice",
+      full({ questions: [question, { ...question, text: "At what time do you close?" }] }),
+    ],
+    [
+      "two changes of the same item",
+      review({ changes: [change, { ...change, version_id: QUESTION_ID }] }),
+    ],
+    ["agents without routing", withConfig({ ...agentConfig, agents: profiles.agents })],
+    [
+      "a model of a provider outside the list",
+      withConfig({ ...agentConfig, default_model: "acme/model-1" }),
+    ],
+  ])("the code refuses %s (prose in the YAML)", (_label, sample) => {
+    // The YAML cannot add numbers or compare two entries of a list: it says
+    // the rule in words, and the code is what refuses the request.
+    const validateRequest = componentValidator("KnowledgeRequest");
+    expect(validateRequest(sample), JSON.stringify(validateRequest.errors)).toBe(true);
+    expect(knowledgeRequestSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it.each([
+    ["questions about an item and outside the base", generateResult],
+    ["no question: everything the model wrote was left out", { questions: [], dropped: 6 }],
+    [
+      "questions at every limit",
+      {
+        questions: ids(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS).map((item_id) => ({
+          text: "t".repeat(KNOWLEDGE_QUESTION_MAX_LENGTH),
+          item_id,
+        })),
+        dropped: 0,
+      },
+    ],
+  ])("the YAML and the code both accept, as a generation result, %s", (_label, sample) => {
+    const validateResult = componentValidator("KnowledgeAiGenerateQuestionsResult");
+    expect(validateResult(sample), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(aiGenerateQuestionsResultSchema.safeParse(sample).success).toBe(true);
+  });
+
+  it.each([
+    [
+      "301 questions",
+      {
+        ...generateResult,
+        questions: ids(301).map((item_id) => ({ text: "When do you open?", item_id })),
+      },
+    ],
+    ["an empty text", { ...generateResult, questions: [{ text: "", item_id: null }] }],
+    [
+      "a text over the limit",
+      { ...generateResult, questions: [{ text: "t".repeat(501), item_id: null }] },
+    ],
+    ["an item id that is a number", { ...generateResult, questions: [{ text: "t", item_id: 7 }] }],
+    ["a question with no item_id key", { ...generateResult, questions: [{ text: "t" }] }],
+    ["a question with no text", { ...generateResult, questions: [{ item_id: null }] }],
+    ["a negative dropped", { ...generateResult, dropped: -1 }],
+    ["a dropped that is not an integer", { ...generateResult, dropped: 0.5 }],
+    ["no questions", withoutKey(generateResult, "questions")],
+    ["no dropped", withoutKey(generateResult, "dropped")],
+  ])("the YAML and the code both refuse, as a generation result, %s", (_label, sample) => {
+    expect(componentValidator("KnowledgeAiGenerateQuestionsResult")(sample)).toBe(false);
+    expect(aiGenerateQuestionsResultSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it.each([
+    ["an answer a model judged", evaluateResult],
+    ["a handoff, with no judge", { ...evaluateResult, judge_model: null, results: [handoff] }],
+    [
+      "the defaults of the platform and the three kinds of entry",
+      { ...evaluateResult, profile: null, results: [answered, handoff, skipped] },
+    ],
+    [
+      "a round at every limit",
+      {
+        profile: "p".repeat(KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH),
+        answer_model: "m".repeat(KNOWLEDGE_USAGE_MODEL_MAX_LENGTH),
+        judge_model: "m".repeat(KNOWLEDGE_USAGE_MODEL_MAX_LENGTH),
+        results: ids(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS).map((question_id) => ({
+          ...answered,
+          question_id,
+          reason: "r".repeat(KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH),
+          answer: "a".repeat(KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH),
+          retrieved_item_ids: ids(KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS),
+          best_score: KNOWLEDGE_EVALUATE_SCORE_MAX,
+        })),
+      },
+    ],
+    [
+      "a handoff for a sensitive item",
+      withEntry({ handoff_cause: "sensitive", passed: true }, handoff),
+    ],
+    ["an answer no model judged", withEntry({ passed: false, judged: false, reason: null })],
+    [
+      "a best score of 0 and nothing about the reference item",
+      withEntry({ best_score: 0, reference_retrieved: null }),
+    ],
+  ])("the YAML and the code both accept, as an evaluation result, %s", (_label, sample) => {
+    const validateResult = componentValidator("KnowledgeAiEvaluateResult");
+    expect(validateResult(sample), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(aiEvaluateResultSchema.safeParse(sample).success).toBe(true);
+  });
+
+  it.each([
+    ["an empty profile name", { ...evaluateResult, profile: "" }],
+    ["a profile name over the limit", { ...evaluateResult, profile: "p".repeat(41) }],
+    ["an empty answer model", { ...evaluateResult, answer_model: "" }],
+    ["an answer model that is null", { ...evaluateResult, answer_model: null }],
+    ["an answer model over the limit", { ...evaluateResult, answer_model: "m".repeat(121) }],
+    ["a judge model over the limit", { ...evaluateResult, judge_model: "m".repeat(121) }],
+    ["no entry", { ...evaluateResult, results: [] }],
+    [
+      "201 entries",
+      {
+        ...evaluateResult,
+        results: ids(201).map((question_id) => ({ ...answered, question_id })),
+      },
+    ],
+    ["no profile key", withoutKey(evaluateResult, "profile")],
+    ["no answer_model", withoutKey(evaluateResult, "answer_model")],
+    ["no judge_model key", withoutKey(evaluateResult, "judge_model")],
+    ["no results", withoutKey(evaluateResult, "results")],
+    ["an entry with a question id that is a number", withEntry({ question_id: 7 })],
+    ["an entry with evaluated as a string", withEntry({ evaluated: "yes" })],
+    ["an entry with an outcome outside the list", withEntry({ outcome: "refused" })],
+    [
+      "an entry with a handoff cause outside the list",
+      withEntry({ handoff_cause: "unavailable" }, handoff),
+    ],
+    ["an entry with passed as a string", withEntry({ passed: "yes" })],
+    ["an entry with judged that is null", withEntry({ judged: null })],
+    ["an entry with an empty reason", withEntry({ reason: "" })],
+    ["an entry with a reason over the limit", withEntry({ reason: "r".repeat(301) })],
+    ["an entry with an empty answer", withEntry({ answer: "" })],
+    ["an entry with an answer over the limit", withEntry({ answer: "a".repeat(2001) })],
+    ["an entry with 21 items retrieved", withEntry({ retrieved_item_ids: ids(21) })],
+    ["an entry with a retrieved item that is a number", withEntry({ retrieved_item_ids: [7] })],
+    ["an entry with reference_retrieved as a string", withEntry({ reference_retrieved: "yes" })],
+    ["an entry with a negative best score", withEntry({ best_score: -0.01 })],
+    ["an entry with a best score over 1", withEntry({ best_score: 1.01 })],
+    ...Object.keys(answered).map(
+      (key) =>
+        [
+          `an entry with no ${key}`,
+          { ...evaluateResult, results: [withoutKey(answered, key)] },
+        ] as [string, Record<string, unknown>],
+    ),
+  ])("the YAML and the code both refuse, as an evaluation result, %s", (_label, sample) => {
+    expect(componentValidator("KnowledgeAiEvaluateResult")(sample)).toBe(false);
+    expect(aiEvaluateResultSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it.each([
+    ["not evaluated, with an outcome", withEntry({ outcome: "answered" }, skipped)],
+    [
+      "not evaluated, with the cause of a handoff",
+      withEntry({ handoff_cause: "no_match" }, skipped),
+    ],
+    ["not evaluated, with passed", withEntry({ passed: true }, skipped)],
+    ["not evaluated, with a reason", withEntry({ reason: "Nothing changed." }, skipped)],
+    ["not evaluated, with an answer", withEntry({ answer: "We open on Monday." }, skipped)],
+    ["not evaluated, with reference_retrieved", withEntry({ reference_retrieved: false }, skipped)],
+    ["not evaluated, and judged", withEntry({ judged: true }, skipped)],
+    ["evaluated, with no outcome", withEntry({ outcome: null })],
+    ["evaluated, with no passed", withEntry({ passed: null })],
+    ["a handoff with no cause", withEntry({ handoff_cause: null }, handoff)],
+    ["an answer with the cause of a handoff", withEntry({ handoff_cause: "sensitive" })],
+    [
+      "a handoff a model judged",
+      withEntry({ judged: true, reason: "There was nothing to judge.", answer: "Text." }, handoff),
+    ],
+    ["a judged answer with no reason", withEntry({ reason: null })],
+    ["a judged answer with no answer", withEntry({ answer: null })],
+    ["a reason with no judge", withEntry({ judged: false })],
+  ])("the code refuses an entry that breaks a rule: %s (prose in the YAML)", (_label, sample) => {
+    // Each key has a valid value on its own: the YAML gives the rule that
+    // ties them in words, and the code is what refuses the result.
+    const validateResult = componentValidator("KnowledgeAiEvaluateResult");
+    expect(validateResult(sample), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(aiEvaluateResultSchema.safeParse(sample).success).toBe(false);
+  });
+
+  it("the code builds only the keys of the kind; the YAML leaves each result open (prose in the YAML)", () => {
+    const samples = [
+      [
+        "KnowledgeAiGenerateQuestionsResult",
+        aiGenerateQuestionsResultSchema,
+        { ...generateResult, took_ms: 12 },
+      ],
+      [
+        "KnowledgeAiGenerateQuestionsResult",
+        aiGenerateQuestionsResultSchema,
+        { ...generateResult, questions: [{ text: "t", item_id: null, score: 1 }] },
+      ],
+      ["KnowledgeAiEvaluateResult", aiEvaluateResultSchema, { ...evaluateResult, took_ms: 12 }],
+      ["KnowledgeAiEvaluateResult", aiEvaluateResultSchema, withEntry({ took_ms: 12 })],
+    ] as const;
+    for (const [name, schema, sample] of samples) {
+      const validateResult = componentValidator(name);
+      expect(validateResult(sample), JSON.stringify(validateResult.errors)).toBe(true);
+      expect(schema.safeParse(sample).success, name).toBe(false);
+    }
+  });
+
+  it.each([
+    [
+      "a done generation with usage",
+      envelope("ai.generate_questions", { status: "done", result: generateResult, usage }),
+    ],
+    [
+      "a done round with usage",
+      envelope("ai.evaluate", { status: "done", result: evaluateResult, usage }),
+    ],
+    [
+      "a failed round with usage: the model was called before it failed",
+      envelope("ai.evaluate", {
+        status: "failed",
+        error: { code: "llm_failed", message: KNOWLEDGE_ERROR_MESSAGES.llm_failed },
+        usage,
+      }),
+    ],
+    [
+      "a failed generation with no usage",
+      envelope("ai.generate_questions", {
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      }),
+    ],
+  ])("the YAML and the code both accept %s", (_label, sample) => {
+    const validateResult = componentValidator("KnowledgeResult");
+    expect(validateResult(sample), JSON.stringify(validateResult.errors)).toBe(true);
+    expect(knowledgeResultSchema.safeParse(sample).success).toBe(true);
   });
 });

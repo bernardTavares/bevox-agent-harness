@@ -9,7 +9,7 @@ import { normalizeIntent } from "../agents/intents.js";
 import type { AgentStreamCallback } from "../agents/execution-context.js";
 import { consultKnowledge, consultQuery } from "../agents/profile/knowledge-consult.js";
 import { AgentProfileError, resolveExecutionAgent } from "../agents/profile/resolve.js";
-import { readAgentProfiles } from "../agents/profile/schema.js";
+import { agentConfigSchema } from "../agents/profile/schema.js";
 import { getEnv } from "../config/env.js";
 import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
 import { StreamPublisher } from "./stream-publisher.js";
@@ -53,7 +53,6 @@ import {
 } from "../permissions/permission-context.js";
 import { createLLMGateway } from "../integration/llm-gateway.js";
 import type { LLMGateway } from "../integration/llm-gateway.js";
-import { isValidModelString } from "../integration/llm/model-id.js";
 import { getModelRouting } from "../integration/llm/model-routing.js";
 import type { UsageCallback } from "../integration/llm/usage-decorator.js";
 import { enqueueCondense } from "../integration/condense-queue.js";
@@ -928,22 +927,11 @@ const executionPayloadSchema = z
     conversation: z.record(z.string(), z.unknown()).optional(),
     messages: z.array(messageSchema).max(MAX_MESSAGES).optional().default([]),
     context: z.record(z.string(), z.unknown()).optional(),
-    agent_config: z
-      .record(z.string(), z.unknown())
-      .optional()
-      .refine((cfg) => {
-        if (!cfg) return true;
-        const model = cfg["default_model"];
-        if (model === undefined) return true;
-        return typeof model === "string" && isValidModelString(model);
-      }, "default_model must match charset/length/allowlist policy")
-      // Agent profiles (contract 1.1.0). A set the contract rejects makes the
-      // whole dispatch unprocessable: no profile is run on a guess.
-      .superRefine((cfg, ctx) => {
-        for (const issue of readAgentProfiles(cfg).issues) {
-          ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
-        }
-      }),
+    // An open object with a checked `default_model` and checked agent
+    // profiles (contract 1.1.0): a set the contract rejects makes the whole
+    // dispatch unprocessable. The schema is shared with the `ai.evaluate`
+    // request of the knowledge queues, which carries the same object.
+    agent_config: agentConfigSchema.optional(),
     // PERM-05 (auditoria 2026-06-02, runtime-gap §PERM-05): per-execution
     // tool allowlist sent by bevox-backend Layer-2 policy. When non-empty,
     // any tool NOT in this list is denied at execution time via the derived

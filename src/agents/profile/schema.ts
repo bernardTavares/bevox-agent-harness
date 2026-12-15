@@ -165,3 +165,32 @@ export function readAgentProfiles(
     ? { config: undefined, issues }
     : { config: { agents, routing }, issues: [] };
 }
+
+/**
+ * `agent_config` as a message carries it: an open object. Two things in it
+ * are checked. `default_model`, when sent, follows the policy of a model id.
+ * `agents` and `routing` (contract 1.1.0), when sent, are a set the contract
+ * accepts: a set it rejects makes the whole message invalid, so no profile
+ * is run on a guess. Every other key is kept as sent.
+ *
+ * One definition for every message that carries an `agent_config`: the
+ * execution dispatch, where the key is optional, and the `ai.evaluate`
+ * request of the knowledge queues (contract 1.5.0), where it is required.
+ * What depends on the process that runs the profile (a tool it has not
+ * registered) is found when the profile is resolved, not here.
+ */
+export const agentConfigSchema = z
+  .record(z.string(), z.unknown())
+  .refine((cfg) => {
+    const model = cfg["default_model"];
+    if (model === undefined) return true;
+    return typeof model === "string" && isValidModelString(model);
+  }, "default_model must match charset/length/allowlist policy")
+  .superRefine((cfg, ctx) => {
+    for (const issue of readAgentProfiles(cfg).issues) {
+      ctx.addIssue({ code: "custom", message: issue.message, path: issue.path });
+    }
+  });
+
+/** `agent_config` of a dispatch or of an evaluation round, as it was sent. */
+export type AgentConfig = z.infer<typeof agentConfigSchema>;
