@@ -11,6 +11,7 @@ import { FORMAT_REMINDER } from "../../../../src/knowledge/tasks/prompts.js";
 import {
   KNOWLEDGE_TASK_PURPOSES,
   UsageMeter,
+  modelName,
   runStructuredTask,
   type StructuredTask,
 } from "../../../../src/knowledge/tasks/runner.js";
@@ -87,6 +88,8 @@ describe("runStructuredTask: a good answer", () => {
       validate: "knowledge:validate",
       triage: "knowledge:triage",
       generate: "knowledge:generate",
+      evaluateAnswer: "knowledge:evaluate:answer",
+      evaluateJudge: "knowledge:evaluate:judge",
     });
   });
 
@@ -387,6 +390,36 @@ describe("runStructuredTask: a request of several calls shares one meter", () =>
     expect(error.code).toBe("llm_invalid_output");
     expect(error.usage).toEqual(times(3));
     expect(meter.calls).toBe(3);
+  });
+
+  it("a meter that was given a model names it, whatever model answered each call", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), response('{"word":"two"}', { model: "gpt-4o" })],
+    });
+    const meter = new UsageMeter("openai/gpt-4o-mini");
+    expect(meter.usage()).toBeUndefined();
+
+    await runStructuredTask(gateway, task(), meter);
+    const second = await runStructuredTask(gateway, task(), meter);
+
+    // Each call is priced by the model that answered it: 231 and 3850.
+    expect(second.usage).toEqual({
+      input_tokens: 2400,
+      output_tokens: 170,
+      cost_usd_micros: 231 + 3850,
+      model: "openai/gpt-4o-mini",
+    });
+  });
+
+  it("the model a meter was given is kept within the limit of the contract too", async () => {
+    const gateway = new FakeLLMGateway({ responses: [response('{"word":"one"}')] });
+    const meter = new UsageMeter("m".repeat(200));
+
+    const { usage } = await runStructuredTask(gateway, task(), meter);
+
+    expect(usage.model).toBe("m".repeat(120));
+    expect(modelName("")).toBe("unknown");
+    expect(modelName("openai/gpt-4o")).toBe("openai/gpt-4o");
   });
 
   it("without a meter each task counts its own calls only", async () => {

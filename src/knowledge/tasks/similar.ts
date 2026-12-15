@@ -57,7 +57,7 @@ export interface SimilarItemsQuery {
 const itemIdSchema = z.string().uuid();
 
 /** The item of a chunk of the copy, or nothing when the chunk is not of an item. */
-function itemIdOf(chunk: RetrievedChunk): string | null {
+export function itemIdOf(chunk: RetrievedChunk): string | null {
   if (chunk.source !== FAQ_SOURCE) return null;
   const itemId = itemIdSchema.safeParse(chunk.metadata["item_id"]);
   return itemId.success ? itemId.data : null;

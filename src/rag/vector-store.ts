@@ -7,6 +7,11 @@
  * checked (NOT NULL + typeof === 'string'). Cross-organization leakage is enforced
  * here; regression test `searches without account → throws` exists in unit
  * suite (vector-store.test.ts).
+ *
+ * `exclude` (contract 1.5.0) leaves the documents of some items out of one
+ * search, in the query itself: an evaluation round in review lays pending
+ * changes over the published items, so the published text of a changed item
+ * must not be found. Nothing is written.
  */
 
 import crypto from "node:crypto";
@@ -122,6 +127,12 @@ export class PgVectorStore implements VectorStore {
     if (opts.topK <= 0) return [];
 
     const sources = opts.source ? (Array.isArray(opts.source) ? opts.source : [opts.source]) : null;
+    // Documents left out by external id, within one source. Two ids that
+    // differ only in the case of their letters are the same UUID.
+    const excluded =
+      opts.exclude && opts.exclude.externalIds.length > 0
+        ? opts.exclude.externalIds.map((id) => id.toLowerCase())
+        : null;
 
     const result = await this.pool.query<SimilarityRow>(
       `SELECT c.id            AS chunk_id,
@@ -137,6 +148,10 @@ export class PgVectorStore implements VectorStore {
           AND c.embedding IS NOT NULL
           AND ($3::text[] IS NULL OR d.source = ANY($3::text[]))
           AND ($4::text IS NULL OR c.embedding_model = $4)
+          AND ($6::text[] IS NULL
+               OR d.source <> $7::text
+               OR d.external_id IS NULL
+               OR lower(d.external_id) <> ALL($6::text[]))
         ORDER BY c.embedding <=> $1::vector
         LIMIT $5`,
       [
@@ -145,6 +160,8 @@ export class PgVectorStore implements VectorStore {
         sources,
         opts.embeddingModel ?? null,
         opts.topK,
+        excluded,
+        excluded === null ? null : (opts.exclude?.source ?? null),
       ],
     );
 

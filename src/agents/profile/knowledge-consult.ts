@@ -65,6 +65,16 @@ export function renderKnowledgeBlock(excerpts: readonly KnowledgeExcerpt[]): str
 }
 
 /**
+ * The system prompt of the agent with the knowledge block after it: what the
+ * model reads when a consult found excerpts. One definition for the
+ * execution and for the evaluation round of the knowledge queues, which
+ * answers a test question as an execution would.
+ */
+export function appendKnowledgeBlock(systemPrompt: string, block: string): string {
+  return `${systemPrompt}\n\n${block}`;
+}
+
+/**
  * Keeps the excerpts that fit in the budget, best first. An excerpt that does
  * not fit whole is left out. If not even the best one fits, it is kept, cut.
  */

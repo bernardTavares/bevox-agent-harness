@@ -66,6 +66,7 @@ import {
 import { RecursiveChunker } from "../../../src/rag/chunker.js";
 import { CachingEmbedder } from "../../../src/rag/embedder.js";
 import { getRetriever, resetRetrieverForTests } from "../../../src/rag/registry.js";
+import { PgVectorStore } from "../../../src/rag/vector-store.js";
 
 const FLAGS = [
   "RAG_ENABLED",
@@ -76,7 +77,10 @@ const FLAGS = [
   "KNOWLEDGE_BATCH_QUEUE_NAME",
   "KNOWLEDGE_BATCH_WORKER_CONCURRENCY",
   "KNOWLEDGE_TASK_MODEL",
+  "KNOWLEDGE_EVALUATION_PARALLELISM",
+  "EVALS_JUDGE_MODEL",
   "RAG_MIN_SCORE",
+  "RAG_TOP_K_DEFAULT",
 ] as const;
 
 function makeContext() {
@@ -115,6 +119,7 @@ describe("bootstrap stage init-knowledge-requests", () => {
     validate: vi.fn(),
     triage: vi.fn(),
     generateQuestions: vi.fn(),
+    evaluate: vi.fn(),
   };
 
   /** The keys the process has: an obviously fake one for each provider named. */
@@ -381,6 +386,83 @@ describe("bootstrap stage init-knowledge-requests", () => {
 
     const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
     expect(deps["minScore"]).toBe(0.65);
+  });
+
+  it("enabled: an evaluation round gets the embedder and the vector store of the search and the chunker of the index", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true" });
+    const { ctx, db } = makeContext();
+    const stages = buildStages(ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    const evaluation = deps["evaluation"] as Record<string, unknown>;
+    const retriever = getRetriever() as unknown as { embedder: unknown; store: unknown };
+    const indexer = workerOptions()["indexer"] as unknown as { chunker: unknown };
+    // What `init-rag` made: the round searches as the runtime does.
+    expect(evaluation["embedder"]).toBe(retriever.embedder);
+    expect(evaluation["vectorStore"]).toBe(retriever.store);
+    expect(evaluation["vectorStore"]).toBeInstanceOf(PgVectorStore);
+    expect((evaluation["vectorStore"] as { pool: unknown }).pool).toBe(db);
+    // A pending change is cut as a published item is: the very same chunker.
+    expect(evaluation["chunker"]).toBe(indexer.chunker);
+    expect(evaluation["chunker"]).toBeInstanceOf(RecursiveChunker);
+    // The numbers of the process, at their defaults.
+    expect(evaluation["defaults"]).toEqual({ topK: 5, minScore: 0.5 });
+    expect(evaluation["parallelism"]).toBe(4);
+    expect(evaluation["judgeModel"]).toBe("gpt-4o-mini");
+    expect(evaluation["defaultModel"]).toBe("openai/gpt-4o-mini");
+  });
+
+  it("enabled: the numbers of an evaluation round come from the environment", async () => {
+    setFlags({
+      KNOWLEDGE_REQUESTS_ENABLED: "true",
+      RAG_ENABLED: "true",
+      KNOWLEDGE_EVALUATION_PARALLELISM: "9",
+      EVALS_JUDGE_MODEL: "openai/gpt-4o",
+      RAG_MIN_SCORE: "0.65",
+      RAG_TOP_K_DEFAULT: "8",
+      // The model of the tasks is not the one a round answers or judges with.
+      KNOWLEDGE_TASK_MODEL: "gemini/gemini-2.0-flash",
+    });
+    setCredentials(["openai", "gemini"]);
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    expect(deps["evaluation"]).toMatchObject({
+      defaults: { topK: 8, minScore: 0.65 },
+      parallelism: 9,
+      judgeModel: "openai/gpt-4o",
+      defaultModel: "openai/gpt-4o-mini",
+    });
+  });
+
+  it("enabled: an evaluation round gets a factory of gateways, and none is made until a round asks", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true" });
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    // Only the gateway of the tasks was made at boot.
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledTimes(1);
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    const { gatewayFor } = deps["evaluation"] as {
+      gatewayFor: (model: string | undefined) => unknown;
+    };
+
+    // As an execution makes one: for the model named, or for the default of the process.
+    expect(gatewayFor("openai/gpt-4o")).toBe(fakeGateway);
+    expect(gatewayMock.createLLMGateway).toHaveBeenLastCalledWith({
+      default_model: "openai/gpt-4o",
+    });
+    expect(gatewayFor(undefined)).toBe(fakeGateway);
+    expect(gatewayMock.createLLMGateway).toHaveBeenLastCalledWith({ default_model: undefined });
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledTimes(3);
   });
 
   it("enabled: the gateway of the tasks is made for KNOWLEDGE_TASK_MODEL", async () => {

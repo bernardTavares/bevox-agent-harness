@@ -7,7 +7,11 @@ import { renderConversation, type ConversationTurn } from "../agents/conversatio
 import type { AgentExecutionContext } from "../agents/execution-context.js";
 import { normalizeIntent } from "../agents/intents.js";
 import type { AgentStreamCallback } from "../agents/execution-context.js";
-import { consultKnowledge, consultQuery } from "../agents/profile/knowledge-consult.js";
+import {
+  appendKnowledgeBlock,
+  consultKnowledge,
+  consultQuery,
+} from "../agents/profile/knowledge-consult.js";
 import { AgentProfileError, resolveExecutionAgent } from "../agents/profile/resolve.js";
 import { agentConfigSchema } from "../agents/profile/schema.js";
 import { getEnv } from "../config/env.js";
@@ -2413,7 +2417,10 @@ export async function handleExecution(
         // The knowledge excerpts go in after the budget: they have their own
         // cap (knowledge.max_tokens), so the prompt budget does not cut them.
         if (knowledgeBlock) {
-          agentContext.systemPrompt = `${agentContext.systemPrompt}\n\n${knowledgeBlock}`;
+          agentContext.systemPrompt = appendKnowledgeBlock(
+            agentContext.systemPrompt,
+            knowledgeBlock,
+          );
           estimatedPromptTokens += estimateTokens(knowledgeBlock);
         }
 

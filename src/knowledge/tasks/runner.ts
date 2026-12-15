@@ -13,7 +13,9 @@
  *  - `usage` sums the tokens of every call the request made, and a failure
  *    carries what was spent before it. A request that makes several
  *    structured calls (contract 1.5.0) hands the same `UsageMeter` to each
- *    of them, so the sum is of the whole request.
+ *    of them, so the sum is of the whole request. A request that calls two
+ *    models (an evaluation round: one answers, one judges) gives its meter
+ *    the model the usage names.
  *
  * Nothing here logs: neither a prompt nor an answer ever leaves this module
  * except in the value the task accepts.
@@ -51,6 +53,10 @@ export const KNOWLEDGE_TASK_PURPOSES = {
   validate: "knowledge:validate",
   triage: "knowledge:triage",
   generate: "knowledge:generate",
+  /** The answer of the agent to a test question of an evaluation round. */
+  evaluateAnswer: "knowledge:evaluate:answer",
+  /** The judgement of that answer against the reference. */
+  evaluateJudge: "knowledge:evaluate:judge",
 } as const;
 
 export type KnowledgeTaskPurpose =
@@ -85,10 +91,20 @@ function tokens(figure: number): number {
   return Number.isFinite(figure) && figure > 0 ? Math.round(figure) : 0;
 }
 
+/** A model name as a result carries it: within the limit of the contract, never empty. */
+export function modelName(model: string): string {
+  return model.slice(0, KNOWLEDGE_USAGE_MODEL_MAX_LENGTH) || "unknown";
+}
+
 /**
  * What the calls of one request used. A task that makes one structured call
  * never sees it; a task that makes several creates one and hands it to each
  * call, and reads from it what the request has spent so far.
+ *
+ * The usage names one model. Without `named` it is the model of the last
+ * response, which is the only model of a task that calls one. A task that
+ * calls two models says which one the usage names: the tokens of every call
+ * are added up, and each call is priced by the model that answered it.
  */
 export class UsageMeter {
   private inputTokens = 0;
@@ -97,6 +113,9 @@ export class UsageMeter {
   private costMicros: number | null = 0;
   private model: string | undefined;
   private answered = 0;
+
+  /** @param named The model the usage names, whatever model answered each call. */
+  constructor(private readonly named?: string) {}
 
   /** How many calls answered, the ones that answered out of the format included. */
   get calls(): number {
@@ -114,7 +133,7 @@ export class UsageMeter {
         ? this.costMicros + calculateCostMicros(response.model, input, output)
         : null;
     }
-    this.model = response.model.slice(0, KNOWLEDGE_USAGE_MODEL_MAX_LENGTH) || "unknown";
+    this.model = modelName(this.named ?? response.model);
   }
 
   /** `undefined` while no call has answered: there is nothing to report. */

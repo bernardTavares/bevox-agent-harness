@@ -203,6 +203,11 @@ const envSchema = z
           (isValidModelString(model) && /^(?:openai|gemini|anthropic)\/./.test(model)),
         "KNOWLEDGE_TASK_MODEL is a model id after a provider prefix (openai/, gemini/ or anthropic/)",
       ),
+    // Questions one evaluation round (contract 1.5.0, ai.evaluate) evaluates
+    // at the same time: each is a search and up to two model calls. From 1 to
+    // 16. With KNOWLEDGE_BATCH_WORKER_CONCURRENCY rounds running at once, the
+    // model calls in flight are at most the product of the two.
+    KNOWLEDGE_EVALUATION_PARALLELISM: z.coerce.number().int().min(1).max(16).default(4),
     // Sprint D.3 — Semantic + Observational Memory
     // All flags default OFF: D.3 adds capability without changing behaviour
     // unless explicitly enabled.

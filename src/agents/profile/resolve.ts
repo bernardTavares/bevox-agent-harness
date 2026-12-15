@@ -83,7 +83,14 @@ function toDefinition(name: string, profile: AgentProfile): AgentDefinition {
   };
 }
 
-function toKnowledgePolicy(profile: AgentProfile): KnowledgePolicy {
+/**
+ * The knowledge numbers of a profile, each with its fallback: no `top_k` and
+ * no `min_score` mean the defaults of the process, which the consult fills
+ * in. A profile with no `knowledge` block gets the policy of the platform.
+ * Also read by the evaluation round of the knowledge queues, so that a round
+ * searches with the numbers an execution would.
+ */
+export function toKnowledgePolicy(profile: Pick<AgentProfile, "knowledge">): KnowledgePolicy {
   const knowledge = profile.knowledge;
   return {
     mode: knowledge?.mode ?? "tool",

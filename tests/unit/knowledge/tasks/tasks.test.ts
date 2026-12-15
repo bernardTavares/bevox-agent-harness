@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  EVALUATE_JUDGE_SYSTEM_PROMPT,
   GENERATE_SYSTEM_PROMPT,
   OFF_BASE_SYSTEM_PROMPT,
   SUGGEST_SYSTEM_PROMPT,
@@ -18,7 +19,10 @@ import {
   OTHER_ORG,
   item,
   makeCopy,
+  makeVectorCopy,
+  queryVector,
   response,
+  scored,
 } from "./helpers.js";
 
 // Made-up ids: the right shape for a UUID and nothing else.
@@ -28,13 +32,28 @@ const VERSION = "44444444-4444-4444-8444-444444444444";
 function setup(...contents: string[]) {
   const copy = makeCopy([item(ITEM_A), item(ITEM_B)]);
   const gateway = new FakeLLMGateway({ responses: contents.map((content) => response(content)) });
+  // What an evaluation round is made over: its own search of a copy with
+  // vectors, and a gateway for each model it asks for.
+  const vectors = makeVectorCopy();
+  const roundGateway = new FakeLLMGateway();
+  const gatewayFor = vi.fn((_model: string | undefined) => roundGateway);
   const tasks = createKnowledgeTasks({
     gateway,
     retriever: copy.retriever,
     store: copy.store,
     minScore: 0.5,
+    evaluation: {
+      embedder: vectors.embedder,
+      vectorStore: vectors.vectorStore,
+      chunker: vectors.chunker,
+      gatewayFor,
+      judgeModel: "openai/gpt-4o",
+      defaultModel: "openai/gpt-4o-mini",
+      defaults: { topK: 5, minScore: 0.5 },
+      parallelism: 2,
+    },
   });
-  return { tasks, gateway, copy };
+  return { tasks, gateway, copy, vectors, roundGateway, gatewayFor };
 }
 
 describe("createKnowledgeTasks", () => {
@@ -147,6 +166,115 @@ describe("createKnowledgeTasks", () => {
       minScore: 0.5,
     });
     expect(copy.readItems).not.toHaveBeenCalled();
+  });
+
+  it("evaluate runs ai.evaluate over the search and the gateways of the round, not over the gateway of the tasks", async () => {
+    const { tasks, gateway, copy, vectors, roundGateway, gatewayFor } = setup();
+    vectors.vector("when do you open?", queryVector(0));
+    vectors.publish({
+      item_id: ITEM_A,
+      question: "What are the opening hours?",
+      answer: "Monday to Friday.",
+      vector: scored(0.9),
+    });
+    // The agent answers, then the judge.
+    roundGateway.calls = [];
+    const answers = [
+      response("We open from Monday to Friday."),
+      response(JSON.stringify({ passed: true, reason: "The same days." }), { model: "gpt-4o" }),
+    ];
+    vi.spyOn(roundGateway, "complete").mockImplementation(async (options) => {
+      roundGateway.calls.push(options);
+      return answers.shift()!;
+    });
+
+    const outcome = await tasks.evaluate(ORG, {
+      mode: "full",
+      locale: "en",
+      agent_config: { system_prompt: "You are the assistant." },
+      questions: [
+        {
+          question_id: EDITED_ITEM,
+          text: "when do you open?",
+          expect: "answer",
+          reference: "Monday to Friday.",
+          item_id: ITEM_A,
+        },
+      ],
+    });
+
+    expect(outcome).toEqual({
+      result: {
+        profile: null,
+        answer_model: "openai/gpt-4o-mini",
+        judge_model: "openai/gpt-4o",
+        results: [
+          {
+            question_id: EDITED_ITEM,
+            evaluated: true,
+            outcome: "answered",
+            handoff_cause: null,
+            passed: true,
+            judged: true,
+            reason: "The same days.",
+            answer: "We open from Monday to Friday.",
+            retrieved_item_ids: [ITEM_A],
+            reference_retrieved: true,
+            best_score: expect.closeTo(0.9, 9) as number,
+          },
+        ],
+      },
+      usage: {
+        input_tokens: 2400,
+        output_tokens: 170,
+        cost_usd_micros: 231 + 3850,
+        model: "openai/gpt-4o-mini",
+      },
+      calls: 2,
+    });
+    // The model of the process answers, and the judge has its own model.
+    expect(gatewayFor.mock.calls.map(([model]) => model)).toEqual([undefined, "openai/gpt-4o"]);
+    expect(roundGateway.calls.map((call) => call.meta?.purpose)).toEqual([
+      "knowledge:evaluate:answer",
+      "knowledge:evaluate:judge",
+    ]);
+    expect(roundGateway.calls[1]?.messages[0]?.content).toBe(EVALUATE_JUDGE_SYSTEM_PROMPT);
+    // Neither the gateway of the tasks nor their retriever and reader are used.
+    expect(gateway.calls).toHaveLength(0);
+    expect(copy.retrieve).not.toHaveBeenCalled();
+    expect(copy.readItems).not.toHaveBeenCalled();
+    expect(vectors.similaritySearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("the gateways of the rounds are kept by the tasks, from one round to the next", async () => {
+    const { tasks, vectors, gatewayFor } = setup();
+    vectors.vector("when do you open?", queryVector(0));
+    vectors.publish({
+      item_id: ITEM_A,
+      question: "What are the opening hours?",
+      answer: "Monday to Friday.",
+      vector: scored(0.9),
+    });
+    const round = {
+      mode: "full" as const,
+      locale: "en",
+      agent_config: {},
+      questions: [
+        {
+          question_id: EDITED_ITEM,
+          text: "when do you open?",
+          expect: "answer" as const,
+          reference: "Monday to Friday.",
+          item_id: null,
+        },
+      ],
+    };
+
+    // The fallback answer of the fake is not a verdict: both rounds fail at the judge.
+    await tasks.evaluate(ORG, round).catch(() => undefined);
+    await tasks.evaluate(ORG, round).catch(() => undefined);
+
+    expect(gatewayFor).toHaveBeenCalledTimes(2);
   });
 
   it("an organization only ever sees its own published items", async () => {

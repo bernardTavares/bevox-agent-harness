@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   KNOWLEDGE_QUERY_MAX_CHARS,
+  appendKnowledgeBlock,
   consultKnowledge,
   consultQuery,
   renderKnowledgeBlock,
@@ -315,5 +316,17 @@ describe("renderKnowledgeBlock", () => {
       "Knowledge base excerpts retrieved for the customer's message, most relevant first. Use them as the source for facts.",
       "[1]\nNo title here.",
     ]);
+  });
+});
+
+describe("appendKnowledgeBlock", () => {
+  it("puts the block after the instructions of the agent, with a blank line between the two", () => {
+    expect(appendKnowledgeBlock("You are the assistant.", "Excerpts:\n[1] Hours")).toBe(
+      "You are the assistant.\n\nExcerpts:\n[1] Hours",
+    );
+  });
+
+  it("with no instructions the block still comes after the blank line", () => {
+    expect(appendKnowledgeBlock("", "Excerpts")).toBe("\n\nExcerpts");
   });
 });

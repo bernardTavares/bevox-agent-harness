@@ -41,6 +41,7 @@ import {
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../../../src/knowledge/indexer.js";
 import {
   KNOWLEDGE_ERROR_MESSAGES,
+  aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
   aiTriageResultSchema,
@@ -53,12 +54,20 @@ import {
 } from "../../../src/knowledge/messages.js";
 import { KnowledgeTaskError } from "../../../src/knowledge/tasks/errors.js";
 import {
+  EVALUATE_JUDGE_SYSTEM_PROMPT,
   GENERATE_SYSTEM_PROMPT,
   OFF_BASE_SYSTEM_PROMPT,
 } from "../../../src/knowledge/tasks/prompts.js";
 import { createKnowledgeTasks, type KnowledgeTasks } from "../../../src/knowledge/tasks/tasks.js";
 import { FakeLLMGateway } from "../../fakes/llm-gateway.fake.js";
-import { item, makeCopy, response } from "../knowledge/tasks/helpers.js";
+import {
+  item,
+  makeCopy,
+  makeVectorCopy,
+  queryVector,
+  response,
+  scored,
+} from "../knowledge/tasks/helpers.js";
 
 // Made-up ids: the right shape for a UUID and nothing else.
 const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
@@ -70,7 +79,7 @@ const QUESTION = "66666666-6666-4666-8666-666666666666";
 
 // Strings that must never reach a log line. What a request or a failure
 // carries (the first nine) never reaches a result either. What a task that
-// calls a model produced (the last six) is carried by the result of an
+// calls a model produced (the last eight) is carried by the result of an
 // `ai.*` kind, and by no log line.
 const MARKERS = {
   question: "MARKER-QUESTION-TEXT",
@@ -88,6 +97,8 @@ const MARKERS = {
   newQuestion: "MARKER-NEW-QUESTION-TEXT",
   newCategory: "MARKER-NEW-CATEGORY-TEXT",
   generated: "MARKER-GENERATED-QUESTION-TEXT",
+  agentAnswer: "MARKER-AGENT-ANSWER-TEXT",
+  judgeReason: "MARKER-JUDGE-REASON-TEXT",
 };
 
 /** What one model call used, as a task reports it. */
@@ -127,6 +138,34 @@ const GENERATE_RESULT = {
     { text: `do you sell gift cards ${MARKERS.generated}`, item_id: null },
   ],
   dropped: 3,
+};
+
+const EVALUATE_RESULT = {
+  profile: null,
+  answer_model: "openai/gpt-4o-mini",
+  judge_model: "openai/gpt-4o",
+  results: [
+    {
+      question_id: QUESTION,
+      evaluated: true,
+      outcome: "answered" as const,
+      handoff_cause: null,
+      passed: true,
+      judged: true,
+      reason: `The same days. ${MARKERS.judgeReason}`,
+      answer: `From Monday to Friday. ${MARKERS.agentAnswer}`,
+      retrieved_item_ids: [ITEM],
+      reference_retrieved: true,
+      best_score: 0.82,
+    },
+  ],
+};
+/** What a round of one answer and one judgement used: the model named is the one that answers. */
+const ROUND_USAGE = {
+  input_tokens: 2400,
+  output_tokens: 170,
+  cost_usd_micros: 4081,
+  model: "openai/gpt-4o-mini",
 };
 
 function upsertPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -295,8 +334,22 @@ function makeTasks(): FakeTasks {
       usage: USAGE,
       calls: 2,
     })),
+    evaluate: vi.fn<KnowledgeTasks["evaluate"]>(async () => ({
+      result: EVALUATE_RESULT,
+      usage: USAGE,
+      calls: 2,
+    })),
   };
 }
+
+/** Every task of the fakes, by the name of its method. */
+const TASK_METHODS = [
+  "suggestAnswer",
+  "validate",
+  "triage",
+  "generateQuestions",
+  "evaluate",
+] as const;
 
 const LEVELS = ["trace", "debug", "info", "warn", "error", "fatal"] as const;
 
@@ -521,12 +574,15 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
     ["ai.validate", validatePayload(), "validate", VALIDATE_RESULT],
     ["ai.triage", triagePayload(), "triage", TRIAGE_RESULT],
     ["ai.generate_questions", generatePayload(), "generateQuestions", GENERATE_RESULT],
+    ["ai.evaluate", evaluatePayload(), "evaluate", EVALUATE_RESULT],
+    ["ai.evaluate", reviewPayload(), "evaluate", EVALUATE_RESULT],
   ] as const;
   const strictSchemas = {
     "ai.suggest_answer": aiSuggestAnswerResultSchema,
     "ai.validate": aiValidateResultSchema,
     "ai.triage": aiTriageResultSchema,
     "ai.generate_questions": aiGenerateQuestionsResultSchema,
+    "ai.evaluate": aiEvaluateResultSchema,
   };
 
   it.each(aiRequests)(
@@ -539,7 +595,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
       // The task of the kind, with the organization of the request and its payload.
       expect(tasks[method]).toHaveBeenCalledTimes(1);
       expect(tasks[method]).toHaveBeenCalledWith(ORG, payload);
-      for (const other of ["suggestAnswer", "validate", "triage", "generateQuestions"] as const) {
+      for (const other of TASK_METHODS) {
         if (other !== method) expect(tasks[other]).not.toHaveBeenCalled();
       }
       // The search copy is left as it is.
@@ -627,6 +683,17 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
       "an unknown key in a generation payload",
       request("ai.generate_questions", generatePayload({ contact: "x" })),
     ],
+    ["a full round with changes", request("ai.evaluate", reviewPayload({ mode: "full" }))],
+    ["a review round with no changes", request("ai.evaluate", evaluatePayload({ mode: "review" }))],
+    ["a round with no questions", request("ai.evaluate", evaluatePayload({ questions: [] }))],
+    ["a round with the payload of a generation", request("ai.evaluate", generatePayload())],
+    [
+      "a round whose agent profiles a dispatch would refuse",
+      request(
+        "ai.evaluate",
+        evaluatePayload({ agent_config: { agents: {}, routing: { default: "human" } } }),
+      ),
+    ],
   ])(
     "%s: out of the format, it is answered with invalid_payload, as an index request is",
     async (_label, data) => {
@@ -638,10 +705,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
 
       expect(failure).toBeInstanceOf(UnrecoverableError);
       // No task runs, so no model is paid for.
-      expect(tasks.suggestAnswer).not.toHaveBeenCalled();
-      expect(tasks.validate).not.toHaveBeenCalled();
-      expect(tasks.triage).not.toHaveBeenCalled();
-      expect(tasks.generateQuestions).not.toHaveBeenCalled();
+      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
       const { name, data: result } = published();
       expect(name).toBe(onTheWire.kind);
       expect(result).toEqual({
@@ -694,6 +758,16 @@ describe("knowledge worker: the result of a task is checked before it is publish
       // A question with no text, and a key that is not of the contract.
       { questions: [{ text: "", item_id: ITEM }], dropped: 0, note: MARKERS.generated },
     ],
+    [
+      "ai.evaluate",
+      evaluatePayload(),
+      "evaluate",
+      // An entry that says it was judged and carries no sentence of the judge.
+      {
+        ...EVALUATE_RESULT,
+        results: [{ ...EVALUATE_RESULT.results[0], reason: null }],
+      },
+    ],
   ] as const)(
     "%s: a result that is not the one of its kind is never published",
     async (kind, payload, method, wrong) => {
@@ -733,6 +807,7 @@ describe("knowledge worker: a task fails", () => {
     ["ai.validate", validatePayload(), "validate"],
     ["ai.triage", triagePayload(), "triage"],
     ["ai.generate_questions", generatePayload(), "generateQuestions"],
+    ["ai.evaluate", evaluatePayload(), "evaluate"],
   ] as const;
 
   it.each(kinds)(
@@ -904,6 +979,8 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
     ["ai.validate", validatePayload()],
     ["ai.triage", triagePayload()],
     ["ai.generate_questions", generatePayload()],
+    ["ai.evaluate", evaluatePayload()],
+    ["ai.evaluate", reviewPayload()],
   ] as const;
 
   it.each(kinds)(
@@ -1008,176 +1085,170 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
 });
 
 describe("knowledge worker: a request of the kind ai.evaluate", () => {
-  // The evaluation round is not in the worker yet: it arrives with its own
-  // module. Until then a valid request of that kind is answered `failed`
-  // with `internal`, at once. `ai.generate_questions`, the other kind of the
-  // batch queue, runs: see the kinds that call a model.
-  const batchRequests = [
-    ["ai.evaluate", "a full round", evaluatePayload()],
-    ["ai.evaluate", "a review round", reviewPayload()],
+  const rounds = [
+    ["a full round", evaluatePayload()],
+    ["a review round", reviewPayload()],
   ] as const;
 
-  it.each(batchRequests)(
-    "%s, %s: publishes failed with internal at once and fails the job without retry",
-    async (kind, _label, payload) => {
+  /** A round in which every question ended with a person: no model was called. */
+  const NO_CALL_RESULT = {
+    profile: null,
+    answer_model: "openai/gpt-4o-mini",
+    judge_model: null,
+    results: [
+      {
+        question_id: QUESTION,
+        evaluated: true,
+        outcome: "handoff" as const,
+        handoff_cause: "no_match" as const,
+        passed: false,
+        judged: false,
+        reason: null,
+        answer: null,
+        retrieved_item_ids: [],
+        reference_retrieved: false,
+        best_score: null,
+      },
+    ],
+  };
+
+  it.each(rounds)(
+    "%s: runs the round and publishes a done result with the usage",
+    async (_label, payload) => {
       const { indexer, tasks, processor, published } = setup();
 
-      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
-        (e: unknown) => e,
-      );
+      await processor(makeJob(request("ai.evaluate", payload), { attempts: 3 }));
 
-      // Another attempt would end the same way: the job is not retried.
-      expect(failure).toBeInstanceOf(UnrecoverableError);
-      // Nothing ran: no operation on the copy and none of the tasks.
+      expect(tasks.evaluate).toHaveBeenCalledTimes(1);
+      expect(tasks.evaluate).toHaveBeenCalledWith(ORG, payload);
+      // A round reads the search copy and never writes it, pending changes or not.
       expect(indexer.upsert).not.toHaveBeenCalled();
       expect(indexer.delete).not.toHaveBeenCalled();
       expect(indexer.reconcile).not.toHaveBeenCalled();
-      expect(tasks.suggestAnswer).not.toHaveBeenCalled();
-      expect(tasks.validate).not.toHaveBeenCalled();
-      expect(tasks.triage).not.toHaveBeenCalled();
-      expect(tasks.generateQuestions).not.toHaveBeenCalled();
       const { name, data: result, opts } = published();
-      expect(name).toBe(kind);
+      expect(name).toBe("ai.evaluate");
       expect(result).toEqual({
         request_id: REQUEST_ID,
         organization_id: ORG,
-        kind,
-        status: "failed",
-        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+        kind: "ai.evaluate",
+        status: "done",
+        result: EVALUATE_RESULT,
+        usage: USAGE,
       });
       expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
-      // No model was called: the result carries no usage.
-      expect(result).not.toHaveProperty("usage");
-      expectNoMarker(JSON.stringify(result));
       expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
     },
   );
 
-  it.each(batchRequests)(
-    "%s, %s: logs the ids, the kind and the code, and no content",
-    async (kind, _label, payload) => {
-      const { processor, spies, everything } = setup();
+  it("a round that called no model publishes a done result with no usage", async () => {
+    const { tasks, processor, published } = setup();
+    tasks.evaluate.mockResolvedValueOnce({ result: NO_CALL_RESULT, calls: 0 });
 
-      await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(() => undefined);
+    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
 
-      expect(spies.warn).toHaveBeenCalledTimes(1);
-      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
-        job_id: "job-1",
-        request_id: REQUEST_ID,
-        organization_id: ORG,
-        kind,
-        status: "failed",
-        error_code: "internal",
-      });
-      expect(spies.info).not.toHaveBeenCalled();
-      expect(spies.error).not.toHaveBeenCalled();
-      // The items, the questions, the references and the prompt stay out of the log.
-      expectNoMarker(everything());
-    },
-  );
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "done",
+      result: NO_CALL_RESULT,
+    });
+    expect(result).not.toHaveProperty("usage");
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+  });
 
-  it.each(batchRequests)(
-    "%s, %s: a worker with no model for the tasks answers the same",
-    async (kind, _label, payload) => {
-      const { processor, published } = setup({ tasks: null });
+  it("the result carries the answer of the agent and the sentence of the judge, and nothing of the request", async () => {
+    const { processor, published } = setup();
 
-      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
-        (e: unknown) => e,
-      );
+    await processor(makeJob(request("ai.evaluate", reviewPayload())));
 
-      // Not `llm_failed`: what is missing is the task, with or without a model.
-      expect(failure).toBeInstanceOf(UnrecoverableError);
-      expect(published().data).toEqual({
-        request_id: REQUEST_ID,
-        organization_id: ORG,
-        kind,
-        status: "failed",
-        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
-      });
-    },
-  );
+    const text = JSON.stringify(published().data);
+    expect(text).toContain(MARKERS.agentAnswer);
+    expect(text).toContain(MARKERS.judgeReason);
+    // Neither a question, a reference, a change nor the instructions of the agent.
+    for (const marker of [
+      MARKERS.question,
+      MARKERS.answer,
+      MARKERS.keyword,
+      MARKERS.category,
+      MARKERS.instructions,
+    ]) {
+      expect(text).not.toContain(marker);
+    }
+  });
 
   it("the data of the job decides, not its name", async () => {
     const { indexer, tasks, processor, published } = setup();
 
-    await processor(
-      makeJob(request("ai.evaluate", evaluatePayload()), { name: "ai.validate" }),
-    ).catch(() => undefined);
+    await processor(makeJob(request("ai.evaluate", evaluatePayload()), { name: "ai.validate" }));
 
     expect(tasks.validate).not.toHaveBeenCalled();
     expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(tasks.evaluate).toHaveBeenCalledTimes(1);
     expect(published()).toMatchObject({
       name: "ai.evaluate",
-      data: { kind: "ai.evaluate", status: "failed", error: { code: "internal" } },
+      data: { kind: "ai.evaluate", status: "done" },
     });
   });
 
-  it.each([
-    [
-      "a generation that asks for nothing",
-      request(
-        "ai.generate_questions",
-        generatePayload({ items: [], off_base: { want: 0, existing: [] } }),
-      ),
-    ],
-    [
-      "an unknown key in a generation payload",
-      request("ai.generate_questions", generatePayload({ contact: "x" })),
-    ],
-    ["a full round with changes", request("ai.evaluate", reviewPayload({ mode: "full" }))],
-    ["a review round with no changes", request("ai.evaluate", evaluatePayload({ mode: "review" }))],
-    ["a round with no questions", request("ai.evaluate", evaluatePayload({ questions: [] }))],
-    ["a round with the payload of a generation", request("ai.evaluate", generatePayload())],
-  ])(
-    "%s: out of the format, it is answered with invalid_payload, as any other request is",
-    async (_label, data) => {
-      const { tasks, processor, published, everything } = setup();
-      // On the queue the data is JSON: an undefined key is not there.
-      const onTheWire = JSON.parse(JSON.stringify(data)) as { kind: string };
-
-      const failure = await processor(makeJob(onTheWire, { attempts: 3 })).catch((e: unknown) => e);
-
-      expect(failure).toBeInstanceOf(UnrecoverableError);
-      expect(tasks.generateQuestions).not.toHaveBeenCalled();
-      const { name, data: result } = published();
-      expect(name).toBe(onTheWire.kind);
-      expect(result).toEqual({
-        request_id: REQUEST_ID,
-        organization_id: ORG,
-        kind: onTheWire.kind,
-        status: "failed",
-        error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
+  it("a round that fails publishes nothing before the last attempt, then failed with what it spent", async () => {
+    const { tasks, add, processor, published } = setup();
+    const failed = () =>
+      new KnowledgeTaskError("llm_failed", {
+        usage: ROUND_USAGE,
+        cause: Object.assign(new Error(`provider echoed: ${MARKERS.error} ${MARKERS.question}`), {
+          name: "LLMProviderError",
+          statusCode: 503,
+        }),
       });
-      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
-      expectNoMarker(everything());
-    },
-  );
+    tasks.evaluate.mockRejectedValueOnce(failed()).mockRejectedValueOnce(failed());
 
-  it("is retried when the failed result cannot be published", async () => {
-    const { add, processor } = setup();
+    const first = await processor(
+      makeJob(request("ai.evaluate", evaluatePayload()), { attemptsMade: 0, attempts: 2 }),
+    ).catch((e: unknown) => e);
+    expect(first).toBeInstanceOf(KnowledgeTaskError);
+    expect(add).not.toHaveBeenCalled();
+
+    await processor(
+      makeJob(request("ai.evaluate", evaluatePayload()), { attemptsMade: 1, attempts: 2 }),
+    ).catch(() => undefined);
+
+    // Nothing partial: the code, the fixed sentence and the usage.
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "failed",
+      error: { code: "llm_failed", message: KNOWLEDGE_ERROR_MESSAGES.llm_failed },
+      usage: ROUND_USAGE,
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expectNoMarker(JSON.stringify(result));
+  });
+
+  it("is retried when the result cannot be published: the round runs again", async () => {
+    const { tasks, add, processor } = setup();
     const down = new Error("redis is down");
     add.mockRejectedValueOnce(down);
     const job = makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 });
 
     const failure = await processor(job).catch((e: unknown) => e);
 
-    // Not unrecoverable: the next attempt publishes the result.
     expect(failure).toBe(down);
     expect(failure).not.toBeInstanceOf(UnrecoverableError);
 
-    await processor(job).catch(() => undefined);
+    await processor(job);
+    expect(tasks.evaluate).toHaveBeenCalledTimes(2);
     expect(add).toHaveBeenCalledTimes(2);
-    expect(add.mock.calls[1]?.[1]).toMatchObject({
-      kind: "ai.evaluate",
-      status: "failed",
-      error: { code: "internal" },
-    });
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "ai.evaluate", status: "done" });
   });
 
   it("the requests next to them still run, the other kind of the batch queue included", async () => {
     const { indexer, tasks, add, processor } = setup();
 
-    await processor(makeJob(request("ai.evaluate", evaluatePayload()))).catch(() => undefined);
+    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
     await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
     await processor(makeJob(request("ai.triage", triagePayload())));
     await processor(makeJob(request("ai.generate_questions", generatePayload())));
@@ -1186,6 +1257,7 @@ describe("knowledge worker: a request of the kind ai.evaluate", () => {
     expect(tasks.triage).toHaveBeenCalledTimes(1);
     expect(tasks.generateQuestions).toHaveBeenCalledTimes(1);
     expect(add).toHaveBeenCalledTimes(4);
+    expect(add.mock.calls[0]?.[1]).toMatchObject({ kind: "ai.evaluate", status: "done" });
     expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
     expect(add.mock.calls[2]?.[1]).toMatchObject({ kind: "ai.triage", status: "done" });
     expect(add.mock.calls[3]?.[1]).toMatchObject({ kind: "ai.generate_questions", status: "done" });
@@ -1629,6 +1701,160 @@ describe("knowledge worker: the logs of a task carry ids, counts, tokens, the mo
     });
   });
 
+  it("a done round logs how many questions it had, evaluated, passed, handed off and judged, and the model calls", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    const [answered] = EVALUATE_RESULT.results;
+    const idOf = (n: number) => `0000000${n}-6666-4666-8666-666666666666`;
+    tasks.evaluate.mockResolvedValueOnce({
+      result: {
+        ...EVALUATE_RESULT,
+        results: [
+          { ...answered!, question_id: idOf(1) },
+          // Judged, and it did not pass.
+          { ...answered!, question_id: idOf(2), passed: false },
+          // Ended with a person, as expected.
+          {
+            ...answered!,
+            question_id: idOf(3),
+            outcome: "handoff",
+            handoff_cause: "sensitive",
+            judged: false,
+            reason: null,
+            answer: null,
+          },
+          // Nothing changed for it: not evaluated.
+          {
+            ...answered!,
+            question_id: idOf(4),
+            evaluated: false,
+            outcome: null,
+            passed: null,
+            judged: false,
+            reason: null,
+            answer: null,
+            reference_retrieved: null,
+          },
+        ],
+      },
+      usage: ROUND_USAGE,
+      calls: 4,
+    });
+    const [question] = evaluatePayload()["questions"] as Array<Record<string, unknown>>;
+
+    await processor(
+      makeJob(
+        request(
+          "ai.evaluate",
+          reviewPayload({
+            questions: [1, 2, 3, 4].map((n) => ({ ...question, question_id: idOf(n) })),
+          }),
+        ),
+        { attempts: 3 },
+      ),
+    );
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.evaluate",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      mode: "review",
+      questions: 4,
+      evaluated: 3,
+      passed: 2,
+      handoffs: 1,
+      judged: 2,
+      changes: 1,
+      model_calls: 4,
+      input_tokens: 2400,
+      output_tokens: 170,
+      cost_usd_micros: 4081,
+      // The model that answers.
+      model: "openai/gpt-4o-mini",
+    });
+    expect(spies.warn).not.toHaveBeenCalled();
+    expect(spies.error).not.toHaveBeenCalled();
+    // Neither a question, a reference, a change, the instructions, an answer
+    // nor a sentence of the judge.
+    expectNoMarker(everything());
+  });
+
+  it("a full round has no change, and a round that called no model logs no token and no model", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.evaluate.mockResolvedValueOnce({
+      result: {
+        profile: null,
+        answer_model: "openai/gpt-4o-mini",
+        judge_model: null,
+        results: [
+          {
+            ...EVALUATE_RESULT.results[0]!,
+            outcome: "handoff",
+            handoff_cause: "no_match",
+            passed: false,
+            judged: false,
+            reason: null,
+            answer: null,
+          },
+        ],
+      },
+    });
+
+    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
+
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.evaluate",
+      attempt: 1,
+      attempts: 1,
+      status: "done",
+      mode: "full",
+      questions: 1,
+      evaluated: 1,
+      passed: 0,
+      handoffs: 1,
+      judged: 0,
+      changes: 0,
+      model_calls: 0,
+    });
+  });
+
+  it("a round that fails logs the code, what it spent and the class of the cause, and no text", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.evaluate.mockRejectedValueOnce(
+      new KnowledgeTaskError("llm_failed", {
+        usage: ROUND_USAGE,
+        cause: Object.assign(
+          new Error(`provider echoed: ${MARKERS.instructions} ${MARKERS.question}`),
+          { name: "LLMProviderError", statusCode: 503 },
+        ),
+      }),
+    );
+
+    await processor(
+      makeJob(request("ai.evaluate", reviewPayload()), { attemptsMade: 2, attempts: 3 }),
+    ).catch(() => undefined);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.evaluate",
+      attempt: 3,
+      attempts: 3,
+      status: "failed",
+      error_code: "llm_failed",
+      input_tokens: 2400,
+      output_tokens: 170,
+      cost_usd_micros: 4081,
+      model: "openai/gpt-4o-mini",
+      cause_name: "LLMProviderError",
+      cause_code: "503",
+    });
+    expectNoMarker(everything());
+  });
+
   it("a discarded triage logs its reason, and a match logs no more than the outcome", async () => {
     const { tasks, processor, spies } = setup();
     tasks.triage
@@ -1832,15 +2058,37 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
       }),
     ]);
     const gateway = new FakeLLMGateway({ responses });
+    // The search of an evaluation round: one published item, at 0.9 of the
+    // question of the round. The round asks for its gateways: the same fake
+    // answers for the agent and for the judge, in the order of the calls.
+    const vectors = makeVectorCopy();
+    vectors.vector(`When do you open? ${MARKERS.question}`, queryVector(0));
+    vectors.publish({
+      item_id: ITEM,
+      question: "What are the opening hours?",
+      answer: `Monday to Friday. ${MARKERS.published}`,
+      vector: scored(0.9),
+    });
+    const gatewayFor = vi.fn((_model: string | undefined) => gateway);
     const made = setup({
       tasks: createKnowledgeTasks({
         gateway,
         retriever: copy.retriever,
         store: copy.store,
         minScore: 0.5,
+        evaluation: {
+          embedder: vectors.embedder,
+          vectorStore: vectors.vectorStore,
+          chunker: vectors.chunker,
+          gatewayFor,
+          judgeModel: "openai/gpt-4o",
+          defaultModel: "openai/gpt-4o-mini",
+          defaults: { topK: 5, minScore: 0.5 },
+          parallelism: 1,
+        },
       }),
     });
-    return { ...made, gateway, copy };
+    return { ...made, gateway, copy, vectors, gatewayFor };
   }
 
   /** Everything the model was sent, as text. */
@@ -2083,6 +2331,194 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
       status: "failed",
       error: { code: "embedding_failed", message: KNOWLEDGE_ERROR_MESSAGES.embedding_failed },
       usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+
+  it("ai.evaluate: the agent gets its instructions and the excerpts, the judge the reference; the result carries the answer and the sentence, the log neither", async () => {
+    const { gateway, gatewayFor, processor, published, spies, everything } = realSetup([
+      response(`From Monday to Friday. ${MARKERS.agentAnswer}`),
+      response(JSON.stringify({ passed: true, reason: `The same days. ${MARKERS.judgeReason}` }), {
+        model: "gpt-4o",
+      }),
+    ]);
+
+    await processor(makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 }));
+
+    // The answer call: the agent configuration of the organization and the excerpt.
+    expect(gatewayFor.mock.calls.map(([model]) => model)).toEqual([undefined, "openai/gpt-4o"]);
+    expect(gateway.calls).toHaveLength(2);
+    const [answer, judgement] = gateway.calls;
+    expect(answer!.meta).toEqual({ organizationId: ORG, purpose: "knowledge:evaluate:answer" });
+    expect(answer!.messages[0]!.content).toContain(MARKERS.instructions);
+    expect(answer!.messages[0]!.content).toContain(MARKERS.published);
+    expect(answer!.messages[1]).toEqual({
+      role: "user",
+      content: `When do you open? ${MARKERS.question}`,
+    });
+    // The judge call: fixed system text, and the reference with the answer.
+    expect(judgement!.meta).toEqual({ organizationId: ORG, purpose: "knowledge:evaluate:judge" });
+    expect(judgement!.messages[0]!.content).toBe(EVALUATE_JUDGE_SYSTEM_PROMPT);
+    expect(judgement!.messages[1]!.content).toContain(MARKERS.answer);
+    expect(judgement!.messages[1]!.content).toContain(MARKERS.agentAnswer);
+    expect(judgement!.messages[1]!.content).not.toContain(MARKERS.instructions);
+
+    const { name, data: result } = published();
+    expect(name).toBe("ai.evaluate");
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "done",
+      result: {
+        profile: null,
+        answer_model: "openai/gpt-4o-mini",
+        judge_model: "openai/gpt-4o",
+        results: [
+          {
+            question_id: QUESTION,
+            evaluated: true,
+            outcome: "answered",
+            handoff_cause: null,
+            passed: true,
+            judged: true,
+            reason: `The same days. ${MARKERS.judgeReason}`,
+            answer: `From Monday to Friday. ${MARKERS.agentAnswer}`,
+            retrieved_item_ids: [ITEM],
+            reference_retrieved: true,
+            best_score: expect.closeTo(0.9, 9) as number,
+          },
+        ],
+      },
+      usage: ROUND_USAGE,
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expect(aiEvaluateResultSchema.safeParse((result as { result: unknown }).result).success).toBe(
+      true,
+    );
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      job_id: "job-1",
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      mode: "full",
+      questions: 1,
+      evaluated: 1,
+      passed: 1,
+      handoffs: 0,
+      judged: 1,
+      changes: 0,
+      model_calls: 2,
+      ...ROUND_USAGE,
+    });
+    expectNoMarker(everything());
+  });
+
+  it("ai.evaluate in review: the pending text is what the agent reads, and the copy is not written", async () => {
+    const { gateway, vectors, indexer, processor, published, everything } = realSetup([
+      response(`From Monday to Saturday. ${MARKERS.agentAnswer}`),
+      response(JSON.stringify({ passed: false, reason: `Another day. ${MARKERS.judgeReason}` }), {
+        model: "gpt-4o",
+      }),
+    ]);
+    // The text of the pending change of the request, as the index worker would index it.
+    vectors.vector(
+      [
+        `What are the opening hours? ${MARKERS.question}`,
+        `hours, ${MARKERS.keyword}`,
+        `Monday to Saturday. ${MARKERS.answer}`,
+      ].join("\n"),
+      scored(0.95),
+    );
+
+    await processor(makeJob(request("ai.evaluate", reviewPayload())));
+
+    const system = gateway.calls[0]!.messages[0]!.content;
+    expect(system).toContain("Monday to Saturday.");
+    // The published text of the changed item is left out of the search.
+    expect(system).not.toContain(MARKERS.published);
+    expect(published().data).toMatchObject({
+      status: "done",
+      result: {
+        results: [
+          {
+            evaluated: true,
+            outcome: "answered",
+            passed: false,
+            judged: true,
+            retrieved_item_ids: [ITEM],
+            best_score: expect.closeTo(0.95, 9) as number,
+          },
+        ],
+      },
+      usage: ROUND_USAGE,
+    });
+    expect(indexer.upsert).not.toHaveBeenCalled();
+    expectNoMarker(everything());
+  });
+
+  it("ai.evaluate: a round that fails publishes failed with what it spent, and no text is anywhere", async () => {
+    const { processor, published, everything } = realSetup([
+      response(`From Monday to Friday. ${MARKERS.agentAnswer}`),
+      response(`I think it passes. ${MARKERS.judgeReason}`, { model: "gpt-4o" }),
+      response(`It passes. ${MARKERS.judgeReason}`, { model: "gpt-4o" }),
+    ]);
+
+    const failure = await processor(
+      makeJob(request("ai.evaluate", evaluatePayload()), { attemptsMade: 0, attempts: 3 }),
+    ).catch((e: unknown) => e);
+
+    // The judge answered out of the format twice: failed at once, without retry.
+    expect(failure).toBeInstanceOf(UnrecoverableError);
+    expect((failure as Error).message).not.toContain("MARKER-");
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "failed",
+      error: { code: "llm_invalid_output", message: KNOWLEDGE_ERROR_MESSAGES.llm_invalid_output },
+      // One answer and two judgements; the model named is the one that answers.
+      usage: {
+        input_tokens: 3600,
+        output_tokens: 255,
+        cost_usd_micros: 231 + 2 * 3850,
+        model: "openai/gpt-4o-mini",
+      },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+
+  it("ai.evaluate: a search that cannot be made fails the round with its code, and the text of the provider is nowhere", async () => {
+    const { vectors, processor, published, everything } = realSetup([]);
+    vectors.embed.mockRejectedValueOnce(
+      Object.assign(new Error(`embedder echoed: ${MARKERS.error} ${MARKERS.question}`), {
+        name: "LLMProviderError",
+        statusCode: 503,
+      }),
+    );
+
+    const failure = await processor(makeJob(request("ai.evaluate", evaluatePayload()))).catch(
+      (e: unknown) => e,
+    );
+
+    expect(failure).toBeInstanceOf(KnowledgeTaskError);
+    expect(`${(failure as Error).message} ${(failure as Error).stack ?? ""}`).not.toContain(
+      "MARKER-",
+    );
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "failed",
+      error: { code: "embedding_failed", message: KNOWLEDGE_ERROR_MESSAGES.embedding_failed },
     });
     expectNoMarker(JSON.stringify(result));
     expectNoMarker(everything());
@@ -2361,21 +2797,23 @@ describe("startKnowledgeBatchWorker", () => {
   it.each([
     ["the batch queue", "batchWorker"],
     ["the requests queue", "requestsWorker"],
-  ] as const)("ai.evaluate on %s is answered failed with internal still", async (_label, which) => {
+  ] as const)("ai.evaluate on %s runs the round", async (_label, which) => {
     const made = start();
 
-    const failure = await made[which]
-      .processor(makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 }))
-      .catch((e: unknown) => e);
+    await made[which].processor(
+      makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 }),
+    );
 
-    expect(failure).toBeInstanceOf(UnrecoverableError);
+    expect(made.tasks.evaluate).toHaveBeenCalledWith(ORG, evaluatePayload());
     expect(made.add).toHaveBeenCalledTimes(1);
+    expect(made.add.mock.calls[0]?.[0]).toBe("ai.evaluate");
     expect(made.add.mock.calls[0]?.[1]).toEqual({
       request_id: REQUEST_ID,
       organization_id: ORG,
       kind: "ai.evaluate",
-      status: "failed",
-      error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      status: "done",
+      result: EVALUATE_RESULT,
+      usage: USAGE,
     });
   });
 
