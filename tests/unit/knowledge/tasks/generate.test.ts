@@ -266,7 +266,7 @@ describe("ai.generate_questions: questions for the items", () => {
       properties: {
         questions: {
           type: "array",
-          maxItems: 30,
+          maxItems: 15,
           items: {
             type: "object",
             properties: {
@@ -326,23 +326,45 @@ describe("ai.generate_questions: the items go in groups", () => {
     const ids = Array.from({ length: 10 }, (_unused, index) => id(index + 1));
     const { deps, gateway } = setup([written()]);
 
-    await generateQuestions(deps, ORG, payload({ items: ids.map((i) => item(i, { want: 3 })) }));
+    await generateQuestions(deps, ORG, payload({ items: ids.map((i) => item(i, { want: 1 })) }));
 
     expect(gateway.calls).toHaveLength(1);
     expect(blockIds(userOf(gateway, 0), "item_question")).toEqual(ids);
   });
 
-  it("a group asks for 30 questions at most: items that ask for many make smaller groups", async () => {
+  it("a group asks for 15 questions at most: items that ask for many make smaller groups", async () => {
     const ids = Array.from({ length: 10 }, (_unused, index) => id(index + 1));
     const { deps, gateway } = setup([written(), written(), written(), written()]);
 
-    // 8 questions each: three items ask for 24, and a fourth would pass 30.
-    await generateQuestions(deps, ORG, payload({ items: ids.map((i) => item(i, { want: 8 })) }));
+    // 5 questions each: three items ask for 15, and a fourth would pass it.
+    await generateQuestions(deps, ORG, payload({ items: ids.map((i) => item(i, { want: 5 })) }));
 
-    expect(GENERATE_GROUP_MAX_QUESTIONS).toBe(30);
+    expect(GENERATE_GROUP_MAX_QUESTIONS).toBe(15);
     expect(
       gateway.calls.map((_call, index) => blockIds(userOf(gateway, index), "item_want")),
     ).toEqual([ids.slice(0, 3), ids.slice(3, 6), ids.slice(6, 9), ids.slice(9)]);
+  });
+
+  it("an item that asks for the most makes a group of its own, and 15 questions fit in one", async () => {
+    const { deps, gateway } = setup([written(), written(), written()]);
+
+    // 8 and 8 would be 16; 8 and 7 are exactly 15.
+    await generateQuestions(
+      deps,
+      ORG,
+      payload({
+        items: [
+          item(id(1), { want: 8 }),
+          item(id(2), { want: 8 }),
+          item(id(3), { want: 7 }),
+          item(id(4), { want: 1 }),
+        ],
+      }),
+    );
+
+    expect(
+      gateway.calls.map((_call, index) => blockIds(userOf(gateway, index), "item_want")),
+    ).toEqual([[id(1)], [id(2), id(3)], [id(4)]]);
   });
 
   it("an item_id that comes twice is one item: the first, and the later ones are ignored", async () => {
@@ -492,6 +514,38 @@ describe("ai.generate_questions: no question twice", () => {
     });
   });
 
+  it("the own question of its item is a repeat too, however it is written", async () => {
+    const { deps } = setup([
+      written(
+        [ITEM_A, "what are the  OPENING hours?"],
+        [ITEM_A, "when do you open?"],
+        [ITEM_B, " Where can I park? "],
+        [ITEM_B, "is there a garage?"],
+      ),
+    ]);
+
+    const outcome = await generateQuestions(
+      deps,
+      ORG,
+      payload({
+        items: [
+          item(ITEM_A, { want: 1 }),
+          item(ITEM_B, { question: "Where can I park?", want: 1 }),
+        ],
+      }),
+    );
+
+    // Neither item listed it as existing: the item itself asks it already.
+    // Left out, it does not use up what the item asked for.
+    expect(outcome.result).toEqual({
+      questions: [
+        { text: "when do you open?", item_id: ITEM_A },
+        { text: "is there a garage?", item_id: ITEM_B },
+      ],
+      dropped: 2,
+    });
+  });
+
   it("so is a question another item already has, of the same group or of a later one", async () => {
     const ids = Array.from({ length: 11 }, (_unused, index) => id(index + 1));
     const { deps } = setup([
@@ -503,9 +557,10 @@ describe("ai.generate_questions: no question twice", () => {
       deps,
       ORG,
       payload({
+        // One question each: ten items in the first group, the last in a second.
         items: ids.map((itemId, index) =>
           item(itemId, {
-            want: 3,
+            want: 1,
             existing:
               index === 1 ? ["Is there parking?"] : index === 10 ? ["Can I pay by card?"] : [],
           }),
@@ -877,10 +932,11 @@ describe("ai.generate_questions: an answer out of the format", () => {
       written([ids[10]!, "the last one"]),
     ]);
 
+    // One question each: ten items in the first group, the last in a second.
     const outcome = await generateQuestions(
       deps,
       ORG,
-      payload({ items: ids.map((itemId) => item(itemId)) }),
+      payload({ items: ids.map((itemId) => item(itemId, { want: 1 })) }),
     );
 
     expect(gateway.calls).toHaveLength(3);

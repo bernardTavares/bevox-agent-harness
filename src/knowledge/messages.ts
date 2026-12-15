@@ -700,7 +700,11 @@ export const aiGeneratedQuestionSchema = z.strictObject({
 export const aiGenerateQuestionsResultSchema = z.strictObject({
   /** May be empty: everything the model wrote was left out. */
   questions: z.array(aiGeneratedQuestionSchema).max(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS),
-  /** Questions the model wrote that were left out: repeated, or answered by the base. */
+  /**
+   * Every question the model wrote that was left out: a repeated one, one
+   * the base answers, one for an item that was not asked about, the surplus
+   * over what was asked for, and a blank or too long one.
+   */
   dropped: z.number().int().min(0),
 });
 

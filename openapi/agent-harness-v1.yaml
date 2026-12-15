@@ -3979,7 +3979,10 @@ components:
           minimum: 0
           description: |
             Quantas perguntas que o modelo escreveu ficaram de fora, 0 ou
-            mais: as repetidas, e as que a base responde.
+            mais. Conta toda pergunta escrita que não está em `questions`:
+            a repetida, a que a base responde, a escrita para um item sobre
+            o qual não se perguntou, a que passa do que foi pedido e a que
+            veio em branco ou longa demais.
           example: 1
       example:
         questions:

@@ -14,9 +14,9 @@
  * and counted in `dropped`, when:
  *  - it names an item that is not of its group;
  *  - once trimmed it is empty or longer than a question can be;
- *  - it is a repeat: equal, but for case and spaces, to a question the
- *    request lists as existing (of any item, or outside the base) or to one
- *    this request already kept;
+ *  - it is a repeat: equal, but for case and spaces, to the own question of
+ *    its item, to a question the request lists as existing (of any item, or
+ *    outside the base) or to one this request already kept;
  *  - its item, or the part outside the base, already has as many questions
  *    as it asked for;
  *  - it was written as one the base does not answer and a search of the
@@ -64,20 +64,22 @@ import {
 export const GENERATE_GROUP_MAX_ITEMS = 10;
 
 /**
- * Questions one call is asked for, at most: ten items at three questions
- * each. Items that ask for more make a smaller group, so that what a call
- * has to write stays well under `GENERATE_MAX_TOKENS` however much each item
- * asks for.
+ * Questions one call is asked for, at most. Every model call has the request
+ * timeout of the process (`LLM_REQUEST_TIMEOUT_MS`, 30 seconds by default),
+ * and thirty questions with the ids of their items can pass it on a slow
+ * model: fifteen stay well within it. Items that ask for more make a smaller
+ * group, so what a call has to write is bounded however much each item asks
+ * for, and stays well under `GENERATE_MAX_TOKENS`.
  */
-export const GENERATE_GROUP_MAX_QUESTIONS = 30;
+export const GENERATE_GROUP_MAX_QUESTIONS = 15;
 
 /** Questions of published items read from the copy to show what the base covers. */
 export const GENERATE_COVERED_FROM_COPY = 60;
 
 /**
- * Output tokens of one call about items. Thirty short questions, each with
- * the id of its item and the JSON around it, are about half of it; it stays
- * under the 4,096 output tokens some models stop at.
+ * Output tokens of one call about items. Fifteen short questions, each with
+ * the id of its item and the JSON around it, are about a quarter of it; it
+ * stays under the 4,096 output tokens some models stop at.
  */
 export const GENERATE_MAX_TOKENS = 4000;
 
@@ -228,11 +230,17 @@ function keepForItems(
 ): void {
   const groupIds = givenIds(group.map((item) => item.item_id));
   const room = new Map(group.map((item) => [item.item_id, item.want]));
+  // What each item asks already: a test question that only repeats it tests nothing.
+  const own = new Map(group.map((item) => [item.item_id, normalizeQuestion(item.question)]));
   for (const question of written) {
     const itemId = resolveGivenId(groupIds, question.item_id);
     const text = selection.usable(question.text);
     const left = itemId === undefined ? 0 : (room.get(itemId) ?? 0);
     if (itemId === undefined || text === null || left <= 0) {
+      selection.drop();
+      continue;
+    }
+    if (normalizeQuestion(text) === own.get(itemId)) {
       selection.drop();
       continue;
     }
