@@ -266,3 +266,55 @@ Leva `request_id`, `organization_id` e `kind` do pedido, mais `status`:
 O harness publica `failed` quando a última tentativa falha. Para um pedido fora
 do formato ele publica `failed` na hora, sem nova tentativa. Um pedido de que
 não dá para ler `request_id`, `organization_id` e `kind` não tem resultado.
+
+## Tarefas que chamam um modelo (contrato 1.4.0)
+
+As mesmas duas filas levam três pedidos que não mexem na cópia de busca: eles
+a leem e chamam um modelo de linguagem. O envelope é o mesmo (`request_id`,
+`organization_id`, `kind`, `payload`), o nome do job é o `kind`, e a resposta
+chega na fila de resultados. O contrato 1.4.0 é aditivo: quem consome o 1.3.0
+continua válido.
+
+Contrato: seção "Tarefas que chamam um modelo" de `info.description` e os
+schemas `KnowledgeAiSuggestAnswerPayload`, `KnowledgeAiValidatePayload`,
+`KnowledgeAiTriagePayload`, `KnowledgeAiSuggestAnswerResult`,
+`KnowledgeAiValidateResult`, `KnowledgeAiTriageResult` e `KnowledgeUsage` em
+`openapi/agent-harness-v1.yaml`.
+
+| `kind` | `payload` (todos os campos obrigatórios; `null` onde pode faltar) | `result` quando `done` |
+|---|---|---|
+| `ai.suggest_answer` | `question` (1 a 500), `category` (1 a 80, ou null), `locale` (etiqueta de idioma, 2 a 35), `instructions` (0 a 8000: o que a organização escreveu para o próprio agente), `services` (até 50: `name`, `duration_minutes`, `price_amount` ou null, `currency` de 3 letras) | `suggestion` (1 a 4000), `missing` (até 5 frases: o que faltou), `used_item_ids` (até 5), `compared` |
+| `ai.validate` | `item_id`, `version_id`, `question`, `answer` (ou null), `category` (ou null), `keywords`, `sensitive`, `locale` | `verdict` (`consistent` ou `findings`), `compared` (0 a 20), `findings` (até 20: `type` entre `contradiction`, `overlap` e `ambiguity`, `item_id`, `explanation` de 1 a 500) |
+| `ai.triage` | `text` (1 a 1000: a busca que não achou nada), `locale`, `candidates` (até 200: `item_id`, `question`) | `{ outcome: "match", item_id }`, ou `{ outcome: "new", question, category }`, ou `{ outcome: "discard", reason }` com `reason` entre `not_a_question`, `personal_data` e `unclear` |
+
+O que quem produz o pedido precisa saber:
+
+- **O resultado leva conteúdo.** Os resultados dos pedidos `index.*` continuam
+  sem conteúdo nenhum; os de `ai.*` levam o que a tarefa produziu.
+- **`usage` no resultado**, quando o modelo respondeu, em `done` e em `failed`:
+  `input_tokens`, `output_tokens`, `cost_usd_micros` (milionésimos de dólar; `null`
+  para um modelo fora da tabela de preços) e `model`. Não vem num `ai.validate`
+  sem nada para comparar (`compared: 0`: nenhum modelo é chamado) nem numa falha
+  anterior à primeira resposta.
+- **Códigos de erro novos:** `llm_failed` (o modelo não pôde ser chamado, ou
+  falhou; inclui o processo sem modelo configurado para essas tarefas) e
+  `llm_invalid_output` (o modelo respondeu fora do formato duas vezes no mesmo
+  pedido).
+- **Quando a resposta chega:** `invalid_payload`, `llm_invalid_output` e o
+  `llm_failed` de um processo sem modelo saem na hora, qualquer que seja o
+  `attempts` do job. Os outros só saem na última tentativa.
+- **Opções do job:** para os pedidos que uma pessoa espera na tela
+  (`ai.suggest_answer`, `ai.validate`), 1 ou 2 tentativas com espera curta. Para
+  `ai.triage`, 3 tentativas, e a retenção do job definida por quem produz:
+  apagado ao terminar e guardado no máximo 1 hora na falha, porque `text` é fala
+  de cliente.
+- **Prazo é de quem produz.** Uma tentativa costuma levar de poucos segundos a
+  uns 15; no pior caso, com o provedor lento, alguns minutos. Um resultado pode
+  chegar depois de o prazo de quem pediu ter vencido e deve ser ignorado.
+- **Um harness 1.3.0 não responde** aos pedidos novos: só o prazo de quem pediu
+  encerra o pedido.
+- **O que a triagem garante:** um `match` só nomeia uma candidata do pedido; uma
+  pergunta `new` que ainda traga um e-mail ou uma sequência de 7 dígitos ou mais
+  volta como `discard` com `personal_data`.
+- **Nada disso é instrução para o modelo:** `instructions`, perguntas, respostas
+  e o texto da busca entram na chamada como dado delimitado.

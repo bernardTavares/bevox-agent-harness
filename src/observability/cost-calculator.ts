@@ -90,6 +90,15 @@ export function calculateCostMicros(
   return Math.round((promptTokens * pricing.prompt + completionTokens * pricing.completion) / 100);
 }
 
+/**
+ * Whether the price table has the model. Both cost figures are 0 for a model
+ * that is not there, so this is what tells "no estimate" from "it cost
+ * nothing". It never warns.
+ */
+export function isModelPriced(model: string): boolean {
+  return pricingFor(model) !== undefined;
+}
+
 /** Test hook: reset the once-per-model warning cache. */
 export function _resetWarnedModelsForTest(): void {
   warnedModels.clear();

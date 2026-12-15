@@ -108,6 +108,101 @@ describe("PgFaqIndexStore.read", () => {
   });
 });
 
+describe("PgFaqIndexStore.readItems", () => {
+  function itemRow(over: Record<string, unknown> = {}) {
+    return {
+      item_id: ITEM,
+      title: "What are the opening hours?",
+      content: "What are the opening hours?\nhours\nMonday to Friday.",
+      metadata: { item_id: ITEM, version_id: "v", sensitive: false, category: null, revision: 3 },
+      ...over,
+    };
+  }
+
+  it("reads the live documents of the given items, by organization and source faq, in one statement", async () => {
+    const { pool, calls } = makePool({
+      "FROM rag_documents": {
+        rows: [
+          itemRow(),
+          itemRow({
+            item_id: OTHER_ITEM,
+            title: "Where can I park?",
+            content: "Where can I park?\nThere is a garage next door.",
+            metadata: { item_id: OTHER_ITEM, sensitive: true },
+          }),
+        ],
+      },
+    });
+    const store = new PgFaqIndexStore(pool as never);
+
+    const items = await store.readItems(ORG, [ITEM, OTHER_ITEM]);
+
+    expect(pool.connect).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sql).toContain("d.organization_id = $1");
+    expect(calls[0]?.sql).toContain("d.source = $2");
+    expect(calls[0]?.sql).toContain("d.external_id = ANY($3::text[])");
+    expect(calls[0]?.params).toEqual([ORG, FAQ_SOURCE, [ITEM, OTHER_ITEM]]);
+    expect(items).toEqual([
+      {
+        itemId: ITEM,
+        question: "What are the opening hours?",
+        content: "What are the opening hours?\nhours\nMonday to Friday.",
+        sensitive: false,
+      },
+      {
+        itemId: OTHER_ITEM,
+        question: "Where can I park?",
+        content: "Where can I park?\nThere is a garage next door.",
+        sensitive: true,
+      },
+    ]);
+  });
+
+  it("only reads a document that has chunks: a tombstone has none", async () => {
+    const { pool, calls } = makePool();
+
+    expect(await new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM])).toEqual([]);
+    expect(calls[0]?.sql).toContain(
+      "EXISTS (SELECT 1 FROM rag_chunks c WHERE c.document_id = d.id)",
+    );
+  });
+
+  it("asks the database nothing for an empty list", async () => {
+    const { pool, calls } = makePool();
+
+    expect(await new PgFaqIndexStore(pool as never).readItems(ORG, [])).toEqual([]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["no metadata at all", null],
+    ["no sensitive key", { item_id: ITEM }],
+    ["a sensitive that is not the boolean true", { sensitive: "true" }],
+  ])("an item with %s is not sensitive", async (_label, metadata) => {
+    const { pool } = makePool({ "FROM rag_documents": { rows: [itemRow({ metadata })] } });
+
+    const items = await new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM]);
+
+    expect(items[0]?.sensitive).toBe(false);
+  });
+
+  it("a document with no title has an empty question", async () => {
+    const { pool } = makePool({ "FROM rag_documents": { rows: [itemRow({ title: null })] } });
+
+    const items = await new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM]);
+
+    expect(items[0]?.question).toBe("");
+  });
+
+  it("passes the error of the database on", async () => {
+    const boom = new Error("connection lost");
+    const { pool } = makePool({ "FROM rag_documents": boom });
+
+    await expect(new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM])).rejects.toBe(boom);
+  });
+});
+
 describe("PgFaqIndexStore.withItem", () => {
   it("runs the work in one transaction on one client, under a lock of the organization and the item", async () => {
     const { pool, client, calls, sqls } = makePool({

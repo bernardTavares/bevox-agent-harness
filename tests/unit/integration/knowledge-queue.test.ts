@@ -39,12 +39,19 @@ import {
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../../../src/knowledge/indexer.js";
 import {
   KNOWLEDGE_ERROR_MESSAGES,
+  aiSuggestAnswerResultSchema,
+  aiTriageResultSchema,
+  aiValidateResultSchema,
   indexDeleteResultSchema,
   indexReconcileResultSchema,
   indexUpsertResultSchema,
   knowledgeResultSchema,
   type KnowledgeResult,
 } from "../../../src/knowledge/messages.js";
+import { KnowledgeTaskError } from "../../../src/knowledge/tasks/errors.js";
+import { createKnowledgeTasks, type KnowledgeTasks } from "../../../src/knowledge/tasks/tasks.js";
+import { FakeLLMGateway } from "../../fakes/llm-gateway.fake.js";
+import { item, makeCopy, response } from "../knowledge/tasks/helpers.js";
 
 // Made-up ids: the right shape for a UUID and nothing else.
 const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
@@ -53,13 +60,57 @@ const ITEM = "33333333-3333-4333-8333-333333333333";
 const OTHER_ITEM = "55555555-5555-4555-8555-555555555555";
 const VERSION = "44444444-4444-4444-8444-444444444444";
 
-// Strings that must never reach a log line or a result.
+// Strings that must never reach a log line. What a request or a failure
+// carries (the first nine) never reaches a result either. What a task that
+// calls a model produced (the last five) is carried by the result of an
+// `ai.*` kind, and by no log line.
 const MARKERS = {
   question: "MARKER-QUESTION-TEXT",
   answer: "MARKER-ANSWER-TEXT",
   keyword: "MARKER-KEYWORD-TEXT",
   category: "MARKER-CATEGORY-TEXT",
   error: "MARKER-ERROR-TEXT",
+  instructions: "MARKER-INSTRUCTIONS-TEXT",
+  service: "MARKER-SERVICE-TEXT",
+  search: "MARKER-SEARCH-TEXT",
+  published: "MARKER-PUBLISHED-ITEM-TEXT",
+  suggestion: "MARKER-SUGGESTION-TEXT",
+  missing: "MARKER-MISSING-TEXT",
+  explanation: "MARKER-EXPLANATION-TEXT",
+  newQuestion: "MARKER-NEW-QUESTION-TEXT",
+  newCategory: "MARKER-NEW-CATEGORY-TEXT",
+};
+
+/** What one model call used, as a task reports it. */
+const USAGE = {
+  input_tokens: 1200,
+  output_tokens: 85,
+  cost_usd_micros: 231,
+  model: "gpt-4o-mini",
+};
+
+// What the fake tasks answer: the content of each carries a marker.
+const SUGGEST_RESULT = {
+  suggestion: `Yes, on Saturdays too. ${MARKERS.suggestion}`,
+  missing: [`The hours on holidays ${MARKERS.missing}`],
+  used_item_ids: [OTHER_ITEM],
+  compared: 3,
+};
+const VALIDATE_RESULT = {
+  verdict: "findings" as const,
+  compared: 4,
+  findings: [
+    {
+      type: "contradiction" as const,
+      item_id: OTHER_ITEM,
+      explanation: `The published item gives another hour. ${MARKERS.explanation}`,
+    },
+  ],
+};
+const TRIAGE_RESULT = {
+  outcome: "new" as const,
+  question: `Do you open on Saturdays? ${MARKERS.newQuestion}`,
+  category: MARKERS.newCategory,
 };
 
 function upsertPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -72,6 +123,48 @@ function upsertPayload(over: Record<string, unknown> = {}): Record<string, unkno
     keywords: ["hours", MARKERS.keyword],
     category: MARKERS.category,
     sensitive: false,
+    ...over,
+  };
+}
+
+// Invented content: no organization, service or person is real.
+function suggestPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    question: `Do you open on Saturdays? ${MARKERS.question}`,
+    category: MARKERS.category,
+    locale: "pt-BR",
+    instructions: `Answer in a friendly tone. ${MARKERS.instructions}`,
+    services: [
+      {
+        name: `Consultation ${MARKERS.service}`,
+        duration_minutes: 30,
+        price_amount: 120.5,
+        currency: "BRL",
+      },
+    ],
+    ...over,
+  };
+}
+
+function validatePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    item_id: ITEM,
+    version_id: VERSION,
+    question: `What are the opening hours? ${MARKERS.question}`,
+    answer: `Monday to Friday. ${MARKERS.answer}`,
+    category: MARKERS.category,
+    keywords: ["hours", MARKERS.keyword],
+    sensitive: false,
+    locale: "pt-BR",
+    ...over,
+  };
+}
+
+function triagePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    text: `do you open on saturday ${MARKERS.search}`,
+    locale: "pt-BR",
+    candidates: [{ item_id: OTHER_ITEM, question: `Do you open on weekends? ${MARKERS.question}` }],
     ...over,
   };
 }
@@ -110,6 +203,24 @@ function makeIndexer(): FakeIndexer {
   };
 }
 
+type FakeTasks = {
+  [K in keyof KnowledgeTasks]: Mock<KnowledgeTasks[K]>;
+};
+
+function makeTasks(): FakeTasks {
+  return {
+    suggestAnswer: vi.fn<KnowledgeTasks["suggestAnswer"]>(async () => ({
+      result: SUGGEST_RESULT,
+      usage: USAGE,
+    })),
+    validate: vi.fn<KnowledgeTasks["validate"]>(async () => ({
+      result: VALIDATE_RESULT,
+      usage: USAGE,
+    })),
+    triage: vi.fn<KnowledgeTasks["triage"]>(async () => ({ result: TRIAGE_RESULT, usage: USAGE })),
+  };
+}
+
 const LEVELS = ["trace", "debug", "info", "warn", "error", "fatal"] as const;
 
 function makeLogger() {
@@ -129,12 +240,16 @@ function makeLogger() {
   return { logger: spies as unknown as Logger, spies, everything };
 }
 
-function setup() {
+/** `tasks: null` is a worker with no model for the tasks; a `KnowledgeTasks` replaces the fakes. */
+function setup(over: { tasks?: KnowledgeTasks | null } = {}) {
   const indexer = makeIndexer();
+  const tasks = makeTasks();
+  const given = over.tasks === undefined ? tasks : over.tasks;
   const add = vi.fn(async (_name: string, _data: KnowledgeResult, _opts?: unknown) => ({}));
   const { logger, spies, everything } = makeLogger();
   const processor = createKnowledgeProcessor({
     indexer,
+    ...(given === null ? {} : { tasks: given }),
     results: { add } as never,
     logger,
   });
@@ -144,7 +259,7 @@ function setup() {
     const [name, data, opts] = add.mock.calls[0]!;
     return { name, data, opts };
   };
-  return { indexer, add, logger, spies, everything, processor, published };
+  return { indexer, tasks, add, logger, spies, everything, processor, published };
 }
 
 function expectNoMarker(text: string): void {
@@ -320,6 +435,475 @@ describe("knowledge worker: invalid data", () => {
     // Not unrecoverable: the next attempt publishes the result.
     expect(failure).toBe(down);
     expect(failure).not.toBeInstanceOf(UnrecoverableError);
+  });
+});
+
+describe("knowledge worker: a request of a kind that calls a model", () => {
+  const aiRequests = [
+    ["ai.suggest_answer", suggestPayload(), "suggestAnswer", SUGGEST_RESULT],
+    ["ai.validate", validatePayload(), "validate", VALIDATE_RESULT],
+    ["ai.triage", triagePayload(), "triage", TRIAGE_RESULT],
+  ] as const;
+  const strictSchemas = {
+    "ai.suggest_answer": aiSuggestAnswerResultSchema,
+    "ai.validate": aiValidateResultSchema,
+    "ai.triage": aiTriageResultSchema,
+  };
+
+  it.each(aiRequests)(
+    "%s: runs its task and publishes a done result with the usage",
+    async (kind, payload, method, expected) => {
+      const { indexer, tasks, processor, published } = setup();
+
+      await processor(makeJob(request(kind, payload), { attempts: 3 }));
+
+      // The task of the kind, with the organization of the request and its payload.
+      expect(tasks[method]).toHaveBeenCalledTimes(1);
+      expect(tasks[method]).toHaveBeenCalledWith(ORG, payload);
+      for (const other of ["suggestAnswer", "validate", "triage"] as const) {
+        if (other !== method) expect(tasks[other]).not.toHaveBeenCalled();
+      }
+      // The search copy is left as it is.
+      expect(indexer.upsert).not.toHaveBeenCalled();
+      expect(indexer.delete).not.toHaveBeenCalled();
+      expect(indexer.reconcile).not.toHaveBeenCalled();
+
+      const { name, data: result, opts } = published();
+      expect(name).toBe(kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "done",
+        result: expected,
+        usage: USAGE,
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expect(strictSchemas[kind].safeParse((result as { result: unknown }).result).success).toBe(
+        true,
+      );
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it("a task that called no model publishes a done result with no usage", async () => {
+    const { tasks, processor, published } = setup();
+    tasks.validate.mockResolvedValueOnce({
+      result: { verdict: "consistent", compared: 0, findings: [] },
+    });
+
+    await processor(makeJob(request("ai.validate", validatePayload())));
+
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.validate",
+      status: "done",
+      result: { verdict: "consistent", compared: 0, findings: [] },
+    });
+    expect(result).not.toHaveProperty("usage");
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+  });
+
+  it("the data of the job decides, not its name", async () => {
+    const { indexer, tasks, processor, published } = setup();
+
+    await processor(makeJob(request("ai.triage", triagePayload()), { name: "index.reconcile" }));
+
+    expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(tasks.triage).toHaveBeenCalledTimes(1);
+    expect(published()).toMatchObject({
+      name: "ai.triage",
+      data: { kind: "ai.triage", status: "done" },
+    });
+  });
+
+  it("the result carries what the task produced, and nothing of the request", async () => {
+    const { processor, published } = setup();
+
+    await processor(makeJob(request("ai.suggest_answer", suggestPayload())));
+
+    const text = JSON.stringify(published().data);
+    expect(text).toContain(MARKERS.suggestion);
+    expect(text).toContain(MARKERS.missing);
+    for (const marker of [MARKERS.question, MARKERS.instructions, MARKERS.service]) {
+      expect(text).not.toContain(marker);
+    }
+  });
+
+  it.each([
+    ["a triage with no text", request("ai.triage", triagePayload({ text: undefined }))],
+    ["an unknown key in a triage payload", request("ai.triage", triagePayload({ contact: "x" }))],
+    ["a suggestion with the payload of a triage", request("ai.suggest_answer", triagePayload())],
+    ["a validation with a revision", request("ai.validate", validatePayload({ revision: 3 }))],
+  ])(
+    "%s: out of the format, it is answered with invalid_payload, as an index request is",
+    async (_label, data) => {
+      const { tasks, processor, published, everything } = setup();
+      // On the queue the data is JSON: an undefined key is not there.
+      const onTheWire = JSON.parse(JSON.stringify(data)) as { kind: string };
+
+      const failure = await processor(makeJob(onTheWire, { attempts: 3 })).catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      // No task runs, so no model is paid for.
+      expect(tasks.suggestAnswer).not.toHaveBeenCalled();
+      expect(tasks.validate).not.toHaveBeenCalled();
+      expect(tasks.triage).not.toHaveBeenCalled();
+      const { name, data: result } = published();
+      expect(name).toBe(onTheWire.kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: onTheWire.kind,
+        status: "failed",
+        error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expectNoMarker(everything());
+    },
+  );
+
+  it("an index request next to them still runs", async () => {
+    const { indexer, add, processor } = setup();
+
+    await processor(makeJob(request("ai.triage", triagePayload())));
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+
+    expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[0]?.[1]).toMatchObject({ kind: "ai.triage", status: "done" });
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
+    // The result of an index kind never carries usage.
+    expect(add.mock.calls[1]?.[1]).not.toHaveProperty("usage");
+  });
+});
+
+describe("knowledge worker: the result of a task is checked before it is published", () => {
+  it.each([
+    [
+      "ai.suggest_answer",
+      suggestPayload(),
+      "suggestAnswer",
+      { ...SUGGEST_RESULT, draft: `not of the contract ${MARKERS.suggestion}` },
+    ],
+    [
+      "ai.validate",
+      validatePayload(),
+      "validate",
+      // The list does not agree with the verdict.
+      { ...VALIDATE_RESULT, verdict: "consistent" },
+    ],
+    ["ai.triage", triagePayload(), "triage", { outcome: "new", question: "A question?" }],
+  ] as const)(
+    "%s: a result that is not the one of its kind is never published",
+    async (kind, payload, method, wrong) => {
+      const { tasks, add, processor, published } = setup();
+      tasks[method].mockResolvedValue({ result: wrong, usage: USAGE } as never);
+
+      // Not the last attempt: nothing is published.
+      const first = await processor(
+        makeJob(request(kind, payload), { attemptsMade: 0, attempts: 2 }),
+      ).catch((e: unknown) => e);
+      expect(first).toBeInstanceOf(Error);
+      expect(first).not.toBeInstanceOf(UnrecoverableError);
+      expect(add).not.toHaveBeenCalled();
+
+      // The last attempt: failed with internal, and the usage that was spent.
+      await processor(makeJob(request(kind, payload), { attemptsMade: 1, attempts: 2 })).catch(
+        () => undefined,
+      );
+      const { data: result } = published();
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+        usage: USAGE,
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expectNoMarker(JSON.stringify(result));
+    },
+  );
+});
+
+describe("knowledge worker: a task fails", () => {
+  const kinds = [
+    ["ai.suggest_answer", suggestPayload(), "suggestAnswer"],
+    ["ai.validate", validatePayload(), "validate"],
+    ["ai.triage", triagePayload(), "triage"],
+  ] as const;
+
+  it.each(kinds)(
+    "%s: llm_invalid_output is published at once and the job is not retried",
+    async (kind, payload, method) => {
+      const { tasks, processor, published } = setup();
+      tasks[method].mockRejectedValueOnce(
+        new KnowledgeTaskError("llm_invalid_output", { usage: USAGE }),
+      );
+
+      // The first of three attempts: another one would pay for the same answer.
+      const failure = await processor(
+        makeJob(request(kind, payload), { attemptsMade: 0, attempts: 3 }),
+      ).catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      const { name, data: result, opts } = published();
+      expect(name).toBe(kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: {
+          code: "llm_invalid_output",
+          message: KNOWLEDGE_ERROR_MESSAGES.llm_invalid_output,
+        },
+        usage: USAGE,
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  const provider = () =>
+    Object.assign(new Error(`provider echoed: ${MARKERS.error} ${MARKERS.instructions}`), {
+      name: "LLMProviderError",
+      statusCode: 503,
+    });
+  const failures = [
+    [
+      "the model call fails",
+      () => new KnowledgeTaskError("llm_failed", { cause: provider() }),
+      "llm_failed",
+      undefined,
+    ],
+    [
+      "the model call fails after an answer out of the format",
+      () => new KnowledgeTaskError("llm_failed", { usage: USAGE, cause: provider() }),
+      "llm_failed",
+      USAGE,
+    ],
+    [
+      "the search cannot embed",
+      () => new KnowledgeTaskError("embedding_failed", { cause: provider() }),
+      "embedding_failed",
+      undefined,
+    ],
+    [
+      "the copy cannot be read",
+      () =>
+        new KnowledgeTaskError("store_failed", { cause: new Error(`database: ${MARKERS.error}`) }),
+      "store_failed",
+      undefined,
+    ],
+    ["any other error", () => new TypeError(`bug: ${MARKERS.error}`), "internal", undefined],
+    ["something that is not an Error", () => `text: ${MARKERS.error}`, "internal", undefined],
+  ] as const;
+
+  it.each(failures)(
+    "%s: before the last attempt nothing is published and the error passes on",
+    async (_label, makeError) => {
+      const { tasks, add, processor } = setup();
+      const boom: unknown = makeError();
+      tasks.suggestAnswer.mockRejectedValueOnce(boom);
+
+      const failure = await processor(
+        makeJob(request("ai.suggest_answer", suggestPayload()), { attemptsMade: 1, attempts: 3 }),
+      ).catch((e: unknown) => e);
+
+      expect(failure).toBe(boom);
+      expect(failure).not.toBeInstanceOf(UnrecoverableError);
+      expect(add).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(failures)(
+    "%s: on the last attempt it publishes failed with its code, and the usage when a model answered",
+    async (_label, makeError, code, usage) => {
+      const { tasks, processor, published } = setup();
+      const boom: unknown = makeError();
+      tasks.suggestAnswer.mockRejectedValueOnce(boom);
+
+      const failure = await processor(
+        makeJob(request("ai.suggest_answer", suggestPayload()), { attemptsMade: 2, attempts: 3 }),
+      ).catch((e: unknown) => e);
+
+      expect(failure).toBe(boom);
+      const { name, data: result, opts } = published();
+      expect(name).toBe("ai.suggest_answer");
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: "ai.suggest_answer",
+        status: "failed",
+        error: { code, message: KNOWLEDGE_ERROR_MESSAGES[code] },
+        ...(usage === undefined ? {} : { usage }),
+      });
+      if (usage === undefined) expect(result).not.toHaveProperty("usage");
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      // The sentence is fixed: never the text of the provider or of the database.
+      expectNoMarker(JSON.stringify(result));
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it("a job with no attempts option has one attempt: the first failure is the last", async () => {
+    const { tasks, processor, published } = setup();
+    tasks.triage.mockRejectedValueOnce(new KnowledgeTaskError("llm_failed"));
+
+    await expect(processor(makeJob(request("ai.triage", triagePayload())))).rejects.toBeInstanceOf(
+      KnowledgeTaskError,
+    );
+
+    expect(published().data).toMatchObject({
+      kind: "ai.triage",
+      status: "failed",
+      error: { code: "llm_failed" },
+    });
+  });
+
+  it("a done result that cannot be published fails the job with the error of the queue", async () => {
+    const { tasks, add, processor } = setup();
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+    const job = makeJob(request("ai.validate", validatePayload()), { attempts: 3 });
+
+    const failure = await processor(job).catch((e: unknown) => e);
+
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
+
+    // The retry runs the task again and publishes.
+    await processor(job);
+    expect(tasks.validate).toHaveBeenCalledTimes(2);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "ai.validate", status: "done" });
+  });
+
+  it("an llm_invalid_output result that cannot be published fails the job so that it is retried", async () => {
+    const { tasks, add, processor } = setup();
+    tasks.triage.mockRejectedValueOnce(new KnowledgeTaskError("llm_invalid_output"));
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+
+    const failure = await processor(
+      makeJob(request("ai.triage", triagePayload()), { attempts: 3 }),
+    ).catch((e: unknown) => e);
+
+    // Not unrecoverable: without a retry the backend would get no answer.
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
+  });
+});
+
+describe("knowledge worker: a worker with no model for the tasks", () => {
+  const kinds = [
+    ["ai.suggest_answer", suggestPayload()],
+    ["ai.validate", validatePayload()],
+    ["ai.triage", triagePayload()],
+  ] as const;
+
+  it.each(kinds)(
+    "%s: publishes failed with llm_failed at once and fails the job without retry",
+    async (kind, payload) => {
+      const { indexer, processor, published } = setup({ tasks: null });
+
+      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
+        (e: unknown) => e,
+      );
+
+      // Another attempt would end the same way: the job is not retried.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(indexer.upsert).not.toHaveBeenCalled();
+      expect(indexer.delete).not.toHaveBeenCalled();
+      expect(indexer.reconcile).not.toHaveBeenCalled();
+      const { name, data: result, opts } = published();
+      expect(name).toBe(kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "llm_failed", message: KNOWLEDGE_ERROR_MESSAGES.llm_failed },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      // No model was called: the result carries no usage.
+      expect(result).not.toHaveProperty("usage");
+      expectNoMarker(JSON.stringify(result));
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it.each(kinds)(
+    "%s: logs the ids, the kind and the code, and no content",
+    async (kind, payload) => {
+      const { processor, spies, everything } = setup({ tasks: null });
+
+      await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(() => undefined);
+
+      expect(spies.warn).toHaveBeenCalledTimes(1);
+      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
+        job_id: "job-1",
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error_code: "llm_failed",
+      });
+      expect(spies.info).not.toHaveBeenCalled();
+      expect(spies.error).not.toHaveBeenCalled();
+      // The instructions, the questions and the customer's search text stay out of the log.
+      expectNoMarker(everything());
+    },
+  );
+
+  it("is retried when the failed result cannot be published", async () => {
+    const { add, processor } = setup({ tasks: null });
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+    const job = makeJob(request("ai.validate", validatePayload()), { attempts: 3 });
+
+    const failure = await processor(job).catch((e: unknown) => e);
+
+    // Not unrecoverable: the next attempt publishes the result.
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
+
+    await processor(job).catch(() => undefined);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({
+      kind: "ai.validate",
+      status: "failed",
+      error: { code: "llm_failed" },
+    });
+  });
+
+  it("an index request still runs", async () => {
+    const { indexer, add, processor } = setup({ tasks: null });
+
+    await processor(makeJob(request("ai.triage", triagePayload()))).catch(() => undefined);
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+
+    expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
+  });
+
+  it("an invalid request of one of the kinds is still an invalid_payload", async () => {
+    const { processor, published } = setup({ tasks: null });
+    const data = JSON.parse(
+      JSON.stringify(request("ai.triage", triagePayload({ text: undefined }))),
+    ) as unknown;
+
+    await processor(makeJob(data)).catch(() => undefined);
+
+    expect(published().data).toMatchObject({
+      status: "failed",
+      error: { code: "invalid_payload" },
+    });
   });
 });
 
@@ -625,6 +1209,486 @@ describe("knowledge worker: logs carry ids, the kind, the status, counts and the
   });
 });
 
+describe("knowledge worker: the logs of a task carry ids, counts, tokens, the model and codes", () => {
+  const ids = { job_id: "job-1", request_id: REQUEST_ID, organization_id: ORG };
+
+  it("a done suggestion logs how many items it looked at and what the model used", async () => {
+    const { processor, spies, everything } = setup();
+
+    await processor(makeJob(request("ai.suggest_answer", suggestPayload()), { attempts: 3 }));
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.suggest_answer",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      compared: 3,
+      used_items: 1,
+      missing: 1,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+    });
+    expect(spies.warn).not.toHaveBeenCalled();
+    expect(spies.error).not.toHaveBeenCalled();
+    // The suggestion is in the result, never in the log.
+    expectNoMarker(everything());
+  });
+
+  it("a done validation logs the item, the verdict and the counts", async () => {
+    const { processor, spies, everything } = setup();
+
+    await processor(makeJob(request("ai.validate", validatePayload()), { attempts: 3 }));
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.validate",
+      item_id: ITEM,
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      verdict: "findings",
+      compared: 4,
+      findings: 1,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+    });
+    expectNoMarker(everything());
+  });
+
+  it("a done triage logs the outcome and how many candidates it had", async () => {
+    const { processor, spies, everything } = setup();
+
+    await processor(makeJob(request("ai.triage", triagePayload()), { attempts: 3 }));
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.triage",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      outcome: "new",
+      candidates: 1,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+    });
+    // Neither the customer's search text nor the question made of it.
+    expectNoMarker(everything());
+  });
+
+  it("a discarded triage logs its reason, and a match logs no more than the outcome", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.triage
+      .mockResolvedValueOnce({
+        result: { outcome: "discard", reason: "personal_data" },
+        usage: USAGE,
+      })
+      .mockResolvedValueOnce({ result: { outcome: "match", item_id: OTHER_ITEM }, usage: USAGE });
+
+    await processor(makeJob(request("ai.triage", triagePayload())));
+    await processor(makeJob(request("ai.triage", triagePayload())));
+
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      status: "done",
+      outcome: "discard",
+      reason: "personal_data",
+    });
+    expect(spies.info.mock.calls[1]?.[0]).toMatchObject({ status: "done", outcome: "match" });
+    expect(spies.info.mock.calls[1]?.[0]).not.toHaveProperty("reason");
+  });
+
+  it("a task that called no model logs no token and no model", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.validate.mockResolvedValueOnce({
+      result: { verdict: "consistent", compared: 0, findings: [] },
+    });
+
+    await processor(makeJob(request("ai.validate", validatePayload())));
+
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.validate",
+      item_id: ITEM,
+      attempt: 1,
+      attempts: 1,
+      status: "done",
+      verdict: "consistent",
+      compared: 0,
+      findings: 0,
+    });
+  });
+
+  it("the cost of a model with no price is logged as null", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.triage.mockResolvedValueOnce({
+      result: { outcome: "discard", reason: "unclear" },
+      usage: { ...USAGE, cost_usd_micros: null, model: "some-new-model" },
+    });
+
+    await processor(makeJob(request("ai.triage", triagePayload())));
+
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      cost_usd_micros: null,
+      model: "some-new-model",
+    });
+  });
+
+  it("a failure that will be retried logs the code and the class of the cause, not its text", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.suggestAnswer.mockRejectedValueOnce(
+      new KnowledgeTaskError("llm_failed", {
+        usage: USAGE,
+        cause: Object.assign(
+          new Error(
+            `provider echoed: ${MARKERS.error} ${MARKERS.instructions} ${MARKERS.question}`,
+          ),
+          { name: "LLMProviderError", statusCode: 503 },
+        ),
+      }),
+    );
+
+    await processor(
+      makeJob(request("ai.suggest_answer", suggestPayload()), { attemptsMade: 0, attempts: 3 }),
+    ).catch(() => undefined);
+
+    expect(spies.warn).toHaveBeenCalledTimes(1);
+    expect(spies.warn.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.suggest_answer",
+      attempt: 1,
+      attempts: 3,
+      status: "retrying",
+      error_code: "llm_failed",
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+      cause_name: "LLMProviderError",
+      cause_code: "503",
+    });
+    expect(spies.error).not.toHaveBeenCalled();
+    expectNoMarker(everything());
+  });
+
+  it("a failure on the last attempt logs failed with the code, not the error text", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.validate.mockRejectedValueOnce(
+      new KnowledgeTaskError("store_failed", {
+        cause: Object.assign(new Error(`value "${MARKERS.question}" is too long`), {
+          code: "22001",
+        }),
+      }),
+    );
+
+    await processor(
+      makeJob(request("ai.validate", validatePayload()), { attemptsMade: 2, attempts: 3 }),
+    ).catch(() => undefined);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.validate",
+      item_id: ITEM,
+      attempt: 3,
+      attempts: 3,
+      status: "failed",
+      error_code: "store_failed",
+      cause_name: "Error",
+      cause_code: "22001",
+    });
+    expectNoMarker(everything());
+  });
+
+  it("an answer out of the format logs failed once, with what the calls spent", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.triage.mockRejectedValueOnce(
+      new KnowledgeTaskError("llm_invalid_output", {
+        usage: { ...USAGE, input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462 },
+      }),
+    );
+
+    await processor(
+      makeJob(request("ai.triage", triagePayload()), { attemptsMade: 0, attempts: 3 }),
+    ).catch(() => undefined);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.triage",
+      attempt: 1,
+      attempts: 3,
+      status: "failed",
+      error_code: "llm_invalid_output",
+      input_tokens: 2400,
+      output_tokens: 170,
+      cost_usd_micros: 462,
+      model: "gpt-4o-mini",
+    });
+    expect(spies.warn).not.toHaveBeenCalled();
+    expectNoMarker(everything());
+  });
+
+  it("a result that is not the one of its kind is not logged either", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.suggestAnswer.mockResolvedValueOnce({
+      result: { ...SUGGEST_RESULT, draft: MARKERS.answer },
+      usage: USAGE,
+    } as never);
+
+    await processor(makeJob(request("ai.suggest_answer", suggestPayload()))).catch(() => undefined);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toMatchObject({
+      kind: "ai.suggest_answer",
+      status: "failed",
+      error_code: "internal",
+      input_tokens: 1200,
+    });
+    expectNoMarker(everything());
+  });
+
+  it("a result that cannot be published logs the ids and the status, not the result", async () => {
+    const { add, processor, spies, everything } = setup();
+    add.mockRejectedValueOnce(
+      Object.assign(new Error(`cannot store ${MARKERS.suggestion}`), { code: "ECONNREFUSED" }),
+    );
+
+    await processor(makeJob(request("ai.suggest_answer", suggestPayload()), { attempts: 3 })).catch(
+      () => undefined,
+    );
+
+    expect(spies.warn).toHaveBeenCalledTimes(1);
+    expect(spies.warn.mock.calls[0]?.[0]).toMatchObject({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.suggest_answer",
+      status: "done",
+      cause_code: "ECONNREFUSED",
+    });
+    expect(spies.info).not.toHaveBeenCalled();
+    expectNoMarker(everything());
+  });
+});
+
+describe("knowledge worker: the real tasks, from the request to the result", () => {
+  /** The tasks as the process makes them, over a model and a search copy of the test. */
+  function realSetup(responses: Array<ReturnType<typeof response> | Error>) {
+    const copy = makeCopy([
+      item(OTHER_ITEM, {
+        content: `Do you open on weekends?\nOnly on Saturdays. ${MARKERS.published}`,
+      }),
+    ]);
+    const gateway = new FakeLLMGateway({ responses });
+    const made = setup({
+      tasks: createKnowledgeTasks({ gateway, retriever: copy.retriever, store: copy.store }),
+    });
+    return { ...made, gateway, copy };
+  }
+
+  /** Everything the model was sent, as text. */
+  const sent = (gateway: FakeLLMGateway): string => JSON.stringify(gateway.calls);
+
+  it("ai.suggest_answer: the model gets the content, the result carries the suggestion, the log carries neither", async () => {
+    const { gateway, copy, processor, published, spies, everything } = realSetup([
+      response(
+        JSON.stringify({
+          suggestion: `Yes, on Saturdays. ${MARKERS.suggestion}`,
+          missing: [`Holiday hours ${MARKERS.missing}`],
+          used_item_ids: [OTHER_ITEM],
+        }),
+      ),
+    ]);
+
+    await processor(makeJob(request("ai.suggest_answer", suggestPayload()), { attempts: 3 }));
+
+    // The model is given the request and the published item of the organization.
+    expect(copy.retrieve.mock.calls[0]?.[0]).toMatchObject({ organizationId: ORG, source: "faq" });
+    for (const marker of [
+      MARKERS.question,
+      MARKERS.category,
+      MARKERS.instructions,
+      MARKERS.service,
+      MARKERS.published,
+    ]) {
+      expect(sent(gateway)).toContain(marker);
+    }
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.suggest_answer",
+      status: "done",
+      result: {
+        suggestion: `Yes, on Saturdays. ${MARKERS.suggestion}`,
+        missing: [`Holiday hours ${MARKERS.missing}`],
+        used_item_ids: [OTHER_ITEM],
+        compared: 1,
+      },
+      usage: USAGE,
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      status: "done",
+      compared: 1,
+      used_items: 1,
+      missing: 1,
+      input_tokens: 1200,
+      model: "gpt-4o-mini",
+    });
+    expectNoMarker(everything());
+  });
+
+  it("ai.validate: the result carries the explanation, the log carries no content", async () => {
+    const { gateway, processor, published, everything } = realSetup([
+      response(
+        JSON.stringify({
+          verdict: "findings",
+          findings: [
+            {
+              type: "contradiction",
+              item_id: OTHER_ITEM,
+              explanation: `Another hour. ${MARKERS.explanation}`,
+            },
+          ],
+        }),
+      ),
+    ]);
+
+    await processor(makeJob(request("ai.validate", validatePayload()), { attempts: 3 }));
+
+    for (const marker of [MARKERS.question, MARKERS.answer, MARKERS.published]) {
+      expect(sent(gateway)).toContain(marker);
+    }
+    expect(published().data).toMatchObject({
+      status: "done",
+      result: {
+        verdict: "findings",
+        compared: 1,
+        findings: [{ item_id: OTHER_ITEM, explanation: `Another hour. ${MARKERS.explanation}` }],
+      },
+      usage: USAGE,
+    });
+    expectNoMarker(everything());
+  });
+
+  it("ai.triage: the result carries the clean question, the log carries no content", async () => {
+    const { gateway, processor, published, everything } = realSetup([
+      response(
+        JSON.stringify({
+          outcome: "new",
+          question: `Do you open on Saturdays? ${MARKERS.newQuestion}`,
+          category: MARKERS.newCategory,
+        }),
+      ),
+    ]);
+
+    await processor(makeJob(request("ai.triage", triagePayload()), { attempts: 3 }));
+
+    expect(sent(gateway)).toContain(MARKERS.search);
+    expect(published().data).toMatchObject({
+      status: "done",
+      result: {
+        outcome: "new",
+        question: `Do you open on Saturdays? ${MARKERS.newQuestion}`,
+        category: MARKERS.newCategory,
+      },
+    });
+    // The customer's search text is in no log line and in no result.
+    expectNoMarker(everything());
+    expect(JSON.stringify(published().data)).not.toContain(MARKERS.search);
+  });
+
+  it("ai.triage: a new question with personal data is published as a discard", async () => {
+    // An invented number: repeated digits.
+    const { processor, published, spies, everything } = realSetup([
+      response(
+        JSON.stringify({
+          outcome: "new",
+          question: "Can you call (11) 91111-1111?",
+          category: null,
+        }),
+      ),
+    ]);
+
+    await processor(makeJob(request("ai.triage", triagePayload())));
+
+    expect(published().data).toMatchObject({
+      status: "done",
+      result: { outcome: "discard", reason: "personal_data" },
+      usage: USAGE,
+    });
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      outcome: "discard",
+      reason: "personal_data",
+    });
+    expect(everything()).not.toContain("91111");
+  });
+
+  it("the model answers out of the format twice: failed at once, and what it wrote is nowhere", async () => {
+    const { gateway, processor, published, everything } = realSetup([
+      response(`Let me think. ${MARKERS.suggestion}`),
+      response(`Here it is: ${MARKERS.suggestion}`),
+    ]);
+
+    const failure = await processor(
+      makeJob(request("ai.suggest_answer", suggestPayload()), { attemptsMade: 0, attempts: 3 }),
+    ).catch((e: unknown) => e);
+
+    expect(failure).toBeInstanceOf(UnrecoverableError);
+    expect((failure as Error).message).not.toContain("MARKER-");
+    expect(gateway.calls).toHaveLength(2);
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.suggest_answer",
+      status: "failed",
+      error: { code: "llm_invalid_output", message: KNOWLEDGE_ERROR_MESSAGES.llm_invalid_output },
+      usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+
+  it("the provider fails: failed with llm_failed on the last attempt, and its text is nowhere", async () => {
+    const { processor, published, everything } = realSetup([
+      Object.assign(new Error(`OpenAI API error 500: ${MARKERS.error} ${MARKERS.search}`), {
+        name: "LLMProviderError",
+        statusCode: 500,
+      }),
+    ]);
+
+    const failure = await processor(makeJob(request("ai.triage", triagePayload()))).catch(
+      (e: unknown) => e,
+    );
+
+    expect(failure).toBeInstanceOf(KnowledgeTaskError);
+    // What BullMQ keeps of a failed job is the message and the stack.
+    expect(`${(failure as Error).message} ${(failure as Error).stack ?? ""}`).not.toContain(
+      "MARKER-",
+    );
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.triage",
+      status: "failed",
+      error: { code: "llm_failed", message: KNOWLEDGE_ERROR_MESSAGES.llm_failed },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+});
+
 describe("startKnowledgeWorker / createKnowledgeResultsQueue", () => {
   type FakeWorker = {
     queueName: string;
@@ -635,6 +1699,7 @@ describe("startKnowledgeWorker / createKnowledgeResultsQueue", () => {
 
   function start(over: { concurrency?: number } = {}) {
     const indexer = makeIndexer();
+    const tasks = makeTasks();
     const add = vi.fn(async () => ({}));
     const made = makeLogger();
     const connection = { url: "redis://localhost:6379" };
@@ -642,11 +1707,12 @@ describe("startKnowledgeWorker / createKnowledgeResultsQueue", () => {
       connection,
       requestsQueueName: "test.knowledge.requests",
       indexer,
+      tasks,
       results: { add } as never,
       logger: made.logger,
       ...over,
     }) as unknown as FakeWorker;
-    return { worker, indexer, add, connection, ...made };
+    return { worker, indexer, tasks, add, connection, ...made };
   }
 
   it("consumes the requests queue with the given connection and concurrency", () => {
@@ -675,6 +1741,15 @@ describe("startKnowledgeWorker / createKnowledgeResultsQueue", () => {
     await worker.processor(makeJob(request("index.reconcile", { keep: [] })));
 
     expect(indexer.reconcile).toHaveBeenCalledWith(ORG, []);
+    expect(add).toHaveBeenCalledTimes(1);
+  });
+
+  it("the worker runs the tasks it was given", async () => {
+    const { worker, tasks, add } = start();
+
+    await worker.processor(makeJob(request("ai.triage", triagePayload())));
+
+    expect(tasks.triage).toHaveBeenCalledWith(ORG, triagePayload());
     expect(add).toHaveBeenCalledTimes(1);
   });
 

@@ -20,7 +20,8 @@ const logSpies = vi.hoisted(() => ({
 vi.mock("../../../src/config/logger.js", () => ({ createLogger: vi.fn(() => logSpies) }));
 
 // `init-rag` builds the embedder of the search, which asks for the credential
-// pool; an empty one is enough, no provider is called here.
+// pool. A pool of the test: empty unless a test registers a key, and no
+// provider is called here.
 vi.mock("../../../src/integration/llm/credential-pool.js", async () => {
   const actual = await vi.importActual<
     typeof import("../../../src/integration/llm/credential-pool.js")
@@ -29,12 +30,25 @@ vi.mock("../../../src/integration/llm/credential-pool.js", async () => {
   return { ...actual, getCredentialPool: () => pool };
 });
 
+// The gateway and the tasks are replaced: what the stage hands to each is
+// what is under test.
+const gatewayMock = vi.hoisted(() => ({ createLLMGateway: vi.fn() }));
+vi.mock("../../../src/integration/llm-gateway.js", async () => {
+  const actual = await vi.importActual<typeof import("../../../src/integration/llm-gateway.js")>(
+    "../../../src/integration/llm-gateway.js",
+  );
+  return { ...actual, createLLMGateway: gatewayMock.createLLMGateway };
+});
+const tasksMock = vi.hoisted(() => ({ createKnowledgeTasks: vi.fn() }));
+vi.mock("../../../src/knowledge/tasks/tasks.js", () => tasksMock);
+
 import {
   buildStages,
   type BootstrapContext,
   type BootstrapStage,
 } from "../../../src/bootstrap/stages.js";
 import { resetEnvCacheForTests } from "../../../src/config/env.js";
+import { getCredentialPool } from "../../../src/integration/llm/credential-pool.js";
 import { PgFaqIndexStore } from "../../../src/knowledge/faq-index-store.js";
 import { FaqKnowledgeIndexer } from "../../../src/knowledge/indexer.js";
 import {
@@ -56,6 +70,7 @@ const FLAGS = [
   "KNOWLEDGE_REQUESTS_QUEUE_NAME",
   "KNOWLEDGE_RESULTS_QUEUE_NAME",
   "KNOWLEDGE_WORKER_CONCURRENCY",
+  "KNOWLEDGE_TASK_MODEL",
 ] as const;
 
 function makeContext() {
@@ -81,6 +96,15 @@ describe("bootstrap stage init-knowledge-requests", () => {
   const saved: Record<string, string | undefined> = {};
   const fakeWorker = { close: vi.fn(async () => {}) };
   const fakeQueue = { close: vi.fn(async () => {}) };
+  const fakeGateway = { complete: vi.fn() };
+  const fakeTasks = { suggestAnswer: vi.fn(), validate: vi.fn(), triage: vi.fn() };
+
+  /** The keys the process has: an obviously fake one for each provider named. */
+  function setCredentials(providers: Array<"openai" | "gemini" | "anthropic">): void {
+    for (const provider of ["openai", "gemini", "anthropic"] as const) {
+      getCredentialPool().register(provider, providers.includes(provider) ? ["test-key"] : []);
+    }
+  }
 
   function setFlags(flags: Partial<Record<(typeof FLAGS)[number], string>>): void {
     for (const name of FLAGS) {
@@ -97,6 +121,10 @@ describe("bootstrap stage init-knowledge-requests", () => {
     resetRetrieverForTests();
     queueMock.startKnowledgeWorker.mockReset().mockReturnValue(fakeWorker);
     queueMock.createKnowledgeResultsQueue.mockReset().mockReturnValue(fakeQueue);
+    gatewayMock.createLLMGateway.mockReset().mockReturnValue(fakeGateway);
+    tasksMock.createKnowledgeTasks.mockReset().mockReturnValue(fakeTasks);
+    // The default provider of the tests is openai, and it has a key.
+    setCredentials(["openai"]);
     for (const spy of Object.values(logSpies)) spy.mockClear();
     // The older stages announce themselves on the console.
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -110,6 +138,7 @@ describe("bootstrap stage init-knowledge-requests", () => {
     resetEnvCacheForTests();
     resetKnowledgeRegistryForTests();
     resetRetrieverForTests();
+    setCredentials([]);
   });
 
   it("comes right after init-rag", () => {
@@ -227,4 +256,93 @@ describe("bootstrap stage init-knowledge-requests", () => {
     expect(options["requestsQueueName"]).toBe("test.knowledge.requests");
     expect(options["concurrency"]).toBe(5);
   });
+
+  it("enabled: the tasks get the retriever of the search, the store of the index and one gateway", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true" });
+    const { ctx } = makeContext();
+    const stages = buildStages(ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    // No KNOWLEDGE_TASK_MODEL: the gateway is the one of the process default.
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledTimes(1);
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledWith({ default_model: undefined });
+
+    const options = workerOptions();
+    const indexer = options["indexer"] as unknown as { store: unknown };
+    expect(tasksMock.createKnowledgeTasks).toHaveBeenCalledTimes(1);
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    expect(deps["gateway"]).toBe(fakeGateway);
+    // The search the runtime uses, and the very store the index writes with.
+    expect(deps["retriever"]).toBe(getRetriever());
+    expect(getRetriever()).toBeDefined();
+    expect(deps["store"]).toBe(indexer.store);
+    expect(deps["store"]).toBeInstanceOf(PgFaqIndexStore);
+    expect(options["tasks"]).toBe(fakeTasks);
+
+    expect(logSpies.warn).not.toHaveBeenCalled();
+    expect(logSpies.info).toHaveBeenCalledTimes(1);
+    expect(logSpies.info.mock.calls[0]?.[0]).toMatchObject({
+      tasks: true,
+      task_model: "openai/gpt-4o-mini",
+    });
+  });
+
+  it("enabled: the gateway of the tasks is made for KNOWLEDGE_TASK_MODEL", async () => {
+    setFlags({
+      KNOWLEDGE_REQUESTS_ENABLED: "true",
+      RAG_ENABLED: "true",
+      KNOWLEDGE_TASK_MODEL: "gemini/gemini-2.0-flash",
+    });
+    setCredentials(["openai", "gemini"]);
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledWith({
+      default_model: "gemini/gemini-2.0-flash",
+    });
+    expect(workerOptions()["tasks"]).toBe(fakeTasks);
+    expect(logSpies.info.mock.calls[0]?.[0]).toMatchObject({
+      tasks: true,
+      task_model: "gemini/gemini-2.0-flash",
+    });
+  });
+
+  it.each([
+    ["the default provider", {}, "openai"],
+    [
+      "the provider of KNOWLEDGE_TASK_MODEL",
+      { KNOWLEDGE_TASK_MODEL: "gemini/gemini-2.0-flash" },
+      "gemini",
+    ],
+  ])(
+    "enabled with no key for %s: the worker starts without the tasks and says so",
+    async (_label, flags, provider) => {
+      setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true", ...flags });
+      // A key for every provider but the one the tasks would call.
+      setCredentials(
+        (["openai", "gemini", "anthropic"] as const).filter((other) => other !== provider),
+      );
+      const stages = buildStages(makeContext().ctx);
+
+      await stageOf(stages, "init-rag").execute();
+      await stageOf(stages, "init-knowledge-requests").execute();
+
+      // The worker of the search copy starts all the same.
+      const options = workerOptions();
+      expect(options["indexer"]).toBeInstanceOf(FaqKnowledgeIndexer);
+      expect(options["tasks"]).toBeUndefined();
+      expect(gatewayMock.createLLMGateway).not.toHaveBeenCalled();
+      expect(tasksMock.createKnowledgeTasks).not.toHaveBeenCalled();
+      expect(getKnowledgeWorker()).toBe(fakeWorker);
+
+      expect(logSpies.warn).toHaveBeenCalledTimes(1);
+      expect(logSpies.warn.mock.calls[0]?.[0]).toEqual({ provider });
+      expect(logSpies.warn.mock.calls[0]?.at(-1)).toContain("llm_failed");
+      expect(logSpies.info.mock.calls[0]?.[0]).toMatchObject({ tasks: false });
+    },
+  );
 });

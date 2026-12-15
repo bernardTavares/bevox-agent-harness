@@ -40,7 +40,7 @@ src/
   config/           — Env (Zod) + harness config
   context/          — Context builder com 5 layers (4 vivos via CONTEXT_BUILDER_ENABLED=true; CalendarLayer adiada — requer CalendarContextAdapter, follow-up de #39) + tokenizer + budget-enforcer
   integration/      — BullMQ consumer, LLM Gateway, Calendar Client, Callbacks
-  knowledge/        — Cópia de busca da FAQ: mensagens das filas, indexador, sinais da execução
+  knowledge/        — Cópia de busca da FAQ: mensagens das filas, indexador, sinais da execução; tasks/ tem as três tarefas que chamam um modelo
   memory/           — Repositories (contact_profiles, contact_facts)
   permissions/      — Evaluator com 3 camadas
   reasoning/        — 5 engines (Direct, ReAct, Plan&Execute, ReWOO, Reflexion)
@@ -174,6 +174,7 @@ KNOWLEDGE_REQUESTS_ENABLED=false         # worker das filas de conhecimento (exi
 KNOWLEDGE_REQUESTS_QUEUE_NAME=bevox.knowledge.requests
 KNOWLEDGE_RESULTS_QUEUE_NAME=bevox.knowledge.results
 KNOWLEDGE_WORKER_CONCURRENCY=2
+KNOWLEDGE_TASK_MODEL=                     # modelo das tarefas de conhecimento que chamam um modelo (com prefixo do provedor); vazio = o padrão do processo
 ```
 
 ## Repositório público — segredos
@@ -216,6 +217,7 @@ Manifest, smoke scripts e runbook: repositório de infraestrutura (privado). Top
   - `POST /executions/{id}/complete` — resultado final (campos obrigatórios pelo backend: `response_text`, `sentiment`, `strategy`, `usage`)
 - `/complete` no contrato 1.3.0: `knowledge_gaps` (até 5 buscas na base que não acharam nada; o texto é fala do cliente e só sai nesse callback) e `handoff_reason: "sensitive_topic"` (uma busca achou item de FAQ marcado como sensível: resposta vazia, conversa para uma pessoa, nenhuma ferramenta roda depois). Ver `docs/architecture/rag.md`.
 - Filas de conhecimento (não são rotas HTTP, contrato 1.3.0): o backend põe `KnowledgeRequest` (`index.upsert`, `index.delete`, `index.reconcile`) em `bevox.knowledge.requests` e o harness responde com `KnowledgeResult` em `bevox.knowledge.results`. Um documento por item na fonte `faq`; cada pedido leva a `revision` do item e a cópia nunca anda para trás; apagar deixa uma marca sem texto. Logs do worker nunca levam pergunta, resposta, palavra-chave ou categoria (`src/knowledge/`, `src/integration/knowledge-queue.ts`, `docs/architecture/rag.md`)
+- Tarefas que chamam um modelo (mesmas filas, contrato 1.4.0): `ai.suggest_answer` (sugere a resposta de uma pergunta), `ai.validate` (compara a versão em edição de um item com os publicados) e `ai.triage` (transforma uma busca de cliente que não achou nada em pergunta candidata). Não mudam a cópia de busca. O que as pessoas escreveram entra na chamada como dado delimitado, nunca como instrução; uma resposta fora do formato é pedida de novo uma vez; a pergunta candidata passa por uma regra de dado pessoal em código; o resultado leva `usage` quando o modelo respondeu. Logs nunca levam pergunta, resposta, instruções, sugestão, explicação ou o texto da busca (`src/knowledge/tasks/`, `docs/architecture/rag.md`)
 - Batimento (não é rota HTTP): cada instância grava `harness:heartbeat:<instance_id>` (`EX 45`, a cada 15 s, valor `HarnessHeartbeat`) e o índice `harness:heartbeat:index` no Redis da fila; viva = a chave existe (`src/observability/heartbeat.ts`, `skills/bevox-agent-harness-consumer/references/heartbeat.md`)
 
 ## Documentação

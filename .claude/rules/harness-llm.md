@@ -52,6 +52,11 @@ Chamada nova ao LLM: declarar o papel. Se nenhum dos seis servir, acrescentar
 o papel em `src/integration/llm/llm-call.ts` e em
 `src/integration/llm/model-routing.ts`, com teste.
 
+Duas famílias de chamada não têm papel nem passam por `LLM_MODEL_ROUTING`: o juiz
+das avaliações (`EVALS_JUDGE_MODEL`) e as tarefas de conhecimento
+(`KNOWLEDGE_TASK_MODEL`, `src/knowledge/tasks/`). Elas criam o próprio gateway
+para o seu modelo e se identificam por `meta.purpose`.
+
 O esforço de raciocínio só é enviado pelo adaptador do protocolo OpenAI, em
 `complete()`: como `reasoning_effort` no endpoint nativo e como objeto
 `reasoning` em endpoint compatível.
