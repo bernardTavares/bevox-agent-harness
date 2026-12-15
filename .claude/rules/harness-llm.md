@@ -57,6 +57,17 @@ das avaliações (`EVALS_JUDGE_MODEL`) e as tarefas de conhecimento
 (`KNOWLEDGE_TASK_MODEL`, `src/knowledge/tasks/`). Elas criam o próprio gateway
 para o seu modelo e se identificam por `meta.purpose`.
 
+A rodada de avaliação (`ai.evaluate`, `src/knowledge/tasks/evaluate.ts`) faz
+duas chamadas dessa família por pergunta: a resposta, com o modelo do perfil do
+agente (propósito `knowledge:evaluate:answer`), e o julgamento, com
+`EVALS_JUDGE_MODEL` (`knowledge:evaluate:judge`). A resposta é a única chamada
+das tarefas de conhecimento cuja mensagem de sistema não é texto fixo: é o texto
+do perfil seguido do bloco de trechos, como numa execução. Como não passa por
+`LLM_MODEL_ROUTING`, uma implantação que manda o papel `reason` para outro modelo
+tem a rodada respondendo com o modelo do perfil, não com aquele. Id de modelo sem
+prefixo de provedor cai no modelo padrão do processo: configurar sempre com
+prefixo.
+
 O esforço de raciocínio só é enviado pelo adaptador do protocolo OpenAI, em
 `complete()`: como `reasoning_effort` no endpoint nativo e como objeto
 `reasoning` em endpoint compatível.

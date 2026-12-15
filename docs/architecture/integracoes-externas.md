@@ -257,11 +257,13 @@ Chamado **uma única vez** ao final da execução bem-sucedida. O `CompletePaylo
 
 `handoff_reason: "sensitive_topic"` (1.3.0) é escrito pelo próprio harness quando uma busca acha um item de FAQ marcado como sensível: a resposta vai vazia e a conversa passa para uma pessoa. Ver `docs/architecture/rag.md`, "Sensitive items".
 
-### Filas de conhecimento (contrato 1.3.0; tarefas de modelo no 1.4.0)
+### Filas de conhecimento (contrato 1.3.0; tarefas de modelo no 1.4.0; fila longa no 1.5.0)
 
 Além dos callbacks HTTP, o harness consome `bevox.knowledge.requests` e produz `bevox.knowledge.results`, no mesmo Redis da fila de execução. Por elas o backend mantém em dia a cópia de busca dos itens de FAQ publicados. Não são rotas HTTP. Formatos, ordem e garantias: seção "Filas de conhecimento" de `openapi/agent-harness-v1.yaml` e `docs/architecture/rag.md`.
 
 Desde o contrato 1.4.0 as mesmas filas levam três pedidos que chamam um modelo e não mexem na cópia: `ai.suggest_answer`, `ai.validate` e `ai.triage`. O resultado deles leva o que a tarefa produziu (uma sugestão, as explicações, a pergunta limpa) e `usage` com os tokens, o modelo e o custo estimado. O texto de `ai.triage` é fala de cliente: nunca vai para log, e quem produz o pedido define a retenção curta do job. Formatos: seção "Tarefas que chamam um modelo" do contrato; funcionamento: `docs/architecture/rag.md`, "Tasks that call a model".
+
+Desde o contrato 1.5.0 há uma terceira fila, `bevox.knowledge.batch`, para dois pedidos longos: `ai.generate_questions` (escreve perguntas de teste para a FAQ de uma organização) e `ai.evaluate` (uma rodada de avaliação: responde cada pergunta de teste só com a base e julga a resposta). Ela tem worker próprio, para uma rodada de minutos não segurar os pedidos que mantêm a cópia de busca em dia; os resultados voltam pela mesma fila de resultados. Uma rodada nunca escreve a cópia de busca, nem quando avalia alterações pendentes: elas são postas por cima em memória. Formatos: seção "Perguntas de teste e rodadas de avaliação" do contrato; funcionamento: `docs/architecture/rag.md`, "Test questions and evaluation rounds".
 
 ### Ordem dos callbacks numa execução típica
 

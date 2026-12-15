@@ -40,7 +40,7 @@ src/
   config/           — Env (Zod) + harness config
   context/          — Context builder com 5 layers (4 vivos via CONTEXT_BUILDER_ENABLED=true; CalendarLayer adiada — requer CalendarContextAdapter, follow-up de #39) + tokenizer + budget-enforcer
   integration/      — BullMQ consumer, LLM Gateway, Calendar Client, Callbacks
-  knowledge/        — Cópia de busca da FAQ: mensagens das filas, indexador, sinais da execução; tasks/ tem as três tarefas que chamam um modelo
+  knowledge/        — Cópia de busca da FAQ: mensagens das filas, indexador, sinais da execução; tasks/ tem as tarefas que chamam um modelo, o gerador de perguntas de teste e a rodada de avaliação
   memory/           — Repositories (contact_profiles, contact_facts)
   permissions/      — Evaluator com 3 camadas
   reasoning/        — 5 engines (Direct, ReAct, Plan&Execute, ReWOO, Reflexion)
@@ -175,6 +175,9 @@ KNOWLEDGE_REQUESTS_QUEUE_NAME=bevox.knowledge.requests
 KNOWLEDGE_RESULTS_QUEUE_NAME=bevox.knowledge.results
 KNOWLEDGE_WORKER_CONCURRENCY=2
 KNOWLEDGE_TASK_MODEL=                     # modelo das tarefas de conhecimento que chamam um modelo (com prefixo do provedor); vazio = o padrão do processo
+KNOWLEDGE_BATCH_QUEUE_NAME=bevox.knowledge.batch  # fila das tarefas longas (gerar perguntas, avaliar); os três nomes de fila têm de ser diferentes
+KNOWLEDGE_BATCH_WORKER_CONCURRENCY=1      # tarefas longas ao mesmo tempo neste processo
+KNOWLEDGE_EVALUATION_PARALLELISM=4        # perguntas de uma rodada avaliadas ao mesmo tempo (1 a 16)
 ```
 
 ## Repositório público — segredos
@@ -218,6 +221,7 @@ Manifest, smoke scripts e runbook: repositório de infraestrutura (privado). Top
 - `/complete` no contrato 1.3.0: `knowledge_gaps` (até 5 buscas na base que não acharam nada; o texto é fala do cliente e só sai nesse callback) e `handoff_reason: "sensitive_topic"` (uma busca achou item de FAQ marcado como sensível: resposta vazia, conversa para uma pessoa, nenhuma ferramenta roda depois). Ver `docs/architecture/rag.md`.
 - Filas de conhecimento (não são rotas HTTP, contrato 1.3.0): o backend põe `KnowledgeRequest` (`index.upsert`, `index.delete`, `index.reconcile`) em `bevox.knowledge.requests` e o harness responde com `KnowledgeResult` em `bevox.knowledge.results`. Um documento por item na fonte `faq`; cada pedido leva a `revision` do item e a cópia nunca anda para trás; apagar deixa uma marca sem texto. Logs do worker nunca levam pergunta, resposta, palavra-chave ou categoria (`src/knowledge/`, `src/integration/knowledge-queue.ts`, `docs/architecture/rag.md`)
 - Tarefas que chamam um modelo (mesmas filas, contrato 1.4.0): `ai.suggest_answer` (sugere a resposta de uma pergunta), `ai.validate` (compara a versão em edição de um item com os publicados) e `ai.triage` (transforma uma busca de cliente que não achou nada em pergunta candidata). Não mudam a cópia de busca. O que as pessoas escreveram entra na chamada como dado delimitado, nunca como instrução; uma resposta fora do formato é pedida de novo uma vez; a pergunta candidata passa por uma regra de dado pessoal em código; o resultado leva `usage` quando o modelo respondeu. Logs nunca levam pergunta, resposta, instruções, sugestão, explicação ou o texto da busca (`src/knowledge/tasks/`, `docs/architecture/rag.md`)
+- Perguntas de teste e rodadas de avaliação (fila longa `bevox.knowledge.batch`, contrato 1.5.0): `ai.generate_questions` (escreve perguntas de teste por item e perguntas que a base não responde; o código decide o que fica) e `ai.evaluate` (responde cada pergunta só com a base, pela mesma consulta do agente, e julga a resposta com `EVALS_JUDGE_MODEL`). Worker próprio, para uma rodada de minutos não segurar a cópia de busca. A rodada de revisão põe alterações pendentes por cima do publicado só em memória: a cópia de busca nunca é escrita por uma rodada. Uma falha encerra a rodada inteira. Logs nunca levam pergunta, referência, resposta, instruções ou trecho (`src/knowledge/tasks/generate.ts`, `evaluate.ts`, `overlay-search.ts`, `docs/architecture/rag.md`)
 - Batimento (não é rota HTTP): cada instância grava `harness:heartbeat:<instance_id>` (`EX 45`, a cada 15 s, valor `HarnessHeartbeat`) e o índice `harness:heartbeat:index` no Redis da fila; viva = a chave existe (`src/observability/heartbeat.ts`, `skills/bevox-agent-harness-consumer/references/heartbeat.md`)
 
 ## Documentação
