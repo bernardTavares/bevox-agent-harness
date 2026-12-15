@@ -31,14 +31,17 @@ import { UnrecoverableError, type Job } from "bullmq";
 import type { Logger } from "pino";
 
 import {
+  KNOWLEDGE_BATCH_LOCK_OPTIONS,
   KNOWLEDGE_RESULT_JOB_OPTIONS,
   createKnowledgeProcessor,
   createKnowledgeResultsQueue,
+  startKnowledgeBatchWorker,
   startKnowledgeWorker,
 } from "../../../src/integration/knowledge-queue.js";
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../../../src/knowledge/indexer.js";
 import {
   KNOWLEDGE_ERROR_MESSAGES,
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
   aiTriageResultSchema,
   aiValidateResultSchema,
@@ -49,6 +52,10 @@ import {
   type KnowledgeResult,
 } from "../../../src/knowledge/messages.js";
 import { KnowledgeTaskError } from "../../../src/knowledge/tasks/errors.js";
+import {
+  GENERATE_SYSTEM_PROMPT,
+  OFF_BASE_SYSTEM_PROMPT,
+} from "../../../src/knowledge/tasks/prompts.js";
 import { createKnowledgeTasks, type KnowledgeTasks } from "../../../src/knowledge/tasks/tasks.js";
 import { FakeLLMGateway } from "../../fakes/llm-gateway.fake.js";
 import { item, makeCopy, response } from "../knowledge/tasks/helpers.js";
@@ -63,7 +70,7 @@ const QUESTION = "66666666-6666-4666-8666-666666666666";
 
 // Strings that must never reach a log line. What a request or a failure
 // carries (the first nine) never reaches a result either. What a task that
-// calls a model produced (the last five) is carried by the result of an
+// calls a model produced (the last six) is carried by the result of an
 // `ai.*` kind, and by no log line.
 const MARKERS = {
   question: "MARKER-QUESTION-TEXT",
@@ -80,6 +87,7 @@ const MARKERS = {
   explanation: "MARKER-EXPLANATION-TEXT",
   newQuestion: "MARKER-NEW-QUESTION-TEXT",
   newCategory: "MARKER-NEW-CATEGORY-TEXT",
+  generated: "MARKER-GENERATED-QUESTION-TEXT",
 };
 
 /** What one model call used, as a task reports it. */
@@ -112,6 +120,13 @@ const TRIAGE_RESULT = {
   outcome: "new" as const,
   question: `Do you open on Saturdays? ${MARKERS.newQuestion}`,
   category: MARKERS.newCategory,
+};
+const GENERATE_RESULT = {
+  questions: [
+    { text: `when do you open ${MARKERS.generated}`, item_id: ITEM },
+    { text: `do you sell gift cards ${MARKERS.generated}`, item_id: null },
+  ],
+  dropped: 3,
 };
 
 function upsertPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -275,6 +290,11 @@ function makeTasks(): FakeTasks {
       usage: USAGE,
     })),
     triage: vi.fn<KnowledgeTasks["triage"]>(async () => ({ result: TRIAGE_RESULT, usage: USAGE })),
+    generateQuestions: vi.fn<KnowledgeTasks["generateQuestions"]>(async () => ({
+      result: GENERATE_RESULT,
+      usage: USAGE,
+      calls: 2,
+    })),
   };
 }
 
@@ -500,11 +520,13 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
     ["ai.suggest_answer", suggestPayload(), "suggestAnswer", SUGGEST_RESULT],
     ["ai.validate", validatePayload(), "validate", VALIDATE_RESULT],
     ["ai.triage", triagePayload(), "triage", TRIAGE_RESULT],
+    ["ai.generate_questions", generatePayload(), "generateQuestions", GENERATE_RESULT],
   ] as const;
   const strictSchemas = {
     "ai.suggest_answer": aiSuggestAnswerResultSchema,
     "ai.validate": aiValidateResultSchema,
     "ai.triage": aiTriageResultSchema,
+    "ai.generate_questions": aiGenerateQuestionsResultSchema,
   };
 
   it.each(aiRequests)(
@@ -517,7 +539,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
       // The task of the kind, with the organization of the request and its payload.
       expect(tasks[method]).toHaveBeenCalledTimes(1);
       expect(tasks[method]).toHaveBeenCalledWith(ORG, payload);
-      for (const other of ["suggestAnswer", "validate", "triage"] as const) {
+      for (const other of ["suggestAnswer", "validate", "triage", "generateQuestions"] as const) {
         if (other !== method) expect(tasks[other]).not.toHaveBeenCalled();
       }
       // The search copy is left as it is.
@@ -594,6 +616,17 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
     ["an unknown key in a triage payload", request("ai.triage", triagePayload({ contact: "x" }))],
     ["a suggestion with the payload of a triage", request("ai.suggest_answer", triagePayload())],
     ["a validation with a revision", request("ai.validate", validatePayload({ revision: 3 }))],
+    [
+      "a generation that asks for nothing",
+      request(
+        "ai.generate_questions",
+        generatePayload({ items: [], off_base: { want: 0, existing: [] } }),
+      ),
+    ],
+    [
+      "an unknown key in a generation payload",
+      request("ai.generate_questions", generatePayload({ contact: "x" })),
+    ],
   ])(
     "%s: out of the format, it is answered with invalid_payload, as an index request is",
     async (_label, data) => {
@@ -608,6 +641,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
       expect(tasks.suggestAnswer).not.toHaveBeenCalled();
       expect(tasks.validate).not.toHaveBeenCalled();
       expect(tasks.triage).not.toHaveBeenCalled();
+      expect(tasks.generateQuestions).not.toHaveBeenCalled();
       const { name, data: result } = published();
       expect(name).toBe(onTheWire.kind);
       expect(result).toEqual({
@@ -653,6 +687,13 @@ describe("knowledge worker: the result of a task is checked before it is publish
       { ...VALIDATE_RESULT, verdict: "consistent" },
     ],
     ["ai.triage", triagePayload(), "triage", { outcome: "new", question: "A question?" }],
+    [
+      "ai.generate_questions",
+      generatePayload(),
+      "generateQuestions",
+      // A question with no text, and a key that is not of the contract.
+      { questions: [{ text: "", item_id: ITEM }], dropped: 0, note: MARKERS.generated },
+    ],
   ] as const)(
     "%s: a result that is not the one of its kind is never published",
     async (kind, payload, method, wrong) => {
@@ -691,6 +732,7 @@ describe("knowledge worker: a task fails", () => {
     ["ai.suggest_answer", suggestPayload(), "suggestAnswer"],
     ["ai.validate", validatePayload(), "validate"],
     ["ai.triage", triagePayload(), "triage"],
+    ["ai.generate_questions", generatePayload(), "generateQuestions"],
   ] as const;
 
   it.each(kinds)(
@@ -861,6 +903,7 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
     ["ai.suggest_answer", suggestPayload()],
     ["ai.validate", validatePayload()],
     ["ai.triage", triagePayload()],
+    ["ai.generate_questions", generatePayload()],
   ] as const;
 
   it.each(kinds)(
@@ -912,7 +955,7 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
       });
       expect(spies.info).not.toHaveBeenCalled();
       expect(spies.error).not.toHaveBeenCalled();
-      // The instructions, the questions and the customer's search text stay out of the log.
+      // The instructions, the questions, the items and the customer's search text stay out of the log.
       expectNoMarker(everything());
     },
   );
@@ -964,12 +1007,12 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
   });
 });
 
-describe("knowledge worker: a request of a kind of the batch queue", () => {
-  // The two tasks are not in the worker yet: they arrive with their own
-  // modules. Until then a valid request of one of these kinds is answered
-  // `failed` with `internal`, at once.
+describe("knowledge worker: a request of the kind ai.evaluate", () => {
+  // The evaluation round is not in the worker yet: it arrives with its own
+  // module. Until then a valid request of that kind is answered `failed`
+  // with `internal`, at once. `ai.generate_questions`, the other kind of the
+  // batch queue, runs: see the kinds that call a model.
   const batchRequests = [
-    ["ai.generate_questions", "questions for an item and outside the base", generatePayload()],
     ["ai.evaluate", "a full round", evaluatePayload()],
     ["ai.evaluate", "a review round", reviewPayload()],
   ] as const;
@@ -985,13 +1028,14 @@ describe("knowledge worker: a request of a kind of the batch queue", () => {
 
       // Another attempt would end the same way: the job is not retried.
       expect(failure).toBeInstanceOf(UnrecoverableError);
-      // Nothing ran: no operation on the copy and none of the three tasks.
+      // Nothing ran: no operation on the copy and none of the tasks.
       expect(indexer.upsert).not.toHaveBeenCalled();
       expect(indexer.delete).not.toHaveBeenCalled();
       expect(indexer.reconcile).not.toHaveBeenCalled();
       expect(tasks.suggestAnswer).not.toHaveBeenCalled();
       expect(tasks.validate).not.toHaveBeenCalled();
       expect(tasks.triage).not.toHaveBeenCalled();
+      expect(tasks.generateQuestions).not.toHaveBeenCalled();
       const { name, data: result, opts } = published();
       expect(name).toBe(kind);
       expect(result).toEqual({
@@ -1087,13 +1131,14 @@ describe("knowledge worker: a request of a kind of the batch queue", () => {
   ])(
     "%s: out of the format, it is answered with invalid_payload, as any other request is",
     async (_label, data) => {
-      const { processor, published, everything } = setup();
+      const { tasks, processor, published, everything } = setup();
       // On the queue the data is JSON: an undefined key is not there.
       const onTheWire = JSON.parse(JSON.stringify(data)) as { kind: string };
 
       const failure = await processor(makeJob(onTheWire, { attempts: 3 })).catch((e: unknown) => e);
 
       expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(tasks.generateQuestions).not.toHaveBeenCalled();
       const { name, data: result } = published();
       expect(name).toBe(onTheWire.kind);
       expect(result).toEqual({
@@ -1112,7 +1157,7 @@ describe("knowledge worker: a request of a kind of the batch queue", () => {
     const { add, processor } = setup();
     const down = new Error("redis is down");
     add.mockRejectedValueOnce(down);
-    const job = makeJob(request("ai.generate_questions", generatePayload()), { attempts: 3 });
+    const job = makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 });
 
     const failure = await processor(job).catch((e: unknown) => e);
 
@@ -1123,24 +1168,27 @@ describe("knowledge worker: a request of a kind of the batch queue", () => {
     await processor(job).catch(() => undefined);
     expect(add).toHaveBeenCalledTimes(2);
     expect(add.mock.calls[1]?.[1]).toMatchObject({
-      kind: "ai.generate_questions",
+      kind: "ai.evaluate",
       status: "failed",
       error: { code: "internal" },
     });
   });
 
-  it("the requests next to them still run", async () => {
+  it("the requests next to them still run, the other kind of the batch queue included", async () => {
     const { indexer, tasks, add, processor } = setup();
 
     await processor(makeJob(request("ai.evaluate", evaluatePayload()))).catch(() => undefined);
     await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
     await processor(makeJob(request("ai.triage", triagePayload())));
+    await processor(makeJob(request("ai.generate_questions", generatePayload())));
 
     expect(indexer.delete).toHaveBeenCalledTimes(1);
     expect(tasks.triage).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledTimes(3);
+    expect(tasks.generateQuestions).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(4);
     expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
     expect(add.mock.calls[2]?.[1]).toMatchObject({ kind: "ai.triage", status: "done" });
+    expect(add.mock.calls[3]?.[1]).toMatchObject({ kind: "ai.generate_questions", status: "done" });
   });
 });
 
@@ -1522,6 +1570,65 @@ describe("knowledge worker: the logs of a task carry ids, counts, tokens, the mo
     expectNoMarker(everything());
   });
 
+  it("a done generation logs how much was asked for, written and left out, and the model calls", async () => {
+    const { processor, spies, everything } = setup();
+
+    await processor(makeJob(request("ai.generate_questions", generatePayload()), { attempts: 3 }));
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.generate_questions",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      // One item that asks for 3, and 2 outside the base.
+      items: 1,
+      questions_asked: 5,
+      // The 2 of the result and the 3 that were left out.
+      questions_written: 5,
+      dropped: 3,
+      model_calls: 2,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+    });
+    expect(spies.warn).not.toHaveBeenCalled();
+    expect(spies.error).not.toHaveBeenCalled();
+    // Neither an item, nor an existing question, nor a question that was written.
+    expectNoMarker(everything());
+  });
+
+  it("a generation counts an item that comes twice once, and no call when the task named none", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.generateQuestions.mockResolvedValueOnce({
+      result: { questions: [], dropped: 0 },
+      usage: USAGE,
+    });
+    const [first] = generatePayload()["items"] as Array<Record<string, unknown>>;
+
+    await processor(
+      makeJob(
+        request(
+          "ai.generate_questions",
+          generatePayload({
+            items: [first, { ...first, want: 8 }],
+            off_base: { want: 0, existing: [] },
+          }),
+        ),
+      ),
+    );
+
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      items: 1,
+      questions_asked: 3,
+      questions_written: 0,
+      dropped: 0,
+      model_calls: 0,
+    });
+  });
+
   it("a discarded triage logs its reason, and a match logs no more than the outcome", async () => {
     const { tasks, processor, spies } = setup();
     tasks.triage
@@ -1726,7 +1833,12 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
     ]);
     const gateway = new FakeLLMGateway({ responses });
     const made = setup({
-      tasks: createKnowledgeTasks({ gateway, retriever: copy.retriever, store: copy.store }),
+      tasks: createKnowledgeTasks({
+        gateway,
+        retriever: copy.retriever,
+        store: copy.store,
+        minScore: 0.5,
+      }),
     });
     return { ...made, gateway, copy };
   }
@@ -1868,6 +1980,112 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
       reason: "personal_data",
     });
     expect(everything()).not.toContain("91111");
+  });
+
+  it("ai.generate_questions: the model gets the items, the result carries the questions, the log carries neither", async () => {
+    const { gateway, copy, processor, published, spies, everything } = realSetup([
+      response(
+        JSON.stringify({
+          questions: [
+            { item_id: ITEM, text: `when do you open ${MARKERS.generated}` },
+            // One the item already has, and one for an item that is not of the request.
+            { item_id: ITEM, text: `when do you open? ${MARKERS.question}` },
+            { item_id: OTHER_ITEM, text: `where do i park ${MARKERS.generated}` },
+          ],
+        }),
+      ),
+      response(
+        JSON.stringify({
+          questions: [
+            `do you deliver ${MARKERS.generated}`,
+            `do you open on weekends ${MARKERS.generated}`,
+          ],
+        }),
+      ),
+    ]);
+    // The search finds nothing for the first question outside the base, and
+    // the published item for the second.
+    copy.retrieve.mockResolvedValueOnce([]);
+
+    await processor(makeJob(request("ai.generate_questions", generatePayload()), { attempts: 3 }));
+
+    // Two calls: the items, then what the base does not answer.
+    expect(gateway.calls.map((call) => call.messages[0]?.content)).toEqual([
+      GENERATE_SYSTEM_PROMPT,
+      OFF_BASE_SYSTEM_PROMPT,
+    ]);
+    expect(sent(gateway)).toContain(MARKERS.question);
+    expect(sent(gateway)).toContain(MARKERS.answer);
+    expect(copy.readQuestions).toHaveBeenCalledWith(ORG, 60);
+    expect(copy.retrieve).toHaveBeenCalledTimes(2);
+    expect(copy.retrieve.mock.calls[0]?.[0]).toMatchObject({
+      organizationId: ORG,
+      source: "faq",
+      topK: 1,
+      minScore: 0.5,
+    });
+
+    const { name, data: result } = published();
+    expect(name).toBe("ai.generate_questions");
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.generate_questions",
+      status: "done",
+      result: {
+        questions: [
+          { text: `when do you open ${MARKERS.generated}`, item_id: ITEM },
+          { text: `do you deliver ${MARKERS.generated}`, item_id: null },
+        ],
+        dropped: 3,
+      },
+      usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      status: "done",
+      items: 1,
+      questions_asked: 5,
+      questions_written: 5,
+      dropped: 3,
+      model_calls: 2,
+      input_tokens: 2400,
+      model: "gpt-4o-mini",
+    });
+    expectNoMarker(everything());
+  });
+
+  it("ai.generate_questions: a search that cannot be made fails the request with what the model calls spent", async () => {
+    const { copy, processor, published, everything } = realSetup([
+      response(JSON.stringify({ questions: [] })),
+      response(JSON.stringify({ questions: [`do you deliver ${MARKERS.generated}`] })),
+    ]);
+    copy.retrieve.mockRejectedValueOnce(
+      Object.assign(new Error(`embedder echoed: ${MARKERS.error} ${MARKERS.generated}`), {
+        name: "LLMProviderError",
+        statusCode: 503,
+      }),
+    );
+
+    const failure = await processor(
+      makeJob(request("ai.generate_questions", generatePayload())),
+    ).catch((e: unknown) => e);
+
+    expect(failure).toBeInstanceOf(KnowledgeTaskError);
+    expect(`${(failure as Error).message} ${(failure as Error).stack ?? ""}`).not.toContain(
+      "MARKER-",
+    );
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.generate_questions",
+      status: "failed",
+      error: { code: "embedding_failed", message: KNOWLEDGE_ERROR_MESSAGES.embedding_failed },
+      usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
   });
 
   it("the model answers out of the format twice: failed at once, and what it wrote is nowhere", async () => {
@@ -2014,5 +2232,180 @@ describe("startKnowledgeWorker / createKnowledgeResultsQueue", () => {
 
     expect(queue.name).toBe("test.knowledge.results");
     expect(queue.options["connection"]).toBe(connection);
+  });
+});
+
+describe("startKnowledgeBatchWorker", () => {
+  type FakeWorker = {
+    queueName: string;
+    processor: (job: unknown) => Promise<unknown>;
+    options: Record<string, unknown>;
+    listeners: Record<string, (...args: unknown[]) => void>;
+  };
+
+  /** The two workers of one process: the same indexer, tasks, results queue and logger. */
+  function start(over: { concurrency?: number } = {}) {
+    const indexer = makeIndexer();
+    const tasks = makeTasks();
+    const add = vi.fn(async (_name: string, _data: KnowledgeResult, _opts?: unknown) => ({}));
+    const made = makeLogger();
+    const connection = { url: "redis://localhost:6379" };
+    const shared = { connection, indexer, tasks, results: { add } as never, logger: made.logger };
+    const requestsWorker = startKnowledgeWorker({
+      ...shared,
+      requestsQueueName: "test.knowledge.requests",
+    }) as unknown as FakeWorker;
+    const batchWorker = startKnowledgeBatchWorker({
+      ...shared,
+      batchQueueName: "test.knowledge.batch",
+      ...over,
+    }) as unknown as FakeWorker;
+    return { requestsWorker, batchWorker, indexer, tasks, add, connection, ...made };
+  }
+
+  it("consumes the batch queue with the given connection and concurrency", () => {
+    const { batchWorker, requestsWorker, connection } = start({ concurrency: 3 });
+
+    expect(batchWorker.queueName).toBe("test.knowledge.batch");
+    expect(batchWorker.options["connection"]).toBe(connection);
+    expect(batchWorker.options["concurrency"]).toBe(3);
+    // The other worker is on its own queue.
+    expect(requestsWorker.queueName).toBe("test.knowledge.requests");
+  });
+
+  it("uses the concurrency of the environment when none is given: one long request at a time", () => {
+    // KNOWLEDGE_BATCH_WORKER_CONCURRENCY is not set in the tests: the default applies.
+    expect(start().batchWorker.options["concurrency"]).toBe(1);
+  });
+
+  it("keeps finished and failed jobs for as long as the worker of the requests queue does", () => {
+    const { batchWorker, requestsWorker } = start();
+
+    expect(batchWorker.options["removeOnComplete"]).toEqual({ age: 3600 });
+    expect(batchWorker.options["removeOnFail"]).toEqual({ age: 86400 });
+    expect(batchWorker.options["removeOnComplete"]).toEqual(
+      requestsWorker.options["removeOnComplete"],
+    );
+    expect(batchWorker.options["removeOnFail"]).toEqual(requestsWorker.options["removeOnFail"]);
+  });
+
+  it("names the options that keep the lock of a job that runs for minutes", () => {
+    const { batchWorker } = start();
+
+    expect(KNOWLEDGE_BATCH_LOCK_OPTIONS).toEqual({
+      lockDuration: 30_000,
+      lockRenewTime: 15_000,
+      stalledInterval: 30_000,
+      maxStalledCount: 1,
+    });
+    expect(batchWorker.options).toMatchObject(KNOWLEDGE_BATCH_LOCK_OPTIONS);
+    // The lock is renewed well before it expires, and the renewal is never turned off.
+    expect(KNOWLEDGE_BATCH_LOCK_OPTIONS.lockRenewTime * 2).toBeLessThanOrEqual(
+      KNOWLEDGE_BATCH_LOCK_OPTIONS.lockDuration,
+    );
+    expect(batchWorker.options).not.toHaveProperty("skipLockRenewal");
+    expect(batchWorker.options).not.toHaveProperty("skipStalledCheck");
+  });
+
+  it("a long kind on the batch queue runs its task", async () => {
+    const { batchWorker, tasks, add } = start();
+
+    await batchWorker.processor(makeJob(request("ai.generate_questions", generatePayload())));
+
+    expect(tasks.generateQuestions).toHaveBeenCalledWith(ORG, generatePayload());
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0]?.[0]).toBe("ai.generate_questions");
+    expect(add.mock.calls[0]?.[1]).toMatchObject({
+      kind: "ai.generate_questions",
+      status: "done",
+      result: GENERATE_RESULT,
+    });
+  });
+
+  it.each([
+    ["index.upsert", upsertPayload()],
+    ["index.reconcile", { keep: [ITEM] }],
+    ["ai.suggest_answer", suggestPayload()],
+    ["ai.validate", validatePayload()],
+    ["ai.triage", triagePayload()],
+  ])(
+    "a short kind that arrives on the batch queue is processed all the same: %s",
+    async (kind, payload) => {
+      const { batchWorker, add } = start();
+
+      await batchWorker.processor(makeJob(request(kind, payload)));
+
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]?.[0]).toBe(kind);
+      const result = add.mock.calls[0]?.[1];
+      expect(result).toMatchObject({ request_id: REQUEST_ID, kind, status: "done" });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    },
+  );
+
+  it("a long kind that arrives on the requests queue is processed all the same", async () => {
+    const { requestsWorker, tasks, add } = start();
+
+    await requestsWorker.processor(makeJob(request("ai.generate_questions", generatePayload())));
+
+    expect(tasks.generateQuestions).toHaveBeenCalledWith(ORG, generatePayload());
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0]?.[1]).toMatchObject({
+      kind: "ai.generate_questions",
+      status: "done",
+      result: GENERATE_RESULT,
+      usage: USAGE,
+    });
+  });
+
+  it.each([
+    ["the batch queue", "batchWorker"],
+    ["the requests queue", "requestsWorker"],
+  ] as const)("ai.evaluate on %s is answered failed with internal still", async (_label, which) => {
+    const made = start();
+
+    const failure = await made[which]
+      .processor(makeJob(request("ai.evaluate", evaluatePayload()), { attempts: 3 }))
+      .catch((e: unknown) => e);
+
+    expect(failure).toBeInstanceOf(UnrecoverableError);
+    expect(made.add).toHaveBeenCalledTimes(1);
+    expect(made.add.mock.calls[0]?.[1]).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.evaluate",
+      status: "failed",
+      error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+    });
+  });
+
+  it("the two workers answer on the same results queue", async () => {
+    const { requestsWorker, batchWorker, add } = start();
+
+    await requestsWorker.processor(makeJob(request("ai.triage", triagePayload())));
+    await batchWorker.processor(makeJob(request("ai.generate_questions", generatePayload())));
+
+    expect(add.mock.calls.map(([name]) => name)).toEqual(["ai.triage", "ai.generate_questions"]);
+    expect(add.mock.calls.map(([, , opts]) => opts)).toEqual([
+      KNOWLEDGE_RESULT_JOB_OPTIONS,
+      KNOWLEDGE_RESULT_JOB_OPTIONS,
+    ]);
+  });
+
+  it("logs an error of the worker itself without its text", () => {
+    const { batchWorker, spies, everything } = start();
+
+    // What BullMQ reports when a lock could not be renewed.
+    batchWorker.listeners["error"]?.(
+      Object.assign(new Error(`could not renew lock ${MARKERS.error}`), { code: "ECONNRESET" }),
+    );
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toEqual({
+      cause_name: "Error",
+      cause_code: "ECONNRESET",
+    });
+    expect(spies.error.mock.calls[0]?.[1]).toBe("knowledge batch worker error");
+    expectNoMarker(everything());
   });
 });

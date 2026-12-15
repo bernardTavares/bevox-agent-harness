@@ -1,13 +1,21 @@
 /**
  * The knowledge queues (contract 1.5.0): the worker that consumes the
- * requests queue and the producer of the results queue.
+ * requests queue, the worker that consumes the batch queue and the producer
+ * of the results queue.
  *
- * The backend puts a `KnowledgeRequest` on the requests queue. The worker
- * runs what its `kind` asks for and answers on the results queue with a
- * `KnowledgeResult`, in a job named after the kind. A request of an
- * `index.*` kind is an operation on the search copy (`KnowledgeIndexer`); a
- * request of an `ai.*` kind is a task that calls a model (`KnowledgeTasks`)
- * and leaves the copy as it is.
+ * The backend puts a `KnowledgeRequest` on the requests queue, or on the
+ * batch queue when the request is a long one. A worker runs what its `kind`
+ * asks for and answers on the results queue with a `KnowledgeResult`, in a
+ * job named after the kind. A request of an `index.*` kind is an operation
+ * on the search copy (`KnowledgeIndexer`); a request of an `ai.*` kind is a
+ * task that calls a model (`KnowledgeTasks`) and leaves the copy as it is.
+ *
+ * Two workers, one processor. The batch queue keeps the long requests
+ * (minutes each) away from the short ones, so that a long one never holds
+ * the publishing of an item or a triage. The data of the job decides what
+ * runs, not the queue it came on: a long kind that arrives on the requests
+ * queue, and a short kind that arrives on the batch queue, are processed all
+ * the same.
  *
  *  - valid request, done: `done`, with the result of the kind, checked with
  *    the strict schema of the kind before it is published;
@@ -21,10 +29,9 @@
  *    model twice, and another attempt would pay for the same answer;
  *  - an `ai.*` request in a worker with no model for the tasks: `failed`
  *    with `llm_failed`, at once, and the job fails without retry;
- *  - valid request of one of the two kinds of the batch queue
- *    (`ai.generate_questions`, `ai.evaluate`, contract 1.5.0): `failed` with
- *    `internal`, at once, and the job fails without retry. This worker does
- *    not run them yet: the two tasks arrive with their own modules.
+ *  - valid request of the kind `ai.evaluate` (contract 1.5.0): `failed` with
+ *    `internal`, at once, and the job fails without retry. No worker runs it
+ *    yet: the task arrives with its own module.
  *
  * `usage` goes on the result whenever a model answered, with `done` and with
  * `failed`. It is what the attempt that produced the result used.
@@ -53,9 +60,9 @@ import { getEnv } from "../config/env.js";
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../knowledge/indexer.js";
 import {
   KNOWLEDGE_AI_KINDS,
-  KNOWLEDGE_BATCH_KINDS,
   KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_REQUEST_KINDS,
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
   aiTriageResultSchema,
   aiValidateResultSchema,
@@ -64,7 +71,6 @@ import {
   indexUpsertResultSchema,
   knowledgeRequestSchema,
   type KnowledgeAiRequest,
-  type KnowledgeBatchRequest,
   type KnowledgeIndexRequest,
   type KnowledgeRequest,
   type KnowledgeRequestKind,
@@ -73,6 +79,7 @@ import {
   type KnowledgeUsage,
 } from "../knowledge/messages.js";
 import { KnowledgeTaskError } from "../knowledge/tasks/errors.js";
+import { distinctItems } from "../knowledge/tasks/generate.js";
 import type { KnowledgeTaskOutcome } from "../knowledge/tasks/runner.js";
 import type { KnowledgeTasks } from "../knowledge/tasks/tasks.js";
 
@@ -87,6 +94,16 @@ export const KNOWLEDGE_RESULT_JOB_OPTIONS = {
   attempts: 5,
   backoff: { type: "exponential", delay: 5000 },
 } as const satisfies JobsOptions;
+
+/**
+ * How long a worker keeps a job of the requests queue or of the batch queue
+ * whose producer set no retention: what the contract recommends, the same on
+ * the two queues.
+ */
+const KNOWLEDGE_REQUEST_JOB_RETENTION = {
+  removeOnComplete: { age: 3600 },
+  removeOnFail: { age: 86400 },
+} as const;
 
 /** The producer side of the results queue: all the worker needs from it. */
 export type KnowledgeResultsProducer = Pick<Queue<KnowledgeResult>, "add">;
@@ -110,6 +127,63 @@ export interface KnowledgeWorkerOptions extends KnowledgeProcessorDeps {
   /** Default: `KNOWLEDGE_WORKER_CONCURRENCY`. */
   concurrency?: number;
 }
+
+export interface KnowledgeBatchWorkerOptions extends KnowledgeProcessorDeps {
+  /** Redis of the execution queue. */
+  connection: ConnectionOptions;
+  batchQueueName: string;
+  /** Default: `KNOWLEDGE_BATCH_WORKER_CONCURRENCY`. */
+  concurrency?: number;
+}
+
+/**
+ * How the worker of the batch queue holds a job that runs for minutes.
+ *
+ * In BullMQ a job has no time limit of its own. What tells a running job
+ * from an abandoned one is its lock, a key that expires: while the worker
+ * runs the job, a timer of the worker renews the lock, however long the job
+ * takes, and the stalled check hands a job to another worker only when its
+ * lock is gone. So a long job is never taken for a stalled one while its
+ * process is alive, its event loop turns and Redis answers: the task awaits
+ * the model and the database, and never holds the loop.
+ *
+ * The four values are the defaults of BullMQ 5.76, which already guarantee
+ * this. They are written out so that the guarantee does not depend on the
+ * defaults of a later version. Read in the installed package, under
+ * `bullmq/dist/esm`: `interfaces/worker-options.d.ts` (the options),
+ * `classes/worker.js` (the defaults; `close()` waits for the running jobs
+ * before it stops the renewal), `classes/lock-manager.js` (the timer),
+ * `commands/extendLocks-1.lua` and `commands/moveStalledJobsToWait-8.lua`
+ * (the lock and the check).
+ */
+export const KNOWLEDGE_BATCH_LOCK_OPTIONS = {
+  /**
+   * How long the lock of a job lives when nothing renews it: a job is handed
+   * to another worker only after its worker went this long without renewing,
+   * which a live process does not do. It is also how long a job of a process
+   * that died waits before another worker can take it.
+   */
+  lockDuration: 30_000,
+  /**
+   * The pace of the renewal: the lock of every running job is set again to
+   * `lockDuration` when it was last set more than half of this ago, checked
+   * every half of this. At half the lock duration, as BullMQ recommends, the
+   * lock is renewed with at least half of its life left.
+   */
+  lockRenewTime: 15_000,
+  /**
+   * How often this worker looks for jobs of the queue whose lock is gone. A
+   * job is moved back to wait only when two checks in a row saw it running
+   * and its lock no longer exists; a renewal in between clears the mark.
+   */
+  stalledInterval: 30_000,
+  /**
+   * How many times a job is run again after its worker died: once. A job
+   * that loses its worker a second time is failed by BullMQ, with no result:
+   * the backend's own deadline ends that request.
+   */
+  maxStalledCount: 1,
+} as const;
 
 /** What a `failed` result needs from a request that is otherwise invalid. */
 const envelopeSchema = z.object({
@@ -207,13 +281,15 @@ function isAiRequest(request: KnowledgeRequest): request is KnowledgeAiRequest {
   return (KNOWLEDGE_AI_KINDS as readonly string[]).includes(request.kind);
 }
 
-/** A request of one of the two long kinds, which travel on the batch queue. */
-function isBatchRequest(request: KnowledgeRequest): request is KnowledgeBatchRequest {
-  return (KNOWLEDGE_BATCH_KINDS as readonly string[]).includes(request.kind);
+/** A request of the kind no worker runs yet. */
+type KnowledgeEvaluateRequest = Extract<KnowledgeRequest, { kind: "ai.evaluate" }>;
+
+function isEvaluateRequest(request: KnowledgeRequest): request is KnowledgeEvaluateRequest {
+  return request.kind === "ai.evaluate";
 }
 
-/** A request of one of the three kinds `KnowledgeTasks` runs. */
-type KnowledgeTaskRequest = Exclude<KnowledgeAiRequest, KnowledgeBatchRequest>;
+/** A request of one of the kinds `KnowledgeTasks` runs. */
+type KnowledgeTaskRequest = Exclude<KnowledgeAiRequest, KnowledgeEvaluateRequest>;
 
 /** The item of a request, for the log: only these kinds are about one item. */
 function itemOf(request: KnowledgeRequest): { item_id?: string } {
@@ -279,6 +355,24 @@ async function runTask(tasks: KnowledgeTasks, request: KnowledgeTaskRequest): Pr
       };
       return { result, counts, ...usageOn(outcome.usage) };
     }
+    case "ai.generate_questions": {
+      const outcome = await tasks.generateQuestions(organizationId, request.payload);
+      const result = checked(aiGenerateQuestionsResultSchema, outcome);
+      // Counts only: the questions are in the result, never in the log. An
+      // item that comes twice in the request is one item.
+      const items = distinctItems(request.payload.items);
+      const counts = {
+        items: items.length,
+        questions_asked: items.reduce(
+          (sum, item) => sum + item.want,
+          request.payload.off_base.want,
+        ),
+        questions_written: result.questions.length + result.dropped,
+        dropped: result.dropped,
+        model_calls: outcome.calls ?? 0,
+      };
+      return { result, counts, ...usageOn(outcome.usage) };
+    }
   }
 }
 
@@ -310,7 +404,7 @@ async function run(indexer: KnowledgeIndexer, request: KnowledgeIndexRequest): P
   }
 }
 
-/** The function the worker runs for each job of the requests queue. */
+/** The function a worker runs for each job, of the requests queue or of the batch queue. */
 export function createKnowledgeProcessor(
   deps: KnowledgeProcessorDeps,
 ): (job: Job) => Promise<void> {
@@ -357,11 +451,11 @@ export function createKnowledgeProcessor(
 
     const request = parsed.data;
 
-    if (isBatchRequest(request)) {
-      // The two tasks of the batch queue arrive with their own modules.
-      // Until then a valid request of one of them is answered at once and
-      // is not retried: another attempt would end the same way. The log
-      // carries ids and the kind, never the payload.
+    if (isEvaluateRequest(request)) {
+      // The evaluation round arrives with its own module. Until then a
+      // valid request of that kind is answered at once and is not retried:
+      // another attempt would end the same way. The log carries ids and the
+      // kind, never the payload.
       const fields = {
         job_id: job.id,
         request_id: request.request_id,
@@ -384,7 +478,8 @@ export function createKnowledgeProcessor(
     if (work === undefined) {
       // The request is answered at once and is not retried: another attempt
       // would end the same way. The log carries ids and the kind, never the
-      // payload: the text of an `ai.triage` is customer speech.
+      // payload: the text of an `ai.triage` is customer speech, and the items
+      // of an `ai.generate_questions` are content.
       const fields = {
         job_id: job.id,
         request_id: request.request_id,
@@ -471,14 +566,37 @@ export function startKnowledgeWorker(opts: KnowledgeWorkerOptions): Worker {
   const worker = new Worker(opts.requestsQueueName, createKnowledgeProcessor(opts), {
     connection: opts.connection,
     concurrency: opts.concurrency ?? getEnv().KNOWLEDGE_WORKER_CONCURRENCY,
-    // For a job whose producer set no retention: what the contract recommends.
-    removeOnComplete: { age: 3600 },
-    removeOnFail: { age: 86400 },
+    ...KNOWLEDGE_REQUEST_JOB_RETENTION,
   });
 
   // Without a listener an `error` event of the worker would be thrown.
   worker.on("error", (err) => {
     opts.logger.error(describeCause(err), "knowledge worker error");
+  });
+
+  return worker;
+}
+
+/**
+ * Starts the worker of the batch queue, in this process: the same processor
+ * as the worker of the requests queue, on the queue of the long requests,
+ * with its own concurrency. The caller closes it at shutdown, before the
+ * results queue.
+ */
+export function startKnowledgeBatchWorker(opts: KnowledgeBatchWorkerOptions): Worker {
+  const worker = new Worker(opts.batchQueueName, createKnowledgeProcessor(opts), {
+    connection: opts.connection,
+    concurrency: opts.concurrency ?? getEnv().KNOWLEDGE_BATCH_WORKER_CONCURRENCY,
+    // A job that runs for minutes keeps its lock: see the options.
+    ...KNOWLEDGE_BATCH_LOCK_OPTIONS,
+    ...KNOWLEDGE_REQUEST_JOB_RETENTION,
+  });
+
+  // Without a listener an `error` event of the worker would be thrown. A
+  // lock that could not be renewed is reported as one, from inside the timer
+  // of the renewal: thrown there, it would stop the renewal for good.
+  worker.on("error", (err) => {
+    opts.logger.error(describeCause(err), "knowledge batch worker error");
   });
 
   return worker;

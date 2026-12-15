@@ -17,7 +17,9 @@
  * chunk, so no search ever finds it.
  *
  * The tasks that call a model (contract 1.4.0) read the copy and never write
- * it: `readItems` gives them the text of the items a search found.
+ * it: `readItems` gives them the text of the items a search found, and
+ * `readQuestions` (contract 1.5.0) the questions of published items, which
+ * is what the base covers.
  */
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 
@@ -114,6 +116,12 @@ export interface FaqItemReader {
    * never saw, and a deleted one (a tombstone has no chunks), are left out.
    */
   readItems(organizationId: string, itemIds: readonly string[]): Promise<FaqItemContent[]>;
+  /**
+   * The questions of up to `limit` live items of the organization, the ones
+   * written last first: the title of each document that has one. A deleted
+   * item is not one of them (a tombstone has no chunks and no title).
+   */
+  readQuestions(organizationId: string, limit: number): Promise<string[]>;
 }
 
 interface DocumentRow {
@@ -149,6 +157,18 @@ const READ_ITEMS_SQL = `SELECT d.external_id AS item_id,
                            AND d.source = $2
                            AND d.external_id = ANY($3::text[])
                            AND EXISTS (SELECT 1 FROM rag_chunks c WHERE c.document_id = d.id)`;
+
+// As in READ_ITEMS_SQL, a document counts while it has chunks. The order is
+// only there so that the same copy gives the same list.
+const READ_QUESTIONS_SQL = `SELECT d.title
+                              FROM rag_documents d
+                             WHERE d.organization_id = $1
+                               AND d.source = $2
+                               AND d.title IS NOT NULL
+                               AND d.title <> ''
+                               AND EXISTS (SELECT 1 FROM rag_chunks c WHERE c.document_id = d.id)
+                             ORDER BY d.updated_at DESC, d.id DESC
+                             LIMIT $3`;
 
 /** The pool, outside a transaction, or the client of one. */
 interface Queryable {
@@ -283,6 +303,16 @@ export class PgFaqIndexStore implements FaqIndexStore, FaqItemReader {
       content: row.content,
       sensitive: isSensitiveChunk(row),
     }));
+  }
+
+  async readQuestions(organizationId: string, limit: number): Promise<string[]> {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    const result = await this.pool.query<{ title: string }>(READ_QUESTIONS_SQL, [
+      organizationId,
+      FAQ_SOURCE,
+      limit,
+    ]);
+    return result.rows.map((row) => row.title);
   }
 
   withItem<T>(

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  GENERATE_SYSTEM_PROMPT,
+  OFF_BASE_SYSTEM_PROMPT,
   SUGGEST_SYSTEM_PROMPT,
   TRIAGE_SYSTEM_PROMPT,
   VALIDATE_SYSTEM_PROMPT,
@@ -23,10 +25,15 @@ import {
 const EDITED_ITEM = "33333333-3333-4333-8333-333333333333";
 const VERSION = "44444444-4444-4444-8444-444444444444";
 
-function setup(content: string) {
+function setup(...contents: string[]) {
   const copy = makeCopy([item(ITEM_A), item(ITEM_B)]);
-  const gateway = new FakeLLMGateway({ responses: [response(content)] });
-  const tasks = createKnowledgeTasks({ gateway, retriever: copy.retriever, store: copy.store });
+  const gateway = new FakeLLMGateway({ responses: contents.map((content) => response(content)) });
+  const tasks = createKnowledgeTasks({
+    gateway,
+    retriever: copy.retriever,
+    store: copy.store,
+    minScore: 0.5,
+  });
   return { tasks, gateway, copy };
 }
 
@@ -88,6 +95,57 @@ describe("createKnowledgeTasks", () => {
     });
     expect(gateway.calls[0]?.messages[0]?.content).toBe(TRIAGE_SYSTEM_PROMPT);
     expect(copy.retrieve).not.toHaveBeenCalled();
+    expect(copy.readItems).not.toHaveBeenCalled();
+  });
+
+  it("generateQuestions runs ai.generate_questions over the gateway, the copy and the minimum score it was given", async () => {
+    const { tasks, gateway, copy } = setup(
+      JSON.stringify({ questions: [{ item_id: ITEM_A, text: "when do you open?" }] }),
+      JSON.stringify({ questions: ["do you sell gift cards?"] }),
+    );
+    // The search finds nothing for the question outside the base.
+    copy.retrieve.mockResolvedValueOnce([]);
+
+    const outcome = await tasks.generateQuestions(ORG, {
+      locale: "en",
+      items: [
+        {
+          item_id: ITEM_A,
+          question: "What are the opening hours?",
+          answer: "Monday to Friday.",
+          sensitive: false,
+          want: 1,
+          existing: [],
+        },
+      ],
+      off_base: { want: 1, existing: [] },
+    });
+
+    expect(outcome).toEqual({
+      result: {
+        questions: [
+          { text: "when do you open?", item_id: ITEM_A },
+          { text: "do you sell gift cards?", item_id: null },
+        ],
+        dropped: 0,
+      },
+      usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+      calls: 2,
+    });
+    expect(gateway.calls.map((call) => call.messages[0]?.content)).toEqual([
+      GENERATE_SYSTEM_PROMPT,
+      OFF_BASE_SYSTEM_PROMPT,
+    ]);
+    // What the base covers is read from the copy, and the question is searched in it.
+    expect(copy.readQuestions).toHaveBeenCalledWith(ORG, 60);
+    expect(gateway.calls[1]?.messages[1]?.content).toContain("Question B?");
+    expect(copy.retrieve).toHaveBeenCalledWith({
+      query: "do you sell gift cards?",
+      organizationId: ORG,
+      source: "faq",
+      topK: 1,
+      minScore: 0.5,
+    });
     expect(copy.readItems).not.toHaveBeenCalled();
   });
 

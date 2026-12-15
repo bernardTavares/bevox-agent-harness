@@ -215,6 +215,86 @@ describe("registerShutdownHandlers — opt-in lifecycle handles (Gap 2)", () => 
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 
+  it("closes the two knowledge workers together, then their results queue, BEFORE redis.quit", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const events: string[] = [];
+    // Each worker takes a moment to finish the job it is running.
+    const draining = (name: string) => ({
+      close: vi.fn(async () => {
+        events.push(`${name} closing`);
+        await new Promise((resolve) => setImmediate(resolve));
+        events.push(`${name} closed`);
+      }),
+    });
+    const knowledgeWorker = draining("requests");
+    const knowledgeBatchWorker = draining("batch");
+    const knowledgeResultsQueue = {
+      close: vi.fn(async () => {
+        events.push("results closed");
+      }),
+    };
+    redis.quit.mockImplementation(async () => {
+      events.push("redis quit");
+      return "OK";
+    });
+
+    registerShutdownHandlers({
+      db: db as never,
+      redis: redis as never,
+      getKnowledgeWorker: () => knowledgeWorker as never,
+      getKnowledgeBatchWorker: () => knowledgeBatchWorker as never,
+      getKnowledgeResultsQueue: () => knowledgeResultsQueue as never,
+    });
+
+    await emitSignal("SIGTERM");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(knowledgeWorker.close).toHaveBeenCalledTimes(1);
+    expect(knowledgeBatchWorker.close).toHaveBeenCalledTimes(1);
+    expect(knowledgeResultsQueue.close).toHaveBeenCalledTimes(1);
+    // Neither worker takes a new job while the other one finishes its own;
+    // the queue their results go on outlives both.
+    expect(events).toEqual([
+      "requests closing",
+      "batch closing",
+      "requests closed",
+      "batch closed",
+      "results closed",
+      "redis quit",
+    ]);
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it("a knowledge batch worker close() that rejects does not prevent the rest of the shutdown", async () => {
+    const redis = makeFakeRedis();
+    const db = makeFakePool();
+    const knowledgeWorker = { close: vi.fn(async () => {}) };
+    const knowledgeBatchWorker = { close: vi.fn(async () => Promise.reject(new Error("stuck"))) };
+    const knowledgeResultsQueue = { close: vi.fn(async () => {}) };
+
+    registerShutdownHandlers({
+      db: db as never,
+      redis: redis as never,
+      getKnowledgeWorker: () => knowledgeWorker as never,
+      getKnowledgeBatchWorker: () => knowledgeBatchWorker as never,
+      getKnowledgeResultsQueue: () => knowledgeResultsQueue as never,
+    });
+
+    await emitSignal("SIGTERM");
+
+    expect(knowledgeWorker.close).toHaveBeenCalledTimes(1);
+    expect(knowledgeResultsQueue.close).toHaveBeenCalledTimes(1);
+    expect(redis.quit).toHaveBeenCalledTimes(1);
+    expect(db.end).toHaveBeenCalledTimes(1);
+    expect(logSpies.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error) }),
+      "Error closing knowledge batch worker (continuing)",
+    );
+    expect(logSpies.error).not.toHaveBeenCalled();
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
   it("a knowledge worker close() that rejects does not prevent the rest of the shutdown", async () => {
     const redis = makeFakeRedis();
     const db = makeFakePool();
@@ -251,6 +331,7 @@ describe("registerShutdownHandlers — opt-in lifecycle handles (Gap 2)", () => 
       getEvalWorker: () => undefined,
       getCondenseQueue: () => null,
       getKnowledgeWorker: () => null,
+      getKnowledgeBatchWorker: () => null,
       getKnowledgeResultsQueue: () => undefined,
       getWorkflowCleanupJob: () => undefined,
     });

@@ -11,7 +11,9 @@
  *  - A failure of the call itself fails the task with `llm_failed`. The
  *    gateway has its own retries, so there is no second call here.
  *  - `usage` sums the tokens of every call the request made, and a failure
- *    carries what was spent before it.
+ *    carries what was spent before it. A request that makes several
+ *    structured calls (contract 1.5.0) hands the same `UsageMeter` to each
+ *    of them, so the sum is of the whole request.
  *
  * Nothing here logs: neither a prompt nor an answer ever leaves this module
  * except in the value the task accepts.
@@ -36,6 +38,11 @@ export interface KnowledgeTaskDeps extends SimilarItemsDeps {
 export interface KnowledgeTaskOutcome<R> {
   result: R;
   usage?: KnowledgeUsage;
+  /**
+   * How many model calls the request made, for the log of the worker. Only a
+   * task that makes several says it.
+   */
+  calls?: number;
 }
 
 /** The purpose each task declares on its model calls (`meta.purpose`). */
@@ -43,6 +50,7 @@ export const KNOWLEDGE_TASK_PURPOSES = {
   suggest: "knowledge:suggest",
   validate: "knowledge:validate",
   triage: "knowledge:triage",
+  generate: "knowledge:generate",
 } as const;
 
 export type KnowledgeTaskPurpose =
@@ -77,17 +85,28 @@ function tokens(figure: number): number {
   return Number.isFinite(figure) && figure > 0 ? Math.round(figure) : 0;
 }
 
-/** What the calls of one request used. */
-class UsageMeter {
+/**
+ * What the calls of one request used. A task that makes one structured call
+ * never sees it; a task that makes several creates one and hands it to each
+ * call, and reads from it what the request has spent so far.
+ */
+export class UsageMeter {
   private inputTokens = 0;
   private outputTokens = 0;
   /** `null` once a call used a model the price table does not have. */
   private costMicros: number | null = 0;
   private model: string | undefined;
+  private answered = 0;
+
+  /** How many calls answered, the ones that answered out of the format included. */
+  get calls(): number {
+    return this.answered;
+  }
 
   add(response: LLMResponse): void {
     const input = tokens(response.usage.input_tokens);
     const output = tokens(response.usage.output_tokens);
+    this.answered += 1;
     this.inputTokens += input;
     this.outputTokens += output;
     if (this.costMicros !== null) {
@@ -139,12 +158,16 @@ function read<A, T>(task: StructuredTask<A, T>, content: string | null): { value
  * Runs the task: one call, and one more when the first answer is out of the
  * format. Throws `KnowledgeTaskError` with `llm_failed` or
  * `llm_invalid_output`, carrying the usage of the calls that answered.
+ *
+ * With a `meter` of the caller, the calls are added to it: the usage
+ * returned, and the one a failure carries, are then of every call the meter
+ * has seen, the earlier ones of the same request included.
  */
 export async function runStructuredTask<A, T>(
   gateway: LLMGateway,
   task: StructuredTask<A, T>,
+  meter: UsageMeter = new UsageMeter(),
 ): Promise<{ value: T; usage: KnowledgeUsage }> {
-  const meter = new UsageMeter();
   const messages: LLMMessage[] = [
     { role: "system", content: task.system },
     { role: "user", content: task.user },

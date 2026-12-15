@@ -15,6 +15,7 @@ import { isDevModeEnabled } from "../dev/event-bus.js";
 import { startDevWsServer } from "../dev/ws-server.js";
 import {
   createKnowledgeResultsQueue,
+  startKnowledgeBatchWorker,
   startKnowledgeWorker,
 } from "../integration/knowledge-queue.js";
 import { getCredentialPool } from "../integration/llm/credential-pool.js";
@@ -24,7 +25,11 @@ import { createLLMEmbedder } from "../integration/llm/embedder.js";
 import { createCondenseQueue } from "../integration/condense-queue.js";
 import { PgFaqIndexStore } from "../knowledge/faq-index-store.js";
 import { FaqKnowledgeIndexer } from "../knowledge/indexer.js";
-import { setKnowledgeResultsQueue, setKnowledgeWorker } from "../knowledge/registry.js";
+import {
+  setKnowledgeBatchWorker,
+  setKnowledgeResultsQueue,
+  setKnowledgeWorker,
+} from "../knowledge/registry.js";
 import { createKnowledgeTasks, type KnowledgeTasks } from "../knowledge/tasks/tasks.js";
 import { MessageEmbeddingIndexer } from "../memory/message-embedding-indexer.js";
 import { setCondenseQueue, setMessageIndexer, setSemanticRecall } from "../memory/registry.js";
@@ -192,7 +197,8 @@ interface RagParts {
 /**
  * Contract 1.4.0 — the tasks of the `ai.*` kinds, over one gateway made here
  * for the process: the model of KNOWLEDGE_TASK_MODEL, or the default model
- * when it is not set.
+ * when it is not set. The generator of test questions (contract 1.5.0) also
+ * searches the copy, with the minimum score of the search (RAG_MIN_SCORE).
  *
  * With no credentials for the provider of that model there are no tasks:
  * the worker still keeps the search copy, and answers a request of an `ai.*`
@@ -220,6 +226,7 @@ function initKnowledgeTasks(
     gateway: createLLMGateway({ default_model: env.KNOWLEDGE_TASK_MODEL }),
     retriever,
     store,
+    minScore: env.RAG_MIN_SCORE,
   });
   return { tasks, model };
 }
@@ -231,6 +238,10 @@ function initKnowledgeTasks(
  * Since contract 1.4.0 the same worker runs the tasks that call a model
  * (suggest an answer, validate an item, triage a search), which read the
  * copy and never write it.
+ *
+ * Contract 1.5.0 — a second worker, with the same processor, consumes the
+ * batch queue: the long requests (test questions, evaluation rounds) run
+ * there with a concurrency of their own, away from the short ones.
  *
  * Opt-in via KNOWLEDGE_REQUESTS_ENABLED=true. The worker writes the tables
  * the retriever reads, with the retriever's embedder and pool, so it needs
@@ -270,13 +281,17 @@ function initKnowledgeRequests(ctx: BootstrapContext, rag: RagParts | undefined)
   // options it opens, and closes, the worker's own connections.
   const results = createKnowledgeResultsQueue(ctx.redis, env.KNOWLEDGE_RESULTS_QUEUE_NAME);
   setKnowledgeResultsQueue(results);
-  const worker = startKnowledgeWorker({
-    connection: { url: getHarnessConfig().redis.url },
-    requestsQueueName: env.KNOWLEDGE_REQUESTS_QUEUE_NAME,
+  // What the two workers share: one processor is made of it for each.
+  const processing = {
     indexer,
     ...(tasks === undefined ? {} : { tasks }),
     results,
     logger,
+  };
+  const worker = startKnowledgeWorker({
+    connection: { url: getHarnessConfig().redis.url },
+    requestsQueueName: env.KNOWLEDGE_REQUESTS_QUEUE_NAME,
+    ...processing,
     concurrency: env.KNOWLEDGE_WORKER_CONCURRENCY,
   });
   setKnowledgeWorker(worker);
@@ -289,6 +304,22 @@ function initKnowledgeRequests(ctx: BootstrapContext, rag: RagParts | undefined)
       task_model: taskModel,
     },
     "knowledge requests worker started",
+  );
+  // The worker of the long requests: its own connections too.
+  const batchWorker = startKnowledgeBatchWorker({
+    connection: { url: getHarnessConfig().redis.url },
+    batchQueueName: env.KNOWLEDGE_BATCH_QUEUE_NAME,
+    ...processing,
+    concurrency: env.KNOWLEDGE_BATCH_WORKER_CONCURRENCY,
+  });
+  setKnowledgeBatchWorker(batchWorker);
+  logger.info(
+    {
+      batch_queue: env.KNOWLEDGE_BATCH_QUEUE_NAME,
+      results_queue: env.KNOWLEDGE_RESULTS_QUEUE_NAME,
+      concurrency: env.KNOWLEDGE_BATCH_WORKER_CONCURRENCY,
+    },
+    "knowledge batch worker started",
   );
 }
 

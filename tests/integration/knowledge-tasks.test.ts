@@ -1,7 +1,8 @@
 /**
- * The knowledge tasks that call a model, over a real search copy (contract
- * 1.4.0): the search for the published items most like a text, and one task
- * from the requests queue to the results queue.
+ * The knowledge tasks that call a model, over a real search copy (contracts
+ * 1.4.0 and 1.5.0): the search for the published items most like a text, the
+ * read of the questions of the published items, one task from the requests
+ * queue to the results queue, and one from the batch queue.
  *
  * Real Postgres with pgvector and real Redis (testcontainers), the real
  * worker, indexer, store, retriever and tasks. Two things are of the test.
@@ -21,7 +22,10 @@ import { Pool } from "pg";
 import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { startKnowledgeWorker } from "../../src/integration/knowledge-queue.js";
+import {
+  startKnowledgeBatchWorker,
+  startKnowledgeWorker,
+} from "../../src/integration/knowledge-queue.js";
 import type {
   LLMGateway,
   LLMRequestOptions,
@@ -30,13 +34,18 @@ import type {
 import { FAQ_SOURCE, PgFaqIndexStore } from "../../src/knowledge/faq-index-store.js";
 import { FaqKnowledgeIndexer, itemContent } from "../../src/knowledge/indexer.js";
 import {
+  aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
   aiValidateResultSchema,
   knowledgeResultSchema,
   type IndexUpsertPayload,
   type KnowledgeResult,
 } from "../../src/knowledge/messages.js";
-import { SUGGEST_SYSTEM_PROMPT } from "../../src/knowledge/tasks/prompts.js";
+import {
+  GENERATE_SYSTEM_PROMPT,
+  OFF_BASE_SYSTEM_PROMPT,
+  SUGGEST_SYSTEM_PROMPT,
+} from "../../src/knowledge/tasks/prompts.js";
 import { findSimilarItems } from "../../src/knowledge/tasks/similar.js";
 import { createKnowledgeTasks } from "../../src/knowledge/tasks/tasks.js";
 import { RecursiveChunker } from "../../src/rag/chunker.js";
@@ -106,15 +115,25 @@ function shownItemIds(userMessage: string): string[] {
   return [...userMessage.matchAll(/<published_item id="([^"]*)">/g)].map((match) => match[1] ?? "");
 }
 
+/** The content of the `<covered_question>` blocks of a user message, in order. */
+function coveredQuestions(userMessage: string): string[] {
+  return [...userMessage.matchAll(/<covered_question>\n([\s\S]*?)\n<\/covered_question>/g)].map(
+    (match) => match[1] ?? "",
+  );
+}
+
 describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
   const REQUESTS_QUEUE = "test.knowledge.tasks.requests";
+  const BATCH_QUEUE = "test.knowledge.tasks.batch";
   const RESULTS_QUEUE = "test.knowledge.tasks.results";
 
   let pool: Pool;
   let teardown: () => Promise<void>;
   let requests: Queue;
+  let batch: Queue;
   let resultsQueue: Queue<KnowledgeResult>;
   let knowledgeWorker: Worker;
+  let knowledgeBatchWorker: Worker;
   let resultsConsumer: Worker<KnowledgeResult>;
   let store: PgFaqIndexStore;
   let indexer: FaqKnowledgeIndexer;
@@ -140,6 +159,7 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
     gateway = new ScriptedGateway();
 
     requests = new Queue(REQUESTS_QUEUE, { connection });
+    batch = new Queue(BATCH_QUEUE, { connection });
     resultsQueue = new Queue<KnowledgeResult>(RESULTS_QUEUE, { connection });
 
     // The backend's side of the results queue.
@@ -158,20 +178,33 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
       { connection },
     );
 
+    // The two workers of a process: one set of tasks, one results queue.
+    const tasks = createKnowledgeTasks({ gateway, retriever, store, minScore: 0.5 });
     knowledgeWorker = startKnowledgeWorker({
       connection,
       requestsQueueName: REQUESTS_QUEUE,
       indexer,
-      tasks: createKnowledgeTasks({ gateway, retriever, store }),
+      tasks,
       results: resultsQueue,
       logger: pino({ level: "silent" }),
       concurrency: 2,
     });
+    knowledgeBatchWorker = startKnowledgeBatchWorker({
+      connection,
+      batchQueueName: BATCH_QUEUE,
+      indexer,
+      tasks,
+      results: resultsQueue,
+      logger: pino({ level: "silent" }),
+      concurrency: 1,
+    });
 
     teardown = async () => {
       await knowledgeWorker.close();
+      await knowledgeBatchWorker.close();
       await resultsConsumer.close();
       await requests.close();
+      await batch.close();
       await resultsQueue.close();
       await pool.end();
       await infra.teardown();
@@ -201,14 +234,18 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
     });
   }
 
-  /** Puts a request on the requests queue, as the backend does, and waits for its result. */
+  /**
+   * Puts a request on a queue, as the backend does, and waits for its result:
+   * the requests queue unless the test names the batch queue.
+   */
   async function send(
     organizationId: string,
     kind: string,
     payload: unknown,
+    queue: Queue = requests,
   ): Promise<{ name: string; data: KnowledgeResult }> {
     const requestId = randomUUID();
-    await requests.add(
+    await queue.add(
       kind,
       { request_id: requestId, organization_id: organizationId, kind, payload },
       { attempts: 1, removeOnComplete: true, removeOnFail: { age: 3600 } },
@@ -516,5 +553,213 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
     // No model was called: no usage on the result.
     expect(data).not.toHaveProperty("usage");
     expect(gateway.calls).toHaveLength(callsBefore);
+  }, 60_000);
+
+  it("reads the questions of the published items of the organization, the ones written last first", async () => {
+    const organizationId = randomUUID();
+    const otherOrganizationId = randomUUID();
+    const hours = upsertPayload();
+    const park = parking();
+    const sensitive = medication();
+    await publish(organizationId, hours, park, sensitive);
+    const theirs = upsertPayload({ question: "Do you open on Sundays?" });
+    await publish(otherOrganizationId, theirs);
+
+    // The three items of the organization, a sensitive one like any other.
+    expect(await store.readQuestions(organizationId, 60)).toEqual([
+      sensitive.question,
+      park.question,
+      hours.question,
+    ]);
+    // Up to the number asked for.
+    expect(await store.readQuestions(organizationId, 2)).toEqual([
+      sensitive.question,
+      park.question,
+    ]);
+    // Another organization reads its own, and one with no copy reads nothing.
+    expect(await store.readQuestions(otherOrganizationId, 60)).toEqual([theirs.question]);
+    expect(await store.readQuestions(randomUUID(), 60)).toEqual([]);
+
+    // An item published again comes first: it was written last.
+    await publish(organizationId, {
+      ...hours,
+      revision: 2,
+      answer: "Every day, from nine to six.",
+    });
+    expect(await store.readQuestions(organizationId, 60)).toEqual([
+      hours.question,
+      sensitive.question,
+      park.question,
+    ]);
+  }, 60_000);
+
+  it("the read of the questions leaves out a deleted item, another source and a document with no chunk", async () => {
+    const organizationId = randomUUID();
+    const hours = upsertPayload();
+    const park = parking();
+    await publish(organizationId, hours, park);
+
+    // A document of another source, with a title and a chunk the search can find.
+    const generic = new PgVectorStore(pool);
+    const manualId = await generic.upsertDocument({
+      organizationId,
+      source: "manual",
+      externalId: "handbook",
+      title: "Is this a question of the FAQ?",
+      content: "A page of a handbook.",
+    });
+    await generic.replaceChunks(manualId, [
+      {
+        documentId: manualId,
+        organizationId,
+        chunkIndex: 0,
+        content: "A page of a handbook.",
+        tokenCount: 5,
+        embedding: wordVector("A page of a handbook."),
+        embeddingModel: "test-word-embedder",
+      },
+    ]);
+    // A document of the source faq that has a title and no chunk: no search finds it.
+    await generic.upsertDocument({
+      organizationId,
+      source: FAQ_SOURCE,
+      externalId: randomUUID(),
+      title: "A question no search can find?",
+      content: "An answer with no chunk.",
+    });
+
+    expect(await store.readQuestions(organizationId, 60)).toEqual([park.question, hours.question]);
+
+    // A deleted item leaves a tombstone, which is a row of the copy still.
+    expect(await indexer.delete(organizationId, { item_id: park.item_id, revision: 2 })).toEqual({
+      deleted: true,
+      applied: true,
+    });
+    const tombstone = await pool.query(
+      "SELECT 1 FROM rag_documents WHERE organization_id = $1 AND source = $2 AND external_id = $3",
+      [organizationId, FAQ_SOURCE, park.item_id],
+    );
+    expect(tombstone.rowCount).toBe(1);
+    expect(await store.readQuestions(organizationId, 60)).toEqual([hours.question]);
+  }, 60_000);
+
+  it("ai.generate_questions, from the batch queue to the results queue", async () => {
+    const organizationId = randomUUID();
+    const otherOrganizationId = randomUUID();
+    const hours = upsertPayload();
+    const park = parking();
+    await publish(organizationId, hours, park);
+    const theirs = upsertPayload({
+      question: "Do you sell gift cards?",
+      answer: "Yes, at the front desk.",
+      keywords: ["gift"],
+    });
+    await publish(otherOrganizationId, theirs);
+
+    const callsBefore = gateway.calls.length;
+    gateway.script(
+      // For the item: a new way of asking, a question the item already has
+      // and a question for an item that is not of the request.
+      JSON.stringify({
+        questions: [
+          { item_id: hours.item_id, text: "when does the clinic open" },
+          { item_id: hours.item_id, text: "WHEN  are you open?" },
+          { item_id: park.item_id, text: "is there a garage" },
+        ],
+      }),
+      // Outside the base: one that only another organization answers, and one
+      // that a published item of this organization answers.
+      JSON.stringify({ questions: ["do you sell gift cards", "where can I park the car"] }),
+    );
+
+    const { name, data } = await send(
+      organizationId,
+      "ai.generate_questions",
+      {
+        locale: "en",
+        items: [
+          {
+            item_id: hours.item_id,
+            question: hours.question,
+            answer: hours.answer,
+            sensitive: false,
+            want: 2,
+            existing: ["When are you open?"],
+          },
+        ],
+        off_base: { want: 2, existing: [] },
+      },
+      batch,
+    );
+
+    expect(name).toBe("ai.generate_questions");
+    expect(data).toEqual({
+      request_id: data.request_id,
+      organization_id: organizationId,
+      kind: "ai.generate_questions",
+      status: "done",
+      result: {
+        questions: [
+          { text: "when does the clinic open", item_id: hours.item_id },
+          // The search of this organization finds nothing for it.
+          { text: "do you sell gift cards", item_id: null },
+        ],
+        // The repeat, the question of another item and the one the base answers.
+        dropped: 3,
+      },
+      // The two calls of the request, added up.
+      usage: {
+        input_tokens: 2400,
+        output_tokens: 170,
+        cost_usd_micros: 462,
+        model: "gpt-4o-mini",
+      },
+    });
+    expect(
+      aiGenerateQuestionsResultSchema.safeParse((data as { result: unknown }).result).success,
+    ).toBe(true);
+
+    // Two calls: the items, then what the base does not answer.
+    expect(gateway.calls).toHaveLength(callsBefore + 2);
+    const [forItems, outside] = gateway.calls.slice(callsBefore);
+    expect(forItems!.meta).toEqual({ organizationId, purpose: "knowledge:generate" });
+    expect(forItems!.messages[0]).toEqual({ role: "system", content: GENERATE_SYSTEM_PROMPT });
+    expect(forItems!.messages[1]!.content).toContain(hours.answer);
+    expect(outside!.messages[0]).toEqual({ role: "system", content: OFF_BASE_SYSTEM_PROMPT });
+    // What the base covers: the item of the request, then what the copy of
+    // the organization holds besides it. Nothing of the other organization.
+    expect(coveredQuestions(outside!.messages[1]!.content)).toEqual([
+      hours.question,
+      park.question,
+    ]);
+    expect(outside!.messages[1]!.content).not.toContain(theirs.question);
+  }, 60_000);
+
+  it("a short request that arrives on the batch queue is answered all the same", async () => {
+    const organizationId = randomUUID();
+    const edited = upsertPayload();
+    await publish(organizationId, edited);
+
+    const { name, data } = await send(
+      organizationId,
+      "ai.validate",
+      {
+        item_id: edited.item_id,
+        version_id: randomUUID(),
+        question: edited.question,
+        answer: "Monday to Saturday, from nine to six.",
+        category: "General",
+        keywords: ["hours"],
+        sensitive: false,
+        locale: "en",
+      },
+      batch,
+    );
+
+    expect(name).toBe("ai.validate");
+    expect(data).toMatchObject({
+      status: "done",
+      result: { verdict: "consistent", compared: 0, findings: [] },
+    });
   }, 60_000);
 });

@@ -1,12 +1,14 @@
 /**
- * How a knowledge task that calls a model fails (contract 1.4.0).
+ * How a knowledge task that calls a model fails (contracts 1.4.0 and 1.5.0).
  *
  * The four codes are the ones a `failed` result can carry for an `ai.*`
  * request besides `invalid_payload` and `internal`:
  *  - `llm_failed`: the model could not be called, or the call failed;
  *  - `llm_invalid_output`: the model answered out of the format twice;
- *  - `embedding_failed`: the search for similar items could not be made;
- *  - `store_failed`: the items the search found could not be read.
+ *  - `embedding_failed`: a search of the copy could not be made (for similar
+ *    items, or to check a question the base should not answer);
+ *  - `store_failed`: the copy could not be read (the items a search found,
+ *    or the questions of the published items).
  */
 import { KNOWLEDGE_ERROR_MESSAGES, type KnowledgeUsage } from "../messages.js";
 

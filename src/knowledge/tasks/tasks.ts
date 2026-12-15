@@ -1,9 +1,13 @@
 /**
- * The three knowledge tasks that call a model (contract 1.4.0), as the
- * worker of the knowledge queues runs them: one function per request kind,
- * over one gateway and one search copy made for the process.
+ * The knowledge tasks that call a model, as the workers of the knowledge
+ * queues run them: one function per request kind, over one gateway and one
+ * search copy made for the process. Three are short (contract 1.4.0);
+ * `ai.generate_questions` (contract 1.5.0) is long, many calls in one
+ * request.
  */
 import type {
+  AiGenerateQuestionsPayload,
+  AiGenerateQuestionsResult,
   AiSuggestAnswerPayload,
   AiSuggestAnswerResult,
   AiTriagePayload,
@@ -12,6 +16,7 @@ import type {
   AiValidateResult,
 } from "../messages.js";
 
+import { generateQuestions, type GenerateQuestionsDeps } from "./generate.js";
 import type { KnowledgeTaskDeps, KnowledgeTaskOutcome } from "./runner.js";
 import { suggestAnswer } from "./suggest.js";
 import { triageSearch } from "./triage.js";
@@ -38,12 +43,25 @@ export interface KnowledgeTasks {
     organizationId: string,
     payload: AiTriagePayload,
   ): Promise<KnowledgeTaskOutcome<AiTriageResult>>;
+  /** `ai.generate_questions`. */
+  generateQuestions(
+    organizationId: string,
+    payload: AiGenerateQuestionsPayload,
+  ): Promise<KnowledgeTaskOutcome<AiGenerateQuestionsResult>>;
 }
 
-export function createKnowledgeTasks(deps: KnowledgeTaskDeps): KnowledgeTasks {
+/**
+ * What the tasks are made over: the model, the search copy, and the minimum
+ * score of a match in the search of the platform.
+ */
+export type KnowledgeTasksDeps = KnowledgeTaskDeps & GenerateQuestionsDeps;
+
+export function createKnowledgeTasks(deps: KnowledgeTasksDeps): KnowledgeTasks {
   return {
     suggestAnswer: (organizationId, payload) => suggestAnswer(deps, organizationId, payload),
     validate: (organizationId, payload) => validateItem(deps, organizationId, payload),
     triage: (organizationId, payload) => triageSearch(deps, organizationId, payload),
+    generateQuestions: (organizationId, payload) =>
+      generateQuestions(deps, organizationId, payload),
   };
 }

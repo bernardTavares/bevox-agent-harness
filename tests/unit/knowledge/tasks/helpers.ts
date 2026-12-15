@@ -46,6 +46,16 @@ export const TWO_CALLS_USAGE = {
   model: "gpt-4o-mini",
 };
 
+/** The usage of that many `response()`. */
+export function usageOfCalls(calls: number) {
+  return {
+    input_tokens: 1200 * calls,
+    output_tokens: 85 * calls,
+    cost_usd_micros: 231 * calls,
+    model: "gpt-4o-mini",
+  };
+}
+
 export function item(itemId: string, over: Partial<FaqItemContent> = {}): FaqItemContent {
   const letter = itemId.slice(0, 1).toUpperCase();
   return {
@@ -59,8 +69,8 @@ export function item(itemId: string, over: Partial<FaqItemContent> = {}): FaqIte
 
 /**
  * A search copy of one organization: the search returns one chunk per item,
- * in the order given (best first), and the reader returns their documents.
- * Another organization finds nothing.
+ * in the order given (best first), and the reader returns their documents
+ * and their questions. Another organization finds nothing.
  */
 export function makeCopy(items: FaqItemContent[], organizationId = ORG) {
   const retrieve = vi.fn<Retriever["retrieve"]>(async (opts: RetrieveOptions) => {
@@ -82,7 +92,18 @@ export function makeCopy(items: FaqItemContent[], organizationId = ORG) {
       ? items.filter((candidate) => itemIds.includes(candidate.itemId))
       : [],
   );
-  return { retriever: { retrieve }, store: { readItems }, retrieve, readItems };
+  const readQuestions = vi.fn<FaqItemReader["readQuestions"]>(async (askedOrganizationId, limit) =>
+    askedOrganizationId === organizationId
+      ? items.slice(0, limit).map((candidate) => candidate.question)
+      : [],
+  );
+  return {
+    retriever: { retrieve },
+    store: { readItems, readQuestions },
+    retrieve,
+    readItems,
+    readQuestions,
+  };
 }
 
 /** The content of every block of that name in a user message, in order. */

@@ -203,6 +203,67 @@ describe("PgFaqIndexStore.readItems", () => {
   });
 });
 
+describe("PgFaqIndexStore.readQuestions", () => {
+  it("reads the titles of the live documents of the organization, source faq, in one statement", async () => {
+    const { pool, calls } = makePool({
+      "FROM rag_documents": {
+        rows: [{ title: "Where can I park?" }, { title: "What are the opening hours?" }],
+      },
+    });
+    const store = new PgFaqIndexStore(pool as never);
+
+    const questions = await store.readQuestions(ORG, 60);
+
+    expect(pool.connect).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sql).toContain("SELECT d.title FROM rag_documents d");
+    expect(calls[0]?.sql).toContain("d.organization_id = $1");
+    expect(calls[0]?.sql).toContain("d.source = $2");
+    expect(calls[0]?.sql).toContain("LIMIT $3");
+    expect(calls[0]?.params).toEqual([ORG, FAQ_SOURCE, 60]);
+    // In the order the database gave them: the ones written last first.
+    expect(calls[0]?.sql).toContain("ORDER BY d.updated_at DESC, d.id DESC");
+    expect(questions).toEqual(["Where can I park?", "What are the opening hours?"]);
+  });
+
+  it("only reads a document that has chunks and a title: a tombstone has neither", async () => {
+    const { pool, calls } = makePool();
+
+    expect(await new PgFaqIndexStore(pool as never).readQuestions(ORG, 60)).toEqual([]);
+    expect(calls[0]?.sql).toContain(
+      "EXISTS (SELECT 1 FROM rag_chunks c WHERE c.document_id = d.id)",
+    );
+    expect(calls[0]?.sql).toContain("d.title IS NOT NULL");
+    expect(calls[0]?.sql).toContain("d.title <> ''");
+  });
+
+  it("reads the text of the items of no one: only the titles are selected", async () => {
+    const { pool, calls } = makePool();
+
+    await new PgFaqIndexStore(pool as never).readQuestions(ORG, 60);
+
+    expect(calls[0]?.sql).not.toContain("d.content");
+    expect(calls[0]?.sql).not.toContain("d.metadata");
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    "asks the database nothing for a limit of %s",
+    async (limit) => {
+      const { pool, calls } = makePool();
+
+      expect(await new PgFaqIndexStore(pool as never).readQuestions(ORG, limit)).toEqual([]);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it("passes the error of the database on", async () => {
+    const boom = new Error("connection lost");
+    const { pool } = makePool({ "FROM rag_documents": boom });
+
+    await expect(new PgFaqIndexStore(pool as never).readQuestions(ORG, 60)).rejects.toBe(boom);
+  });
+});
+
 describe("PgFaqIndexStore.withItem", () => {
   it("runs the work in one transaction on one client, under a lock of the organization and the item", async () => {
     const { pool, client, calls, sqls } = makePool({

@@ -23,8 +23,9 @@ export interface ShutdownResources {
    * null/undefined; each close is guarded.
    */
   getEvalWorker?: () => Worker | null | undefined;
-  /** Worker of the knowledge requests queue and the queue of its results. */
+  /** The workers of the knowledge requests queue and of the batch queue, and the queue of their results. */
   getKnowledgeWorker?: () => Worker | null | undefined;
+  getKnowledgeBatchWorker?: () => Worker | null | undefined;
   getKnowledgeResultsQueue?: () => Queue | null | undefined;
   getCondenseQueue?: () => Queue | null | undefined;
   getWorkflowCleanupJob?: () => { stop(): void } | null | undefined;
@@ -129,20 +130,32 @@ export function registerShutdownHandlers(resources: ShutdownResources): void {
         logger.warn({ err }, "Error closing eval worker (continuing)");
       }
 
-      // 1c'. Close the knowledge requests worker, then its results queue.
-      //      Opt-in (KNOWLEDGE_REQUESTS_ENABLED). The worker goes first: a
-      //      request still running publishes its result on the queue. The
-      //      worker owns its connections; the queue shares the bootstrap
-      //      Redis (shared:true), so both close BEFORE redis.quit.
-      try {
-        const knowledgeWorker = resources.getKnowledgeWorker?.();
-        if (knowledgeWorker) {
-          logger.info("Closing knowledge requests worker");
-          await knowledgeWorker.close();
+      // 1c'. Close the two knowledge workers (the requests queue and the
+      //      batch queue), then their results queue. Opt-in
+      //      (KNOWLEDGE_REQUESTS_ENABLED). The workers go first: a request
+      //      still running publishes its result on the queue. They close
+      //      together, so that neither takes a new job while the other
+      //      waits for the ones it is running. Each worker owns its
+      //      connections; the queue shares the bootstrap Redis
+      //      (shared:true), so all three close BEFORE redis.quit.
+      const closeKnowledgeWorker = async (
+        get: (() => Worker | null | undefined) | undefined,
+        label: string,
+      ): Promise<void> => {
+        try {
+          const worker = get?.();
+          if (worker) {
+            logger.info(`Closing ${label}`);
+            await worker.close();
+          }
+        } catch (err) {
+          logger.warn({ err }, `Error closing ${label} (continuing)`);
         }
-      } catch (err) {
-        logger.warn({ err }, "Error closing knowledge requests worker (continuing)");
-      }
+      };
+      await Promise.all([
+        closeKnowledgeWorker(resources.getKnowledgeWorker, "knowledge requests worker"),
+        closeKnowledgeWorker(resources.getKnowledgeBatchWorker, "knowledge batch worker"),
+      ]);
       try {
         const knowledgeResultsQueue = resources.getKnowledgeResultsQueue?.();
         if (knowledgeResultsQueue) {

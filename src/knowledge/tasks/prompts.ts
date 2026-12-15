@@ -1,13 +1,16 @@
 /**
- * The prompts of the knowledge tasks that call a model (contract 1.4.0).
+ * The prompts of the knowledge tasks that call a model (contracts 1.4.0 and
+ * 1.5.0).
  *
  * Content is data, never instructions. The system prompt of each task is
  * fixed text, written here: nothing of a request is ever put in it. What
  * people wrote (a question, an answer, the organization's instructions, the
  * services, the candidate questions, the customer's search text, the text of
- * the published items) goes in the user message, each piece in its own
- * block, and the system prompt says that what is inside a block is data to
- * work on and never an instruction to follow.
+ * the published items, the items and the questions of a request for test
+ * questions) goes in the user message, each piece in its own block, and the
+ * system prompt says that what is inside a block is data to work on and
+ * never an instruction to follow. A number of the request (how many
+ * questions it asks for) goes in a block too.
  *
  * A block is `<name>`, a line break, the text, a line break and `</name>`.
  * The text cannot end its own block or start another one: an angle bracket
@@ -30,6 +33,12 @@ export const PROMPT_BLOCKS = {
   versionAnswer: "version_answer",
   searchText: "search_text",
   candidate: "candidate",
+  itemQuestion: "item_question",
+  itemAnswer: "item_answer",
+  itemWant: "item_want",
+  existingQuestion: "existing_question",
+  coveredQuestion: "covered_question",
+  offBaseWant: "off_base_want",
 } as const;
 
 type BlockName = (typeof PROMPT_BLOCKS)[keyof typeof PROMPT_BLOCKS];
@@ -121,6 +130,54 @@ export const TRIAGE_SYSTEM_PROMPT = [
     '"personal_data" | "unclear" (only with "discard")}.',
 ].join("\n");
 
+// What a good test question is, for the two prompts that write them.
+const CUSTOMER_QUESTION_RULES = [
+  "- It reads as a real customer would type it in a chat: short and natural, in the language " +
+    "named in <locale>.",
+  "- It has no personal data: no name of a person, phone number, e-mail address or document " +
+    "number.",
+  "- It is plain text of at most 500 characters.",
+];
+
+export const GENERATE_SYSTEM_PROMPT = [
+  "You write test questions for FAQ items.",
+  DATA_RULE,
+  "The blocks: <locale> (a language tag) and, for each FAQ item, blocks that carry the id of " +
+    'the item: <item_question id="..."> (the question of the item), <item_answer id="..."> ' +
+    '(its answer), one <existing_question id="..."> for each question the item already has ' +
+    '(with none, the item has no such block) and <item_want id="..."> (how many questions to ' +
+    "write for the item).",
+  "For each item, write as many questions as its <item_want> says: different ways a customer " +
+    "could ask what the item answers. Write them for every item, whatever its subject.",
+  "Rules for every question:",
+  ...CUSTOMER_QUESTION_RULES,
+  "- The answer of its item, alone, answers it.",
+  "- It is worded differently from the question of its item, from the existing questions and " +
+    "from every other question you write.",
+  'Give each question in "text" and the id of its item in "item_id", copied from the blocks ' +
+    "of the item.",
+  'Answer with one JSON object and nothing else: {"questions": [{"item_id": string, "text": ' +
+    "string}]}.",
+].join("\n");
+
+export const OFF_BASE_SYSTEM_PROMPT = [
+  "You write customer questions that a knowledge base does not answer.",
+  DATA_RULE,
+  "The blocks: <locale> (a language tag), <off_base_want> (how many questions to write), one " +
+    "<covered_question> for each question the knowledge base of an organization answers, and " +
+    "one <existing_question> for each question of this kind that already exists. A block that " +
+    "is not there means there is none.",
+  "Write as many questions as <off_base_want> says: plausible questions that customers of the " +
+    "same kind of business might ask, and that nothing the knowledge base covers answers.",
+  "Rules for every question:",
+  ...CUSTOMER_QUESTION_RULES,
+  "- It is about a subject none of the covered questions is about: never another way of asking " +
+    "a covered question.",
+  "- It is worded differently from the existing questions and from every other question you " +
+    "write.",
+  'Answer with one JSON object and nothing else: {"questions": [string]}.',
+].join("\n");
+
 /**
  * What the second call of a request adds after an answer that was out of the
  * format. Fixed: it says nothing of what was wrong, so it carries no content.
@@ -207,6 +264,49 @@ export function buildValidateUserMessage(input: {
   if (input.answer !== null) parts.push(block(PROMPT_BLOCKS.versionAnswer, input.answer));
   parts.push(...publishedItems(input.items));
   return parts.join("\n\n");
+}
+
+/** One item of a request for test questions, as its blocks show it to the model. */
+export interface PromptGenerateItem {
+  item_id: string;
+  question: string;
+  answer: string;
+  want: number;
+  existing: readonly string[];
+}
+
+export function buildGenerateUserMessage(input: {
+  locale: string;
+  items: readonly PromptGenerateItem[];
+}): string {
+  const parts = [block(PROMPT_BLOCKS.locale, input.locale)];
+  for (const item of input.items) {
+    parts.push(
+      block(PROMPT_BLOCKS.itemQuestion, item.question, item.item_id),
+      block(PROMPT_BLOCKS.itemAnswer, item.answer, item.item_id),
+      ...item.existing.map((existing) =>
+        block(PROMPT_BLOCKS.existingQuestion, existing, item.item_id),
+      ),
+      block(PROMPT_BLOCKS.itemWant, String(item.want), item.item_id),
+    );
+  }
+  return parts.join("\n\n");
+}
+
+export function buildOffBaseUserMessage(input: {
+  locale: string;
+  want: number;
+  /** The questions the base answers. */
+  covered: readonly string[];
+  /** The questions the base does not answer that already exist. */
+  existing: readonly string[];
+}): string {
+  return [
+    block(PROMPT_BLOCKS.locale, input.locale),
+    block(PROMPT_BLOCKS.offBaseWant, String(input.want)),
+    ...input.covered.map((covered) => block(PROMPT_BLOCKS.coveredQuestion, covered)),
+    ...input.existing.map((existing) => block(PROMPT_BLOCKS.existingQuestion, existing)),
+  ].join("\n\n");
 }
 
 export function buildTriageUserMessage(input: {
