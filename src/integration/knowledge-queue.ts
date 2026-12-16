@@ -1,5 +1,5 @@
 /**
- * The knowledge queues (contract 1.5.0): the worker that consumes the
+ * The knowledge queues (contract 1.6.0): the worker that consumes the
  * requests queue, the worker that consumes the batch queue and the producer
  * of the results queue.
  *
@@ -28,7 +28,12 @@
  *    at once, and the job fails without retry. The task already asked the
  *    model twice, and another attempt would pay for the same answer;
  *  - an `ai.*` request in a worker with no model for the tasks: `failed`
- *    with `llm_failed`, at once, and the job fails without retry.
+ *    with `llm_failed`, at once, and the job fails without retry;
+ *  - valid request of one of the two kinds of the auditor (`ai.audit`,
+ *    `ai.audit_chat`, contract 1.6.0): `failed` with `internal`, at once,
+ *    and the job fails without retry, with or without a model for the
+ *    tasks. This worker does not run them yet: the two tasks arrive with
+ *    their own modules.
  *
  * `usage` goes on the result whenever a model answered, with `done` and with
  * `failed`. It is what the attempt that produced the result used. An
@@ -70,6 +75,7 @@ import {
   indexReconcileResultSchema,
   indexUpsertResultSchema,
   knowledgeRequestSchema,
+  type KnowledgeAiKind,
   type KnowledgeAiRequest,
   type KnowledgeIndexRequest,
   type KnowledgeRequest,
@@ -281,6 +287,29 @@ function isAiRequest(request: KnowledgeRequest): request is KnowledgeAiRequest {
   return (KNOWLEDGE_AI_KINDS as readonly string[]).includes(request.kind);
 }
 
+/**
+ * The kinds of the auditor (contract 1.6.0), which this worker does not run
+ * yet: their tasks arrive with their own modules. A kind leaves this list
+ * when its task arrives, and the switch of `runTask` then asks for its case.
+ */
+const KNOWLEDGE_PENDING_KINDS = [
+  "ai.audit",
+  "ai.audit_chat",
+] as const satisfies readonly KnowledgeAiKind[];
+
+/** A request of a kind whose task is not in this worker yet. */
+type KnowledgePendingRequest = Extract<
+  KnowledgeAiRequest,
+  { kind: (typeof KNOWLEDGE_PENDING_KINDS)[number] }
+>;
+
+function isPendingRequest(request: KnowledgeRequest): request is KnowledgePendingRequest {
+  return (KNOWLEDGE_PENDING_KINDS as readonly string[]).includes(request.kind);
+}
+
+/** A request of one of the kinds `KnowledgeTasks` runs. */
+type KnowledgeTaskRequest = Exclude<KnowledgeAiRequest, KnowledgePendingRequest>;
+
 /** The item of a request, for the log: only these kinds are about one item. */
 function itemOf(request: KnowledgeRequest): { item_id?: string } {
   switch (request.kind) {
@@ -310,7 +339,7 @@ function checked<R>(schema: z.ZodType<R>, outcome: KnowledgeTaskOutcome<unknown>
 }
 
 /** Runs the task of the kind and returns the `result` of a done message, its counts and the usage. */
-async function runTask(tasks: KnowledgeTasks, request: KnowledgeAiRequest): Promise<Outcome> {
+async function runTask(tasks: KnowledgeTasks, request: KnowledgeTaskRequest): Promise<Outcome> {
   const organizationId = request.organization_id;
   switch (request.kind) {
     case "ai.suggest_answer": {
@@ -458,6 +487,26 @@ export function createKnowledgeProcessor(
     }
 
     const request = parsed.data;
+
+    if (isPendingRequest(request)) {
+      // The two tasks of the auditor arrive with their own modules. Until
+      // then a valid request of one of them is answered at once and is not
+      // retried: another attempt would end the same way. The log carries ids
+      // and the kind, never the payload: the items in review of an audit
+      // and the messages of a conversation are content.
+      const fields = {
+        job_id: job.id,
+        request_id: request.request_id,
+        organization_id: request.organization_id,
+        kind: request.kind,
+      };
+      logger.warn(
+        { ...fields, status: "failed", error_code: "internal" },
+        "knowledge request refused: the kind is not implemented yet",
+      );
+      await publish(failedResult(request, "internal"), fields);
+      throw new UnrecoverableError("knowledge request: kind not implemented");
+    }
 
     // What the request asks for. A task has none in a worker with no model.
     let work: (() => Promise<Outcome>) | undefined;

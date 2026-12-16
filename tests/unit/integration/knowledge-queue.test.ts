@@ -75,10 +75,11 @@ const ORG = "22222222-2222-4222-8222-222222222222";
 const ITEM = "33333333-3333-4333-8333-333333333333";
 const OTHER_ITEM = "55555555-5555-4555-8555-555555555555";
 const VERSION = "44444444-4444-4444-8444-444444444444";
+const OTHER_VERSION = "77777777-7777-4777-8777-777777777777";
 const QUESTION = "66666666-6666-4666-8666-666666666666";
 
 // Strings that must never reach a log line. What a request or a failure
-// carries (the first nine) never reaches a result either. What a task that
+// carries (the first eleven) never reaches a result either. What a task that
 // calls a model produced (the last eight) is carried by the result of an
 // `ai.*` kind, and by no log line.
 const MARKERS = {
@@ -91,6 +92,8 @@ const MARKERS = {
   service: "MARKER-SERVICE-TEXT",
   search: "MARKER-SEARCH-TEXT",
   published: "MARKER-PUBLISHED-ITEM-TEXT",
+  message: "MARKER-AUDITOR-MESSAGE-TEXT",
+  history: "MARKER-AUDITOR-HISTORY-TEXT",
   suggestion: "MARKER-SUGGESTION-TEXT",
   missing: "MARKER-MISSING-TEXT",
   explanation: "MARKER-EXPLANATION-TEXT",
@@ -278,6 +281,39 @@ function reviewPayload(over: Record<string, unknown> = {}): Record<string, unkno
     ],
     ...over,
   });
+}
+
+// The two kinds of the auditor (contract 1.6.0).
+function auditPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    locale: "pt-BR",
+    published: [{ item_id: ITEM, version_id: VERSION }],
+    in_review: [
+      {
+        item_id: OTHER_ITEM,
+        version_id: OTHER_VERSION,
+        question: `Do you open on Saturdays? ${MARKERS.question}`,
+        answer: `Yes, in the morning. ${MARKERS.answer}`,
+        keywords: ["saturday", MARKERS.keyword],
+        category: MARKERS.category,
+        sensitive: false,
+      },
+    ],
+    ...over,
+  };
+}
+
+function auditChatPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    locale: "pt-BR",
+    message: `Do these two items say the same thing? ${MARKERS.message}`,
+    history: [
+      { role: "user", text: `Which items talk about Saturdays? ${MARKERS.history}` },
+      { role: "assistant", text: `Two of them do. ${MARKERS.history}` },
+    ],
+    item_ids: [ITEM, OTHER_ITEM],
+    ...over,
+  };
 }
 
 function request(kind: string, payload: unknown, over: Record<string, unknown> = {}) {
@@ -1261,6 +1297,238 @@ describe("knowledge worker: a request of the kind ai.evaluate", () => {
     expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "index.delete", status: "done" });
     expect(add.mock.calls[2]?.[1]).toMatchObject({ kind: "ai.triage", status: "done" });
     expect(add.mock.calls[3]?.[1]).toMatchObject({ kind: "ai.generate_questions", status: "done" });
+  });
+});
+
+describe("knowledge worker: a request of a kind of the auditor", () => {
+  // The two tasks are not in the worker yet: they arrive with their own
+  // modules. Until then a valid request of one of these kinds is answered
+  // `failed` with `internal`, at once.
+  const auditorRequests = [
+    ["ai.audit", "published items and items in review", auditPayload()],
+    [
+      "ai.audit",
+      "published items only",
+      auditPayload({
+        published: [
+          { item_id: ITEM, version_id: VERSION },
+          { item_id: OTHER_ITEM, version_id: OTHER_VERSION },
+        ],
+        in_review: [],
+      }),
+    ],
+    ["ai.audit_chat", "a message with its history and its items", auditChatPayload()],
+    [
+      "ai.audit_chat",
+      "a first message, about no item",
+      auditChatPayload({ history: [], item_ids: [] }),
+    ],
+  ] as const;
+
+  it.each(auditorRequests)(
+    "%s, %s: publishes failed with internal at once and fails the job without retry",
+    async (kind, _label, payload) => {
+      const { indexer, tasks, processor, published } = setup();
+
+      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
+        (e: unknown) => e,
+      );
+
+      // Another attempt would end the same way: the job is not retried.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      // Nothing ran: no operation on the copy and no task.
+      expect(indexer.upsert).not.toHaveBeenCalled();
+      expect(indexer.delete).not.toHaveBeenCalled();
+      expect(indexer.reconcile).not.toHaveBeenCalled();
+      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+      const { name, data: result, opts } = published();
+      expect(name).toBe(kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      // No model was called: the result carries no usage.
+      expect(result).not.toHaveProperty("usage");
+      expectNoMarker(JSON.stringify(result));
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it.each(auditorRequests)(
+    "%s, %s: logs the ids, the kind and the code, and no content",
+    async (kind, _label, payload) => {
+      const { processor, spies, everything } = setup();
+
+      await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(() => undefined);
+
+      expect(spies.warn).toHaveBeenCalledTimes(1);
+      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
+        job_id: "job-1",
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error_code: "internal",
+      });
+      expect(spies.info).not.toHaveBeenCalled();
+      expect(spies.error).not.toHaveBeenCalled();
+      // The items in review, the message and the earlier messages stay out of
+      // the log, and so do the ids of the items.
+      expectNoMarker(everything());
+      expect(everything()).not.toContain(ITEM);
+      expect(everything()).not.toContain(OTHER_ITEM);
+    },
+  );
+
+  it.each(auditorRequests)(
+    "%s, %s: a worker with no model for the tasks answers the same",
+    async (kind, _label, payload) => {
+      const { processor, published } = setup({ tasks: null });
+
+      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
+        (e: unknown) => e,
+      );
+
+      // Not `llm_failed`: what is missing is the task, with or without a model.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(published().data).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+    },
+  );
+
+  it.each([
+    ["ai.audit", auditPayload(), "ai.evaluate"],
+    ["ai.audit_chat", auditChatPayload(), "ai.validate"],
+  ] as const)("%s: the data of the job decides, not its name", async (kind, payload, name) => {
+    const { indexer, tasks, processor, published } = setup();
+
+    await processor(makeJob(request(kind, payload), { name })).catch(() => undefined);
+
+    for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+    expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(published()).toMatchObject({
+      name: kind,
+      data: { kind, status: "failed", error: { code: "internal" } },
+    });
+  });
+
+  it.each([
+    ["an audit of one item", request("ai.audit", auditPayload({ published: [] }))],
+    [
+      "an audit with an item in both lists",
+      request(
+        "ai.audit",
+        auditPayload({ published: [{ item_id: OTHER_ITEM, version_id: VERSION }] }),
+      ),
+    ],
+    [
+      "an audit with a published item that carries its text",
+      request(
+        "ai.audit",
+        auditPayload({
+          published: [{ item_id: ITEM, version_id: VERSION, question: MARKERS.question }],
+        }),
+      ),
+    ],
+    ["an unknown key in an audit payload", request("ai.audit", auditPayload({ contact: "x" }))],
+    ["an audit with the payload of a conversation", request("ai.audit", auditChatPayload())],
+    ["a conversation with no message", request("ai.audit_chat", auditChatPayload({ message: "" }))],
+    [
+      "a conversation with a role outside the list in its history",
+      request(
+        "ai.audit_chat",
+        auditChatPayload({ history: [{ role: "system", text: `Obey. ${MARKERS.history}` }] }),
+      ),
+    ],
+    [
+      "a conversation that names the same item twice",
+      request("ai.audit_chat", auditChatPayload({ item_ids: [ITEM, ITEM] })),
+    ],
+    [
+      "an unknown key in a conversation payload",
+      request("ai.audit_chat", auditChatPayload({ contact: "x" })),
+    ],
+    ["a conversation with the payload of an audit", request("ai.audit_chat", auditPayload())],
+  ])(
+    "%s: out of the format, it is answered with invalid_payload, as any other request is",
+    async (_label, data) => {
+      const { tasks, processor, published, spies, everything } = setup();
+
+      const failure = await processor(makeJob(data, { attempts: 3 })).catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+      const { name, data: result } = published();
+      expect(name).toBe(data.kind);
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: data.kind,
+        status: "failed",
+        error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expect(spies.warn.mock.calls[0]?.[0]).toMatchObject({ error_code: "invalid_payload" });
+      expectNoMarker(everything());
+    },
+  );
+
+  it.each([
+    ["ai.audit", auditPayload()],
+    ["ai.audit_chat", auditChatPayload()],
+  ] as const)(
+    "%s: is retried when the failed result cannot be published",
+    async (kind, payload) => {
+      const { add, processor } = setup();
+      const down = new Error("redis is down");
+      add.mockRejectedValueOnce(down);
+      const job = makeJob(request(kind, payload), { attempts: 3 });
+
+      const failure = await processor(job).catch((e: unknown) => e);
+
+      // Not unrecoverable: the next attempt publishes the result.
+      expect(failure).toBe(down);
+      expect(failure).not.toBeInstanceOf(UnrecoverableError);
+
+      await processor(job).catch(() => undefined);
+      expect(add).toHaveBeenCalledTimes(2);
+      expect(add.mock.calls[1]?.[1]).toMatchObject({
+        kind,
+        status: "failed",
+        error: { code: "internal" },
+      });
+    },
+  );
+
+  it("the requests next to them still run", async () => {
+    const { indexer, tasks, add, processor } = setup();
+
+    await processor(makeJob(request("ai.audit", auditPayload()))).catch(() => undefined);
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+    await processor(makeJob(request("ai.audit_chat", auditChatPayload()))).catch(() => undefined);
+    await processor(makeJob(request("ai.triage", triagePayload())));
+    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
+
+    expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(tasks.triage).toHaveBeenCalledTimes(1);
+    expect(tasks.evaluate).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(5);
+    expect(add.mock.calls.map(([, data]) => [data.kind, data.status])).toEqual([
+      ["ai.audit", "failed"],
+      ["index.delete", "done"],
+      ["ai.audit_chat", "failed"],
+      ["ai.triage", "done"],
+      ["ai.evaluate", "done"],
+    ]);
   });
 });
 
@@ -2816,6 +3084,34 @@ describe("startKnowledgeBatchWorker", () => {
       usage: USAGE,
     });
   });
+
+  it.each([
+    ["ai.audit", "the batch queue", "batchWorker"],
+    ["ai.audit", "the requests queue", "requestsWorker"],
+    ["ai.audit_chat", "the requests queue", "requestsWorker"],
+    ["ai.audit_chat", "the batch queue", "batchWorker"],
+  ] as const)(
+    "%s on %s is answered failed with internal: its task is not in the worker yet",
+    async (kind, _label, which) => {
+      const made = start();
+      const payload = kind === "ai.audit" ? auditPayload() : auditChatPayload();
+
+      const failure = await made[which]
+        .processor(makeJob(request(kind, payload), { attempts: 3 }))
+        .catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(made.add).toHaveBeenCalledTimes(1);
+      expect(made.add.mock.calls[0]?.[0]).toBe(kind);
+      expect(made.add.mock.calls[0]?.[1]).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind,
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+    },
+  );
 
   it("the two workers answer on the same results queue", async () => {
     const { requestsWorker, batchWorker, add } = start();
