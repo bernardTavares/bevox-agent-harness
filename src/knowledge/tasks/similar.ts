@@ -2,9 +2,11 @@
  * The published items most like a text, read from the search copy of the
  * FAQ (contract 1.4.0).
  *
- * `ai.suggest_answer` and `ai.validate` show published items to the model.
- * They find them with the retriever the search itself uses, over the source
- * `faq`, and read the text of each item from its document.
+ * `ai.suggest_answer` and `ai.validate` show published items to the model,
+ * and so does the conversation with the auditor (`ai.audit_chat`, contract
+ * 1.6.0), for the message of the person. They find them with the retriever
+ * the search itself uses, over the source `faq`, and read the text of each
+ * item from its document.
  *
  * What counts as an item: a chunk whose metadata carries the `item_id` the
  * index worker writes, of a document that still has chunks when it is read.

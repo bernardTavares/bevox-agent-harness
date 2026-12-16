@@ -124,6 +124,7 @@ describe("bootstrap stage init-knowledge-requests", () => {
     generateQuestions: vi.fn(),
     evaluate: vi.fn(),
     audit: vi.fn(),
+    auditChat: vi.fn(),
   };
 
   /** The keys the process has: an obviously fake one for each provider named. */

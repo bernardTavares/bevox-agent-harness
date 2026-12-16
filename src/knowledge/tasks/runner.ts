@@ -59,6 +59,8 @@ export const KNOWLEDGE_TASK_PURPOSES = {
   evaluateJudge: "knowledge:evaluate:judge",
   /** One group of similar items of an audit report. */
   audit: "knowledge:audit",
+  /** The answer to one message of a conversation with the auditor. */
+  auditChat: "knowledge:audit:chat",
 } as const;
 
 export type KnowledgeTaskPurpose =

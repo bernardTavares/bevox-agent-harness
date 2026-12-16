@@ -20,29 +20,14 @@
  * group, not one per pair of items.
  *
  * The model writes; the code decides what is kept. Of one answer, its first
- * findings (`AUDIT_GROUP_MAX_FINDINGS`), and of one finding:
- *  - an id is one of the group, whatever its letters and the spaces around
- *    it; one that is not of the group is dropped from the finding;
- *  - a finding left with fewer than 2 different items is dropped;
- *  - the explanation is trimmed, and cut at the limit of the contract. A
- *    finding with none is dropped: the contract carries no finding without
- *    one;
- *  - each item goes with the version that was read: the one the request
- *    names for a published item, and the one of the request for an item in
- *    review.
- * A fix is a proposal the backend may apply, so it is kept only when it is
- * sound. It loses, and its finding stays with no fix, when:
- *  - it is not one of the two kinds with every key of its kind;
- *  - an id of it is not one of the items of its finding;
- *  - its question or its answer, once trimmed, is empty or over the limit of
- *    the contract. A text over the limit is not cut: half an answer is
- *    another answer;
- *  - it is a rewrite of an item in review, or a merge whose item that stays
- *    is in review: an item in review is not published;
- *  - it is a merge whose items, the one that stays and the ones archived,
- *    are not all sensitive or all not sensitive;
- *  - the contract refuses it for another reason: a merge that archives
- *    nothing, or that archives the item it keeps.
+ * findings (`AUDIT_GROUP_MAX_FINDINGS`). Of one finding and of its fix, what
+ * the rules of `./audit-finding.ts` keep, which the conversation with the
+ * auditor follows too. Here the items a finding can be about are the ones
+ * of its group, and each goes with the version that was read: the one the
+ * request names for a published item, and the one of the request for an
+ * item in review. A finding left with fewer than 2 of them, or with no
+ * explanation, is dropped; a fix that is not sound loses, and its finding
+ * stays with no fix.
  *
  * Of the report: the answers are put back in the order of the groups, so
  * the result does not depend on which call finished first. The same finding
@@ -71,36 +56,24 @@ import { z } from "zod";
 
 import type { LLMGateway } from "../../integration/llm-gateway.js";
 import {
-  KNOWLEDGE_ANSWER_MAX_LENGTH,
-  KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH,
   KNOWLEDGE_AUDIT_FINDINGS_MAX_ITEMS,
-  KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS,
-  KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS,
-  KNOWLEDGE_AUDIT_FINDING_TYPES,
-  KNOWLEDGE_AUDIT_FIX_KINDS,
-  KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS,
-  KNOWLEDGE_AUDIT_SEVERITIES,
-  KNOWLEDGE_QUESTION_MAX_LENGTH,
-  aiAuditFindingSchema,
   aiAuditResultSchema,
   type AiAuditFinding,
-  type AiAuditFix,
   type AiAuditPayload,
   type AiAuditResult,
   type KnowledgeAuditSeverity,
   type KnowledgeUsage,
 } from "../messages.js";
 
+import { AUDIT_FINDING_RESPONSE_SCHEMA, findingOf, writtenFindingSchema } from "./audit-finding.js";
 import { buildAuditGroups } from "./audit-groups.js";
 import {
   findAuditNeighbours,
   readAuditItems,
-  type AuditItem,
   type AuditNeighbourDeps,
   type AuditReadDeps,
 } from "./audit-neighbours.js";
 import { KnowledgeTaskError } from "./errors.js";
-import { givenIds, resolveGivenId } from "./ids.js";
 import { AUDIT_SYSTEM_PROMPT, buildAuditUserMessage } from "./prompts.js";
 import {
   KNOWLEDGE_TASK_PURPOSES,
@@ -123,10 +96,8 @@ export const AUDIT_GROUP_MAX_FINDINGS = 5;
 export const AUDIT_MAX_TOKENS = 4000;
 
 /**
- * The JSON Schema the model is asked to answer in. The fix is flat, with the
- * keys of the two kinds side by side, and is left out or `null` when there
- * is none: which keys a kind needs is said in the system prompt and checked
- * on the answer.
+ * The JSON Schema the model is asked to answer in: a list of findings, each
+ * in the format of one (`AUDIT_FINDING_RESPONSE_SCHEMA`).
  */
 export const AUDIT_RESPONSE_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -134,43 +105,7 @@ export const AUDIT_RESPONSE_SCHEMA: Record<string, unknown> = {
     findings: {
       type: "array",
       maxItems: AUDIT_GROUP_MAX_FINDINGS,
-      items: {
-        type: "object",
-        properties: {
-          type: { type: "string", enum: [...KNOWLEDGE_AUDIT_FINDING_TYPES] },
-          severity: { type: "string", enum: [...KNOWLEDGE_AUDIT_SEVERITIES] },
-          item_ids: {
-            type: "array",
-            minItems: KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS,
-            maxItems: KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS,
-            items: { type: "string" },
-          },
-          explanation: {
-            type: "string",
-            minLength: 1,
-            maxLength: KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH,
-          },
-          fix: {
-            type: "object",
-            properties: {
-              kind: { type: "string", enum: [...KNOWLEDGE_AUDIT_FIX_KINDS] },
-              item_id: { type: "string" },
-              keep_item_id: { type: "string" },
-              archive_item_ids: {
-                type: "array",
-                maxItems: KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS,
-                items: { type: "string" },
-              },
-              question: { type: "string", minLength: 1, maxLength: KNOWLEDGE_QUESTION_MAX_LENGTH },
-              answer: { type: "string", minLength: 1, maxLength: KNOWLEDGE_ANSWER_MAX_LENGTH },
-            },
-            required: ["kind", "question", "answer"],
-            additionalProperties: false,
-          },
-        },
-        required: ["type", "severity", "item_ids", "explanation"],
-        additionalProperties: false,
-      },
+      items: AUDIT_FINDING_RESPONSE_SCHEMA,
     },
   },
   required: ["findings"],
@@ -178,35 +113,9 @@ export const AUDIT_RESPONSE_SCHEMA: Record<string, unknown> = {
 };
 
 // The shape of an answer only: an answer that is not of this shape is out of
-// the format, and the model is asked again. A fix is read apart, since one
-// that cannot be kept loses alone. The limits, and what a finding and a fix
-// may name, are decided on each finding, one at a time.
-const answerSchema = z.object({
-  findings: z.array(
-    z.object({
-      type: z.enum(KNOWLEDGE_AUDIT_FINDING_TYPES),
-      severity: z.enum(KNOWLEDGE_AUDIT_SEVERITIES),
-      item_ids: z.array(z.string()),
-      explanation: z.string(),
-      fix: z.unknown().optional(),
-    }),
-  ),
-});
-
-type WrittenFinding = z.infer<typeof answerSchema>["findings"][number];
-
-const fixText = { question: z.string(), answer: z.string() };
-
-// The shape of each kind of fix, and a key of the other kind is ignored.
-const writtenFixSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("rewrite"), item_id: z.string(), ...fixText }),
-  z.object({
-    kind: z.literal("merge"),
-    keep_item_id: z.string(),
-    archive_item_ids: z.array(z.string()),
-    ...fixText,
-  }),
-]);
+// the format, and the model is asked again. The limits, and what a finding
+// and its fix may name, are decided on each finding, one at a time.
+const answerSchema = z.object({ findings: z.array(writtenFindingSchema) });
 
 /** The order of the findings of a report: the most severe first. */
 const SEVERITY_ORDER: readonly KnowledgeAuditSeverity[] = ["high", "medium", "low"];
@@ -221,89 +130,6 @@ export interface AuditDeps extends AuditReadDeps, AuditNeighbourDeps {
   maxGroups: number;
   /** Groups shown to the model at the same time (`KNOWLEDGE_AUDIT_PARALLELISM`). */
   parallelism: number;
-}
-
-/**
- * The item a model named, among the ones it could name: an id is looked up
- * without regard to its letters or to the spaces around it. Nothing when it
- * named an item that is not one of them.
- */
-function namedItem(written: string, among: readonly AuditItem[]): AuditItem | undefined {
-  const itemId = resolveGivenId(givenIds(among.map((item) => item.itemId)), written);
-  return among.find((item) => item.itemId === itemId);
-}
-
-/** A text of a fix as a result carries it, or nothing: empty, or over its limit. */
-function fixTextOf(written: string, maxLength: number): string | null {
-  const text = written.trim();
-  return text.length < 1 || text.length > maxLength ? null : text;
-}
-
-/**
- * The fix a finding keeps, or nothing. `about` are the items of the finding:
- * a fix names no other.
- */
-function fixOf(written: unknown, about: readonly AuditItem[]): AiAuditFix | null {
-  if (written === null || written === undefined) return null;
-  const parsed = writtenFixSchema.safeParse(written);
-  if (!parsed.success) return null;
-  const fix = parsed.data;
-
-  const question = fixTextOf(fix.question, KNOWLEDGE_QUESTION_MAX_LENGTH);
-  const answer = fixTextOf(fix.answer, KNOWLEDGE_ANSWER_MAX_LENGTH);
-  if (question === null || answer === null) return null;
-
-  if (fix.kind === "rewrite") {
-    const item = namedItem(fix.item_id, about);
-    // An item in review is not published: there is no published text to rewrite.
-    if (item === undefined || item.inReview) return null;
-    return { kind: "rewrite", item_id: item.itemId, question, answer };
-  }
-
-  const keep = namedItem(fix.keep_item_id, about);
-  // An item in review cannot be the one that stays.
-  if (keep === undefined || keep.inReview) return null;
-  const archive: AuditItem[] = [];
-  for (const id of fix.archive_item_ids) {
-    const item = namedItem(id, about);
-    if (item === undefined) return null;
-    // An item named twice is archived once.
-    if (!archive.includes(item)) archive.push(item);
-  }
-  // A sensitive item is never merged with one that is not.
-  if (archive.some((item) => item.sensitive !== keep.sensitive)) return null;
-  return {
-    kind: "merge",
-    keep_item_id: keep.itemId,
-    archive_item_ids: archive.map((item) => item.itemId),
-    question,
-    answer,
-  };
-}
-
-/** What is kept of one finding the model wrote about a group, or nothing. */
-function findingOf(written: WrittenFinding, group: readonly AuditItem[]): AiAuditFinding | null {
-  // An id that is not of the group is dropped, and an item named twice counts once.
-  const items = [...new Set(written.item_ids.flatMap((id) => namedItem(id, group) ?? []))];
-  if (items.length < KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS) return null;
-
-  const finding = {
-    type: written.type,
-    severity: written.severity,
-    items: items.map((item) => ({ item_id: item.itemId, version_id: item.versionId })),
-    explanation: written.explanation
-      .trim()
-      .slice(0, KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH)
-      .trimEnd(),
-  };
-  // The contract has the last word: a fix it refuses loses, and a finding it
-  // refuses with no fix is dropped.
-  const fix = fixOf(written.fix, items);
-  for (const proposed of fix === null ? [null] : [fix, null]) {
-    const checked = aiAuditFindingSchema.safeParse({ ...finding, fix: proposed });
-    if (checked.success) return checked.data;
-  }
-  return null;
 }
 
 /** What tells a finding from another: its type and the items it is about, in any order. */
@@ -369,6 +195,7 @@ export async function auditKnowledgeBase(
             responseSchema: AUDIT_RESPONSE_SCHEMA,
             maxTokens: AUDIT_MAX_TOKENS,
             answerSchema,
+            // A finding is about the items of its group, and no other.
             accept: (answer) =>
               answer.findings
                 .slice(0, AUDIT_GROUP_MAX_FINDINGS)

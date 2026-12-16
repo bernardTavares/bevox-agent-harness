@@ -215,7 +215,9 @@ interface RagParts {
  * the search and the chunker of the index worker too, and its three numbers:
  * the floor of a neighbour (KNOWLEDGE_AUDIT_MIN_SIMILARITY), the groups of
  * one report (KNOWLEDGE_AUDIT_MAX_GROUPS) and the model calls it has in
- * flight (KNOWLEDGE_AUDIT_PARALLELISM).
+ * flight (KNOWLEDGE_AUDIT_PARALLELISM). The conversation with the auditor
+ * (contract 1.6.0) is a short task: it needs the gateway, the retriever and
+ * the store of the tasks, and nothing of its own.
  *
  * With no credentials for the provider of the task model there are no tasks
  * at all: the worker still keeps the search copy, and answers a request of
@@ -273,8 +275,9 @@ function initKnowledgeTasks(
  * keeps the search copy of the FAQ in step with what the backend publishes
  * (upsert, delete, reconcile) and answers each request on the results queue.
  * Since contract 1.4.0 the same worker runs the tasks that call a model
- * (suggest an answer, validate an item, triage a search), which read the
- * copy and never write it.
+ * (suggest an answer, validate an item, triage a search and, since contract
+ * 1.6.0, answer a message to the auditor), which read the copy and never
+ * write it.
  *
  * Contract 1.5.0 — a second worker, with the same processor, consumes the
  * batch queue: the long requests (test questions, evaluation rounds and,

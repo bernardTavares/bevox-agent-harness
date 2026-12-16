@@ -7,9 +7,13 @@
  * call the model of the tasks: the agent of the organization answers with
  * its own model, and the judge has another, so it asks for its gateways.
  * The report of the auditor (contract 1.6.0, `ai.audit`) is long too: one
- * call of the model of the tasks for each group of similar items.
+ * call of the model of the tasks for each group of similar items. The
+ * conversation with the auditor (`ai.audit_chat`) is short: one call for one
+ * message, over the gateway, the retriever and the reader of the short
+ * tasks.
  */
 import type {
+  AiAuditChatPayload,
   AiAuditPayload,
   AiAuditResult,
   AiEvaluatePayload,
@@ -24,6 +28,7 @@ import type {
   AiValidateResult,
 } from "../messages.js";
 
+import { answerAuditChat, type AuditChatOutcome } from "./audit-chat.js";
 import { auditKnowledgeBase, type AuditDeps } from "./audit.js";
 import { createEvaluator, type EvaluateDeps } from "./evaluate.js";
 import { generateQuestions, type GenerateQuestionsDeps } from "./generate.js";
@@ -68,6 +73,8 @@ export interface KnowledgeTasks {
     organizationId: string,
     payload: AiAuditPayload,
   ): Promise<KnowledgeTaskOutcome<AiAuditResult>>;
+  /** `ai.audit_chat`. Its outcome also says how many items the model was shown. */
+  auditChat(organizationId: string, payload: AiAuditChatPayload): Promise<AuditChatOutcome>;
 }
 
 /**
@@ -103,5 +110,6 @@ export function createKnowledgeTasks(deps: KnowledgeTasksDeps): KnowledgeTasks {
         organizationId,
         payload,
       ),
+    auditChat: (organizationId, payload) => answerAuditChat(deps, organizationId, payload),
   };
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { FaqItemReader } from "../../../../src/knowledge/faq-index-store.js";
 import {
+  AUDIT_CHAT_SYSTEM_PROMPT,
   AUDIT_SYSTEM_PROMPT,
   EVALUATE_JUDGE_SYSTEM_PROMPT,
   GENERATE_SYSTEM_PROMPT,
@@ -20,6 +21,7 @@ import {
   ONE_CALL_USAGE,
   ORG,
   OTHER_ORG,
+  VERSION_PUBLISHED,
   item,
   makeCopy,
   makeVectorCopy,
@@ -334,6 +336,70 @@ describe("createKnowledgeTasks", () => {
     // Its own search, not the retriever of the tasks nor the search of a round.
     expect(audited.similaritySearch).toHaveBeenCalled();
     expect(copy.retrieve).not.toHaveBeenCalled();
+    expect(vectors.similaritySearch).not.toHaveBeenCalled();
+    expect(roundGateway.calls).toHaveLength(0);
+  });
+
+  it("auditChat runs ai.audit_chat over the gateway, the retriever and the reader of the tasks", async () => {
+    const { tasks, gateway, store, copy, audited, roundGateway, vectors } = setup(
+      JSON.stringify({
+        answer: "Both items talk about that.",
+        cited_item_ids: [ITEM_B],
+        proposal: {
+          type: "overlap",
+          severity: "low",
+          item_ids: [ITEM_A, ITEM_B],
+          explanation: "The two say the same.",
+          fix: null,
+        },
+      }),
+    );
+
+    const outcome = await tasks.auditChat(ORG, {
+      locale: "en",
+      message: "Do these two say the same thing?",
+      history: [],
+      item_ids: [ITEM_B],
+    });
+
+    expect(outcome).toEqual({
+      result: {
+        answer: "Both items talk about that.",
+        cited_item_ids: [ITEM_B],
+        proposal: {
+          type: "overlap",
+          severity: "low",
+          // Each item at the version the copy holds.
+          items: [
+            { item_id: ITEM_A, version_id: VERSION_PUBLISHED },
+            { item_id: ITEM_B, version_id: VERSION_PUBLISHED },
+          ],
+          explanation: "The two say the same.",
+          fix: null,
+        },
+      },
+      usage: ONE_CALL_USAGE,
+      // The item the person named, and the other one the search found.
+      shown: 2,
+    });
+    // The model of the tasks, with the prompt and the purpose of the conversation.
+    expect(gateway.calls).toHaveLength(1);
+    expect(gateway.calls[0]?.messages[0]?.content).toBe(AUDIT_CHAT_SYSTEM_PROMPT);
+    expect(gateway.calls[0]?.meta).toEqual({
+      organizationId: ORG,
+      purpose: "knowledge:audit:chat",
+    });
+    // The named item is read through the store of the tasks, and the similar
+    // ones are found with their retriever, for the message.
+    expect(store.readItems).toHaveBeenNthCalledWith(1, ORG, [ITEM_B]);
+    expect(copy.retrieve).toHaveBeenCalledTimes(1);
+    expect(copy.retrieve.mock.calls[0]?.[0]).toMatchObject({
+      query: "Do these two say the same thing?",
+      organizationId: ORG,
+      source: "faq",
+    });
+    // Neither the search of a report nor the one of a round, and no gateway of a round.
+    expect(audited.similaritySearch).not.toHaveBeenCalled();
     expect(vectors.similaritySearch).not.toHaveBeenCalled();
     expect(roundGateway.calls).toHaveLength(0);
   });

@@ -28,18 +28,18 @@
  *    at once, and the job fails without retry. The task already asked the
  *    model twice, and another attempt would pay for the same answer;
  *  - an `ai.*` request in a worker with no model for the tasks: `failed`
- *    with `llm_failed`, at once, and the job fails without retry;
- *  - valid request of the conversation with the auditor (`ai.audit_chat`,
- *    contract 1.6.0): `failed` with `internal`, at once, and the job fails
- *    without retry, with or without a model for the tasks. This worker does
- *    not run it yet: its task arrives with its own module. The report of
- *    the auditor (`ai.audit`) does run, as every other long kind.
+ *    with `llm_failed`, at once, and the job fails without retry.
+ * Every kind of the contract runs: the two of the auditor (contract 1.6.0)
+ * as the others, the report (`ai.audit`) as a long kind and the conversation
+ * (`ai.audit_chat`) as a short one.
  *
  * `usage` goes on the result whenever a model answered, with `done` and with
  * `failed`. It is what the attempt that produced the result used. An
  * evaluation round (`ai.evaluate`) calls two models: its usage names the one
  * that answered and adds up the calls of both. An audit report (`ai.audit`)
- * adds up one call for each group of items it showed to the model.
+ * adds up one call for each group of items it showed to the model. A
+ * conversation with the auditor (`ai.audit_chat`) makes one call, and one
+ * more when the first answer was out of the format.
  *
  * A result that cannot be published fails the job, which is retried: an
  * operation on the copy is idempotent, and a task runs again.
@@ -67,6 +67,7 @@ import {
   KNOWLEDGE_AI_KINDS,
   KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_REQUEST_KINDS,
+  aiAuditChatResultSchema,
   aiAuditResultSchema,
   aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
@@ -77,7 +78,6 @@ import {
   indexReconcileResultSchema,
   indexUpsertResultSchema,
   knowledgeRequestSchema,
-  type KnowledgeAiKind,
   type KnowledgeAiRequest,
   type KnowledgeIndexRequest,
   type KnowledgeRequest,
@@ -289,27 +289,6 @@ function isAiRequest(request: KnowledgeRequest): request is KnowledgeAiRequest {
   return (KNOWLEDGE_AI_KINDS as readonly string[]).includes(request.kind);
 }
 
-/**
- * The kinds this worker does not run yet: the conversation with the auditor
- * (contract 1.6.0), whose task arrives with its own module. A kind leaves
- * this list when its task arrives, and the switch of `runTask` then asks for
- * its case: the report of the auditor, `ai.audit`, left it that way.
- */
-const KNOWLEDGE_PENDING_KINDS = ["ai.audit_chat"] as const satisfies readonly KnowledgeAiKind[];
-
-/** A request of a kind whose task is not in this worker yet. */
-type KnowledgePendingRequest = Extract<
-  KnowledgeAiRequest,
-  { kind: (typeof KNOWLEDGE_PENDING_KINDS)[number] }
->;
-
-function isPendingRequest(request: KnowledgeRequest): request is KnowledgePendingRequest {
-  return (KNOWLEDGE_PENDING_KINDS as readonly string[]).includes(request.kind);
-}
-
-/** A request of one of the kinds `KnowledgeTasks` runs. */
-type KnowledgeTaskRequest = Exclude<KnowledgeAiRequest, KnowledgePendingRequest>;
-
 /** The item of a request, for the log: only these kinds are about one item. */
 function itemOf(request: KnowledgeRequest): { item_id?: string } {
   switch (request.kind) {
@@ -338,8 +317,12 @@ function checked<R>(schema: z.ZodType<R>, outcome: KnowledgeTaskOutcome<unknown>
   return parsed.data;
 }
 
-/** Runs the task of the kind and returns the `result` of a done message, its counts and the usage. */
-async function runTask(tasks: KnowledgeTasks, request: KnowledgeTaskRequest): Promise<Outcome> {
+/**
+ * Runs the task of the kind and returns the `result` of a done message, its
+ * counts and the usage. Every `ai.*` kind has its case: one that had none
+ * would not compile, since the function would end without an outcome.
+ */
+async function runTask(tasks: KnowledgeTasks, request: KnowledgeAiRequest): Promise<Outcome> {
   const organizationId = request.organization_id;
   switch (request.kind) {
     case "ai.suggest_answer": {
@@ -429,6 +412,20 @@ async function runTask(tasks: KnowledgeTasks, request: KnowledgeTaskRequest): Pr
       };
       return { result, counts, ...usageOn(outcome.usage) };
     }
+    case "ai.audit_chat": {
+      const outcome = await tasks.auditChat(organizationId, request.payload);
+      const result = checked(aiAuditChatResultSchema, outcome);
+      // Counts only: how many items the model was shown, how many the answer
+      // names and whether it proposes a finding. The message, the earlier
+      // messages, the answer and the proposal are in the request and in the
+      // result, never in the log, and neither is the id of an item.
+      const counts = {
+        shown: outcome.shown,
+        cited: result.cited_item_ids.length,
+        proposal: result.proposal !== null,
+      };
+      return { result, counts, ...usageOn(outcome.usage) };
+    }
   }
 }
 
@@ -507,26 +504,6 @@ export function createKnowledgeProcessor(
 
     const request = parsed.data;
 
-    if (isPendingRequest(request)) {
-      // The task of the conversation with the auditor arrives with its own
-      // module. Until then a valid request of that kind is answered at once
-      // and is not retried: another attempt would end the same way. The log
-      // carries ids and the kind, never the payload: the messages of a
-      // conversation are content.
-      const fields = {
-        job_id: job.id,
-        request_id: request.request_id,
-        organization_id: request.organization_id,
-        kind: request.kind,
-      };
-      logger.warn(
-        { ...fields, status: "failed", error_code: "internal" },
-        "knowledge request refused: the kind is not implemented yet",
-      );
-      await publish(failedResult(request, "internal"), fields);
-      throw new UnrecoverableError("knowledge request: kind not implemented");
-    }
-
     // What the request asks for. A task has none in a worker with no model.
     let work: (() => Promise<Outcome>) | undefined;
     if (!isAiRequest(request)) work = () => run(indexer, request);
@@ -537,8 +514,9 @@ export function createKnowledgeProcessor(
       // would end the same way. The log carries ids and the kind, never the
       // payload: the text of an `ai.triage` is customer speech, and the items
       // of an `ai.generate_questions`, the questions, the references, the
-      // changes and the agent configuration of an `ai.evaluate` and the items
-      // in review of an `ai.audit` are content.
+      // changes and the agent configuration of an `ai.evaluate`, the items
+      // in review of an `ai.audit` and the messages of an `ai.audit_chat`
+      // are content.
       const fields = {
         job_id: job.id,
         request_id: request.request_id,

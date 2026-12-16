@@ -1,14 +1,15 @@
 /**
- * The report of the auditor over a real search copy (contract 1.6.0): the
- * version the reader of the copy gives each item, and `ai.audit` from the
- * batch queue to the results queue.
+ * The auditor of the knowledge base over a real search copy (contract
+ * 1.6.0): the version the reader of the copy gives each item, `ai.audit`
+ * from the batch queue to the results queue, and `ai.audit_chat` from the
+ * requests queue to the results queue.
  *
  * Real Postgres with pgvector and real Redis (testcontainers), the real
- * worker, indexer, stores, chunker and tasks. Two things are of the test.
- * The embedder: 1536 dimensions derived from the words of the text, so texts
- * that share words are near each other. The model: a gateway that answers by
- * the items a call shows it, and records what it was sent. No provider is
- * called.
+ * workers, indexer, stores, chunker, retriever and tasks. Two things are of
+ * the test. The embedder: 1536 dimensions derived from the words of the
+ * text, so texts that share words are near each other. The model: a gateway
+ * that answers by the items a call shows it, and records what it was sent.
+ * No provider is called.
  *
  * Skipped unless RUN_INTEGRATION=1 (requires Docker).
  */
@@ -33,14 +34,19 @@ import type {
 import { FAQ_SOURCE, PgFaqIndexStore } from "../../src/knowledge/faq-index-store.js";
 import { FaqKnowledgeIndexer, itemContent } from "../../src/knowledge/indexer.js";
 import {
+  aiAuditChatResultSchema,
   aiAuditResultSchema,
   knowledgeResultSchema,
+  type AiAuditChatResult,
   type AiAuditInReviewItem,
   type AiAuditResult,
   type IndexUpsertPayload,
   type KnowledgeResult,
 } from "../../src/knowledge/messages.js";
-import { AUDIT_SYSTEM_PROMPT } from "../../src/knowledge/tasks/prompts.js";
+import {
+  AUDIT_CHAT_SYSTEM_PROMPT,
+  AUDIT_SYSTEM_PROMPT,
+} from "../../src/knowledge/tasks/prompts.js";
 import { createKnowledgeTasks } from "../../src/knowledge/tasks/tasks.js";
 import { RecursiveChunker } from "../../src/rag/chunker.js";
 import { RagRetriever } from "../../src/rag/retriever.js";
@@ -83,6 +89,7 @@ class WordEmbedder implements Embedder {
 }
 
 const AUDIT_PURPOSE = "knowledge:audit";
+const AUDIT_CHAT_PURPOSE = "knowledge:audit:chat";
 
 /** The ids of the items a call shows the model, in the order of the message. */
 function shownIn(call: LLMRequestOptions): string[] {
@@ -91,21 +98,33 @@ function shownIn(call: LLMRequestOptions): string[] {
 }
 
 /**
- * The model of a report: it answers by the items a call shows it, with the
- * findings the test gave for them, and with none otherwise.
+ * The model of the auditor: it answers by the items a call shows it. For a
+ * report, with the findings the test gave for them, and with none otherwise.
+ * For a conversation, with the answer the test gave for them, and with one
+ * that is about no item otherwise.
  */
 class AuditModel implements LLMGateway {
   calls: LLMRequestOptions[] = [];
   /** What the model finds in a group, by the ids of the items it is shown. */
   findings: (shown: string[]) => unknown[] = () => [];
+  /** What the model answers to a message, by the ids of the items it is shown. */
+  answers: (shown: string[]) => unknown = () => ({
+    answer: "The knowledge base has nothing about that.",
+    cited_item_ids: [],
+    proposal: null,
+  });
 
   async complete(options: LLMRequestOptions): Promise<LLMResponse> {
     this.calls.push(options);
-    if (options.meta?.purpose !== AUDIT_PURPOSE) {
+    const purpose = options.meta?.purpose;
+    if (purpose !== AUDIT_PURPOSE && purpose !== AUDIT_CHAT_PURPOSE) {
       throw new Error("the model of the test was called for something else");
     }
+    const shown = shownIn(options);
     return {
-      content: JSON.stringify({ findings: this.findings(shownIn(options)) }),
+      content: JSON.stringify(
+        purpose === AUDIT_PURPOSE ? { findings: this.findings(shown) } : this.answers(shown),
+      ),
       tool_calls: [],
       usage: { input_tokens: 1200, output_tokens: 85, total_tokens: 1285 },
       model: "gpt-4o-mini",
@@ -123,13 +142,14 @@ const ONE_CALL_USAGE = {
   model: "gpt-4o-mini",
 };
 
-describe.skipIf(!RUN)("knowledge audit report (integration)", () => {
+describe.skipIf(!RUN)("the auditor of the knowledge base (integration)", () => {
   const REQUESTS_QUEUE = "test.knowledge.audit.requests";
   const BATCH_QUEUE = "test.knowledge.audit.batch";
   const RESULTS_QUEUE = "test.knowledge.audit.results";
 
   let pool: Pool;
   let teardown: () => Promise<void>;
+  let requests: Queue;
   let batch: Queue;
   let resultsQueue: Queue<KnowledgeResult>;
   let store: PgFaqIndexStore;
@@ -157,7 +177,7 @@ describe.skipIf(!RUN)("knowledge audit report (integration)", () => {
     indexer = new FaqKnowledgeIndexer({ store, chunker, embedder });
     model = new AuditModel();
 
-    const requests = new Queue(REQUESTS_QUEUE, { connection });
+    requests = new Queue(REQUESTS_QUEUE, { connection });
     batch = new Queue(BATCH_QUEUE, { connection });
     resultsQueue = new Queue<KnowledgeResult>(RESULTS_QUEUE, { connection });
 
@@ -179,8 +199,10 @@ describe.skipIf(!RUN)("knowledge audit report (integration)", () => {
 
     // The tasks as the process makes them: a report calls the gateway of the
     // tasks, reads the items with their store and searches the copy with the
-    // embedder and the vector store of the search. No evaluation round runs
-    // in this file.
+    // embedder and the vector store of the search; a conversation calls the
+    // same gateway, reads the items with the same store and finds the ones
+    // most like a message with the retriever of the search. No evaluation
+    // round runs in this file.
     const tasks = createKnowledgeTasks({
       gateway: model,
       retriever: new RagRetriever(embedder, vectorStore),
@@ -273,6 +295,27 @@ describe.skipIf(!RUN)("knowledge audit report (integration)", () => {
     expect(data.kind).toBe("ai.audit");
     expect(data.status).toBe("done");
     return { result: aiAuditResultSchema.parse((data as { result: unknown }).result), data };
+  }
+
+  /** Puts an `ai.audit_chat` on the requests queue, as the backend does, and waits for its done result. */
+  async function chat(
+    organizationId: string,
+    payload: unknown,
+  ): Promise<{ result: AiAuditChatResult; data: KnowledgeResult }> {
+    const requestId = randomUUID();
+    await requests.add(
+      "ai.audit_chat",
+      { request_id: requestId, organization_id: organizationId, kind: "ai.audit_chat", payload },
+      { attempts: 1, removeOnComplete: true, removeOnFail: { age: 3600 } },
+    );
+    const { name, data } = await resultOf(requestId);
+    expect(knowledgeResultSchema.safeParse(data).success).toBe(true);
+    expect(name).toBe("ai.audit_chat");
+    expect(data.request_id).toBe(requestId);
+    expect(data.organization_id).toBe(organizationId);
+    expect(data.kind).toBe("ai.audit_chat");
+    expect(data.status).toBe("done");
+    return { result: aiAuditChatResultSchema.parse((data as { result: unknown }).result), data };
   }
 
   // Invented content: no organization, service or person is real.
@@ -575,5 +618,178 @@ describe.skipIf(!RUN)("knowledge audit report (integration)", () => {
     });
     expect(data).not.toHaveProperty("usage");
     expect(model.calls).toHaveLength(callsBefore);
+  }, 60_000);
+
+  it("ai.audit_chat, from the requests queue to the results queue: the named item and the items most like the message are shown, and the proposal comes back with the versions the copy holds", async () => {
+    const organizationId = randomUUID();
+    const otherOrganizationId = randomUUID();
+    const hours = upsertPayload();
+    const weekdays = weekdaysItem();
+    const holidays = holidaysItem();
+    // Like the message in nearly nothing: the person names it.
+    const park = parkingItem();
+    await publish(organizationId, hours, weekdays, holidays, park);
+    // The item about the hours is published again, as another version: the
+    // copy holds that one now.
+    const republished = { ...hours, version_id: randomUUID(), revision: 2 };
+    await publish(organizationId, republished);
+    // Another organization published an item under the very id of the one
+    // the person names, and an item of its own that is like the message.
+    const foreign = upsertPayload({
+      answer: "Every day, around the clock. Written by another organization.",
+    });
+    await publish(
+      otherOrganizationId,
+      { ...park, answer: "There is no garage. Written by another organization." },
+      foreign,
+    );
+    const before = await snapshot(organizationId);
+    const callsBefore = model.calls.length;
+    const proposal = {
+      type: "overlap",
+      severity: "low",
+      explanation: "The two items give the same opening hours.",
+      fix: {
+        kind: "merge",
+        keep_item_id: hours.item_id,
+        archive_item_ids: [weekdays.item_id],
+        question: "What are the opening hours of the clinic?",
+        answer: "The clinic opens Monday to Friday, from nine to six.",
+      },
+    };
+    model.answers = () => ({
+      answer: "Two items give the opening hours, and they say the same.",
+      // An item it was shown, an item of another organization, and the named one.
+      cited_item_ids: [hours.item_id, foreign.item_id, park.item_id],
+      proposal: { ...proposal, item_ids: [hours.item_id, weekdays.item_id] },
+    });
+
+    const { result, data } = await chat(organizationId, {
+      locale: "en",
+      message: "What are the opening hours of the clinic?",
+      history: [
+        { role: "user", text: "Is there anything about the parking?" },
+        { role: "assistant", text: "One item says there is a garage next door." },
+      ],
+      item_ids: [park.item_id],
+    });
+
+    expect(result).toEqual({
+      answer: "Two items give the opening hours, and they say the same.",
+      // The item of the other organization was not shown: it cannot be cited.
+      cited_item_ids: [hours.item_id, park.item_id],
+      proposal: {
+        type: "overlap",
+        severity: "low",
+        // Each item at the version the copy holds: the one published last.
+        items: [{ item_id: hours.item_id, version_id: republished.version_id }, named(weekdays)],
+        explanation: proposal.explanation,
+        fix: proposal.fix,
+      },
+    });
+    // One message, so one call.
+    expect(data.usage).toEqual(ONE_CALL_USAGE);
+
+    const calls = model.calls.slice(callsBefore);
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.meta).toEqual({ organizationId, purpose: AUDIT_CHAT_PURPOSE });
+    expect(call.messages[0]).toEqual({ role: "system", content: AUDIT_CHAT_SYSTEM_PROMPT });
+    // The named item first, then the items most like the message: every
+    // item of the organization here, and none of the other organization.
+    const shown = shownIn(call);
+    expect(shown[0]).toBe(park.item_id);
+    expect([...shown].sort()).toEqual(
+      [park.item_id, hours.item_id, weekdays.item_id, holidays.item_id].sort(),
+    );
+    const user = call.messages[1]!.content;
+    // Each with the text of the copy and its mark, and with no status.
+    for (const item of [park, hours, weekdays, holidays]) {
+      expect(user).toContain(itemContent(item));
+      expect(user).toContain(`<item_sensitive id="${item.item_id}">\nno\n</item_sensitive>`);
+    }
+    expect(user).not.toContain("<item_status");
+    // The earlier messages and the new one, each in its own block.
+    expect(user).toContain(
+      "<earlier_message>\nIs there anything about the parking?\n</earlier_message>",
+    );
+    expect(user).toContain(
+      "<earlier_answer>\nOne item says there is a garage next door.\n</earlier_answer>",
+    );
+    expect(user).toContain("<message>\nWhat are the opening hours of the clinic?\n</message>");
+    // Neither the text another organization holds under the id of the named
+    // item, nor its own item, however like the message it is.
+    expect(user).not.toContain("Written by another organization.");
+    expect(user).not.toContain(foreign.item_id);
+    // A conversation reads the copy and never writes it.
+    expect(await snapshot(organizationId)).toBe(before);
+  }, 60_000);
+
+  it("ai.audit_chat: a named item the copy does not hold is left out, and an item whose version the copy does not know is shown and cited but is in no proposal", async () => {
+    const organizationId = randomUUID();
+    const hours = upsertPayload();
+    await publish(organizationId, hours);
+    // A document put in the copy by hand, under the source of the FAQ: its
+    // chunks carry no version.
+    const byHand = randomUUID();
+    const text = "A page of the handbook of the clinic, about the opening hours.";
+    const documentId = await vectorStore.upsertDocument({
+      organizationId,
+      source: FAQ_SOURCE,
+      externalId: byHand,
+      title: "A page of the handbook",
+      content: text,
+      metadata: {},
+    });
+    await vectorStore.replaceChunks(documentId, [
+      {
+        documentId,
+        organizationId,
+        chunkIndex: 0,
+        content: text,
+        tokenCount: 12,
+        embedding: wordVector(text),
+        embeddingModel: "test-word-embedder",
+        metadata: {},
+      },
+    ]);
+    // The copy never saw this one.
+    const unknown = randomUUID();
+    const before = await snapshot(organizationId);
+    const callsBefore = model.calls.length;
+    model.answers = () => ({
+      answer: "The handbook and one item talk about the opening hours.",
+      cited_item_ids: [byHand, unknown, hours.item_id],
+      proposal: {
+        type: "overlap",
+        severity: "low",
+        item_ids: [hours.item_id, byHand],
+        explanation: "The page and the item give the same opening hours.",
+        fix: null,
+      },
+    });
+
+    const { result, data } = await chat(organizationId, {
+      locale: "en",
+      message: "What are the opening hours of the clinic?",
+      history: [],
+      item_ids: [unknown, byHand],
+    });
+
+    expect(result).toEqual({
+      answer: "The handbook and one item talk about the opening hours.",
+      cited_item_ids: [byHand, hours.item_id],
+      // The proposal names an item with no version: it is dropped, and the answer stays.
+      proposal: null,
+    });
+    expect(data.usage).toEqual(ONE_CALL_USAGE);
+
+    const calls = model.calls.slice(callsBefore);
+    expect(calls).toHaveLength(1);
+    // The named document, then the published item the search found.
+    expect(shownIn(calls[0]!)).toEqual([byHand, hours.item_id]);
+    expect(calls[0]!.messages[1]!.content).toContain(text);
+    expect(calls[0]!.messages[1]!.content).not.toContain(unknown);
+    expect(await snapshot(organizationId)).toBe(before);
   }, 60_000);
 });
