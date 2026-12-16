@@ -347,6 +347,156 @@ the index back. The similar items come from the vector index with the
 organization filter applied after it: on a large shared table the list can
 be shorter than what exists.
 
+## Test questions and evaluation rounds (batch queue, contract 1.5.0)
+
+Two more kinds of request measure how well the knowledge base answers. They
+are long tasks (minutes), so they travel on a third queue, the batch queue
+(`KNOWLEDGE_BATCH_QUEUE_NAME`, default `bevox.knowledge.batch`), which has a
+worker of its own: a round never holds the requests that keep the search
+copy in step. Their results come back on the results queue. One processor
+serves both queues, so a batch kind that arrives on the requests queue, or a
+short kind that arrives on the batch queue, is answered all the same. The
+shapes are in `openapi/agent-harness-v1.yaml` (section "Perguntas de teste e
+rodadas de avaliação") and in `src/knowledge/messages.ts`.
+
+| Kind                    | What it does                                                                                         | Model calls                                                    |
+| ----------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `ai.generate_questions` | Writes test questions: ways of asking what each item answers, and questions the base does not answer | One per group of items, one for the questions outside the base |
+| `ai.evaluate`           | A round: answers each test question from the knowledge base alone and judges the answer              | Up to two per question: the answer and the judge               |
+
+| Module                                    | Responsibility                                                                      |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `src/knowledge/tasks/generate.ts`         | `ai.generate_questions`                                                             |
+| `src/knowledge/tasks/evaluate.ts`         | `ai.evaluate`: the round                                                            |
+| `src/knowledge/tasks/evaluate-profile.ts` | The agent profile a round answers with, read from `agent_config`                    |
+| `src/knowledge/tasks/overlay-search.ts`   | The search of a round: the copy as it is, or with pending changes on top, in memory |
+
+**Generating questions.** The backend says how many questions it wants for
+each item (`want`) and how many outside the base, and lists the ones that
+already exist. The items go to the model in groups of up to 10 items and 15
+questions per call, one group at a time. The model writes; the code decides
+what is kept. A question is left out, and counted in `dropped`, when it
+names an item that is not of its group, is empty or too long, repeats (the
+own question of its item, one the request lists as existing or one this
+request already kept, compared trimmed, with inner spaces collapsed and in
+lower case), or passes what its item asked for. To write the questions the
+base does not answer, the model is shown what the base covers: the questions
+of the items of the request and the questions of up to 60 published items
+read from the copy. Each such question is then searched in the copy with the
+default minimum score (`RAG_MIN_SCORE`): when the search finds anything, the
+base does answer something like it, and the question is dropped.
+
+**A round answers as the agent would, from the base alone.** For each
+question:
+
+1. The search, made with `consultKnowledge` itself: a round has the minimum
+   score, the sensitive rule, the token budget and the knowledge block of an
+   execution.
+2. When excerpts were found and an answer is expected, one model call. Its
+   system message is the instructions of the agent followed by the knowledge
+   block, composed as the execution handler composes them; the user message
+   is the test question. It is the one call of the knowledge tasks whose
+   system message is not fixed text: it is the configuration under
+   evaluation.
+3. The judge: one structured call that compares the answer with the
+   reference the backend sent, and returns `passed` and one sentence.
+
+There are no tools, no memory and no conversation, and nothing is sent to
+anyone. The answer is asked at temperature 0, so that two rounds over the
+same base do not differ by chance.
+
+| The search                         | Outcome                | An answer was expected | A handoff was expected                |
+| ---------------------------------- | ---------------------- | ---------------------- | ------------------------------------- |
+| found nothing at the minimum score | `handoff`, `no_match`  | does not pass          | passes                                |
+| a hit belongs to a sensitive item  | `handoff`, `sensitive` | does not pass          | passes                                |
+| found excerpts                     | `answered`             | answered, then judged  | does not pass; no answer is generated |
+
+Only "answered, then judged" calls a model. An empty answer does not pass
+and is not judged.
+
+**The profile of a round** is read from `agent_config`, the object an
+execution dispatch carries: the profile the `default` route names; when that
+route goes to a person, the first profile that has a `knowledge` block; with
+no profiles, the organization's own prompt and the search numbers of the
+process. A round always consults the base, whatever the `mode` of the
+profile, and looks at none of its tools. The model that answers is the one
+of the profile; without it, the organization's default; without it, the
+default of the process.
+
+**A review round** (`mode: "review"`) answers what the agent would find if
+pending changes were published. The published chunks of the changed items
+are left out by the store, in its query, and the chunks of the new text are
+put in, cut and embedded as the index worker would and scored with the same
+measure (cosine similarity). All of it in memory: a round never writes the
+search copy. Each search is made twice with one query vector, as the copy is
+and with the changes. A question is evaluated when the two lists of hits
+differ, or when it refers to a changed item; every other question comes back
+with `evaluated: false`.
+
+**One failure fails the round.** A model call that failed after the retries
+of the gateway, a judge that answered out of the format twice, a search that
+could not be made: no further question is started, the calls in flight are
+waited for, and the round fails with the code of the first failure and what
+every call had spent. Nothing partial is returned.
+
+**What each entry of the result says:** the outcome, whether it passed,
+whether a model judged it, the sentence of the judge, the answer (cut to
+2 000 characters), the items the search found, whether the item the question
+refers to was among them, and the best score the search saw whatever the
+minimum.
+
+**`usage`** adds up every call of the round, answers and judges, each priced
+by the model that answered it. `usage.model` is the model that answers; the
+result also names it (`answer_model`) and the judge's (`judge_model`). A
+round in which no question needed a model has no `usage`.
+
+**Models.** The judge is `EVALS_JUDGE_MODEL`. Write model ids with their
+provider prefix (`openai/gpt-4o-mini`): the gateway reads the provider from
+the prefix, and an id without one is answered by the default model of the
+process while the result still shows the id as configured. A round does not
+go through `LLM_MODEL_ROUTING`: where a deployment routes the `reason` role
+to another model, a round answers with the model of the profile, not with
+that one.
+
+```env
+KNOWLEDGE_BATCH_QUEUE_NAME=bevox.knowledge.batch
+KNOWLEDGE_BATCH_WORKER_CONCURRENCY=1
+KNOWLEDGE_EVALUATION_PARALLELISM=4
+EVALS_JUDGE_MODEL=openai/gpt-4o-mini
+```
+
+`KNOWLEDGE_BATCH_WORKER_CONCURRENCY` is how many long tasks one process runs
+at a time; `KNOWLEDGE_EVALUATION_PARALLELISM` is how many questions of one
+round are evaluated at a time. The three queue names must differ.
+
+**A job that runs for minutes keeps its lock.** The batch worker states the
+lock options of BullMQ explicitly: the lock of a running job is renewed by a
+timer for as long as the process lives, so a long round is not taken for a
+stalled job.
+
+**Logs** carry ids, the kind, the mode, counts, tokens, the model and codes.
+They never carry a question, a reference, an answer, instructions or an
+excerpt.
+
+**Known limits.**
+
+- A round measures the base and the answer on top of it: not the whole
+  agent, with its tools, its memory and a conversation. With no profiles an
+  execution never consults the base by itself, and a round always does.
+- Every attempt of a job repeats, and pays for, the whole task: producers
+  should send these requests with one attempt.
+- A process that is shut down while a round runs is forced to exit after its
+  shutdown window. BullMQ runs the round again once, from the first
+  question, and what the cut attempt had spent is reported nowhere.
+- Every model call has the request timeout of the process
+  (`LLM_REQUEST_TIMEOUT_MS`), with no setting per task.
+- The exclusion of a review round is a filter on the vector search, like the
+  organization filter: on a large shared table a filtered search can return
+  fewer rows than `top_k`.
+- A round needs a key for the provider of the model that answers and of the
+  judge's. This is not checked when the process starts: without one, the
+  round fails with `llm_failed`.
+
 ## search-faq schema versioning
 
 `search-faq` result schema bumped to `schema_version: 2`. Consumers can

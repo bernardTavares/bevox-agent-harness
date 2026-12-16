@@ -10,6 +10,8 @@ import { KnowledgeTaskError } from "../../../../src/knowledge/tasks/errors.js";
 import { FORMAT_REMINDER } from "../../../../src/knowledge/tasks/prompts.js";
 import {
   KNOWLEDGE_TASK_PURPOSES,
+  UsageMeter,
+  modelName,
   runStructuredTask,
   type StructuredTask,
 } from "../../../../src/knowledge/tasks/runner.js";
@@ -80,11 +82,14 @@ describe("runStructuredTask: a good answer", () => {
     });
   });
 
-  it("names the three purposes", () => {
+  it("names the purposes", () => {
     expect(KNOWLEDGE_TASK_PURPOSES).toEqual({
       suggest: "knowledge:suggest",
       validate: "knowledge:validate",
       triage: "knowledge:triage",
+      generate: "knowledge:generate",
+      evaluateAnswer: "knowledge:evaluate:answer",
+      evaluateJudge: "knowledge:evaluate:judge",
     });
   });
 
@@ -321,5 +326,109 @@ describe("runStructuredTask: usage", () => {
     expect(usage.input_tokens).toBe(11);
     expect(usage.output_tokens).toBe(0);
     expect(knowledgeUsageSchema.safeParse(usage).success).toBe(true);
+  });
+});
+
+describe("runStructuredTask: a request of several calls shares one meter", () => {
+  const ONE = { input_tokens: 1200, output_tokens: 85, cost_usd_micros: 231, model: "gpt-4o-mini" };
+  const times = (calls: number) => ({
+    input_tokens: 1200 * calls,
+    output_tokens: 85 * calls,
+    cost_usd_micros: 231 * calls,
+    model: "gpt-4o-mini",
+  });
+
+  it("a meter that saw no call reports nothing", () => {
+    const meter = new UsageMeter();
+
+    expect(meter.usage()).toBeUndefined();
+    expect(meter.calls).toBe(0);
+  });
+
+  it("the usage returned is of every call the meter has seen", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), response("not json"), response('{"word":"two"}')],
+    });
+    const meter = new UsageMeter();
+
+    const first = await runStructuredTask(gateway, task(), meter);
+    expect(first.usage).toEqual(ONE);
+    expect(meter.calls).toBe(1);
+
+    // The second task answers out of the format once: two more calls.
+    const second = await runStructuredTask(gateway, task(), meter);
+    expect(second.value).toBe("TWO");
+    expect(second.usage).toEqual(times(3));
+    expect(meter.usage()).toEqual(times(3));
+    expect(meter.calls).toBe(3);
+  });
+
+  it("a call that fails carries what the earlier tasks of the request spent", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), new Error("down")],
+    });
+    const meter = new UsageMeter();
+    await runStructuredTask(gateway, task(), meter);
+
+    const error = await failure(runStructuredTask(gateway, task(), meter));
+
+    expect(error.code).toBe("llm_failed");
+    expect(error.usage).toEqual(ONE);
+    // A call that failed did not answer: it is not counted.
+    expect(meter.calls).toBe(1);
+  });
+
+  it("an answer out of the format twice carries the earlier tasks too", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), response("no"), response("still no")],
+    });
+    const meter = new UsageMeter();
+    await runStructuredTask(gateway, task(), meter);
+
+    const error = await failure(runStructuredTask(gateway, task(), meter));
+
+    expect(error.code).toBe("llm_invalid_output");
+    expect(error.usage).toEqual(times(3));
+    expect(meter.calls).toBe(3);
+  });
+
+  it("a meter that was given a model names it, whatever model answered each call", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), response('{"word":"two"}', { model: "gpt-4o" })],
+    });
+    const meter = new UsageMeter("openai/gpt-4o-mini");
+    expect(meter.usage()).toBeUndefined();
+
+    await runStructuredTask(gateway, task(), meter);
+    const second = await runStructuredTask(gateway, task(), meter);
+
+    // Each call is priced by the model that answered it: 231 and 3850.
+    expect(second.usage).toEqual({
+      input_tokens: 2400,
+      output_tokens: 170,
+      cost_usd_micros: 231 + 3850,
+      model: "openai/gpt-4o-mini",
+    });
+  });
+
+  it("the model a meter was given is kept within the limit of the contract too", async () => {
+    const gateway = new FakeLLMGateway({ responses: [response('{"word":"one"}')] });
+    const meter = new UsageMeter("m".repeat(200));
+
+    const { usage } = await runStructuredTask(gateway, task(), meter);
+
+    expect(usage.model).toBe("m".repeat(120));
+    expect(modelName("")).toBe("unknown");
+    expect(modelName("openai/gpt-4o")).toBe("openai/gpt-4o");
+  });
+
+  it("without a meter each task counts its own calls only", async () => {
+    const gateway = new FakeLLMGateway({
+      responses: [response('{"word":"one"}'), response('{"word":"two"}')],
+    });
+
+    await runStructuredTask(gateway, task());
+
+    expect((await runStructuredTask(gateway, task())).usage).toEqual(ONE);
   });
 });

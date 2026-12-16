@@ -7,7 +7,11 @@ import { getHarnessConfig } from "./config/harness-config.js";
 import { readHarnessVersion } from "./config/harness-version.js";
 import { getEvalWorker } from "./evals/registry.js";
 import { HARNESS_CONTRACT_VERSION } from "./integration/contract-version.js";
-import { getKnowledgeResultsQueue, getKnowledgeWorker } from "./knowledge/registry.js";
+import {
+  getKnowledgeBatchWorker,
+  getKnowledgeResultsQueue,
+  getKnowledgeWorker,
+} from "./knowledge/registry.js";
 import { getCondenseQueue } from "./memory/registry.js";
 import { startHeartbeat } from "./observability/heartbeat.js";
 
@@ -50,6 +54,7 @@ const main = async (): Promise<void> => {
     heartbeat,
     getEvalWorker,
     getKnowledgeWorker,
+    getKnowledgeBatchWorker,
     getKnowledgeResultsQueue,
     getCondenseQueue,
     getWorkflowCleanupJob,

@@ -5,4 +5,4 @@
  * `tests/unit/integration/contract-version.test.ts` pins it to the YAML: a
  * bump of the contract without a bump here fails that test.
  */
-export const HARNESS_CONTRACT_VERSION = "1.4.0";
+export const HARNESS_CONTRACT_VERSION = "1.5.0";

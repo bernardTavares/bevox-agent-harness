@@ -86,8 +86,14 @@ export interface FaqKnowledgeIndexerDeps {
   embedder: Embedder;
 }
 
-/** The metadata the document and every chunk of an item carry. */
-function itemMetadata(item: IndexUpsertPayload): Record<string, unknown> {
+/**
+ * The metadata the document and every chunk of an item carry. An evaluation
+ * round in review writes the same on the chunks of a pending change, which
+ * it keeps in memory only.
+ */
+export function itemMetadata(
+  item: Pick<IndexUpsertPayload, "item_id" | "version_id" | "sensitive" | "category">,
+): Record<string, unknown> {
   return {
     item_id: item.item_id,
     version_id: item.version_id,

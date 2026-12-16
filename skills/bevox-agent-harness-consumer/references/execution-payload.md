@@ -318,3 +318,71 @@ O que quem produz o pedido precisa saber:
   volta como `discard` com `personal_data`.
 - **Nada disso é instrução para o modelo:** `instructions`, perguntas, respostas
   e o texto da busca entram na chamada como dado delimitado.
+
+## Perguntas de teste e rodadas de avaliação (contrato 1.5.0)
+
+Dois pedidos longos, de minutos, que medem o quanto a base responde. O
+envelope e a fila de resultados são os mesmos; o que muda é a fila de ida.
+O contrato 1.5.0 é aditivo.
+
+Contrato: seção "Perguntas de teste e rodadas de avaliação" de
+`info.description` e os schemas `KnowledgeAiGenerateQuestionsPayload`,
+`KnowledgeAiEvaluatePayload`, `KnowledgeAiEvaluateQuestion`,
+`KnowledgeAiGenerateQuestionsResult` e `KnowledgeAiEvaluateResult` em
+`openapi/agent-harness-v1.yaml`.
+
+| `kind`                  | `payload`                                                                                                                                                                                                                                                                                                                                                          | `result` quando `done`                                                                                                                             |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai.generate_questions` | `locale`; `items` (até 100: `item_id`, `question`, `answer` de 1 a 1500, `sensitive`, `want` de 1 a 8, `existing` com até 10 perguntas que já existem); `off_base` (`want` de 0 a 30, `existing` com até 60)                                                                                                                                                       | `questions` (até 300: `text`, `item_id` ou null para a pergunta que a base não responde) e `dropped` (quantas o modelo escreveu e ficaram de fora) |
+| `ai.evaluate`           | `mode` (`full` ou `review`); `locale`; `agent_config` (o mesmo objeto do despacho de uma execução); `questions` (1 a 200: `question_id`, `text`, `expect` entre `answer` e `handoff`, `reference` de 1 a 4000 ou null, `item_id` ou null); só com `review`, `changes` (1 a 50: `item_id`, `version_id`, `question`, `answer`, `keywords`, `category`, `sensitive`) | `profile` (ou null), `answer_model`, `judge_model` (ou null) e `results`, uma entrada por pergunta, na ordem do pedido                             |
+
+Regras do pedido que o YAML diz só em palavras e o harness confere:
+
+- a soma de todo `want` de uma geração é no máximo 300, e um pedido que não
+  pede nada é recusado;
+- nenhum `question_id` repetido e nenhum `item_id` repetido em `changes`;
+- `reference` vem exatamente quando `expect` é `answer`;
+- `changes` vem sempre e só com `mode: "review"`;
+- `agent_config` passa pelas regras do despacho: um conjunto de perfis
+  inválido é `invalid_payload` na hora.
+
+O que quem produz o pedido precisa saber:
+
+- **A fila.** Os dois tipos vão para a fila longa (`bevox.knowledge.batch`,
+  `KNOWLEDGE_BATCH_QUEUE_NAME`), que tem worker próprio. Posto na fila de
+  pedidos, um deles é atendido do mesmo jeito, mas ocupa uma vaga dos pedidos
+  curtos.
+- **Uma tentativa.** Cada tentativa do job repete e paga a tarefa inteira:
+  `attempts: 1`. O `usage` publicado é o da tentativa que respondeu.
+- **Prazo é de quem produz.** Uma geração leva de segundos a poucos minutos;
+  uma rodada com 200 perguntas, alguns minutos. Um harness 1.4.0 não consome a
+  fila longa: só o prazo de quem pediu encerra o pedido.
+- **O que a geração garante:** toda pergunta devolvida é de um item do pedido
+  ou de nenhum, não repete a pergunta do próprio item nem as `existing`, e não
+  passa do `want` de cada parte. Uma pergunta "de fora" que a busca na cópia
+  acha é descartada.
+- **Como a rodada responde:** a busca do agente (corte mínimo, regra do item
+  sensível, orçamento de tokens) e, se achou trecho e se espera resposta, uma
+  chamada com o texto do perfil e os trechos, sem ferramentas e sem memória; em
+  seguida o juiz (`EVALS_JUDGE_MODEL`). O perfil é o da rota `default`; se ela
+  leva a uma pessoa, o primeiro perfil com bloco `knowledge`; sem perfis, o
+  texto da organização e os números da plataforma.
+- **Cada entrada de `results`:** `evaluated` (false só em `review`, quando nada
+  mudou para a pergunta; aí o resto é nulo), `outcome` (`answered` ou
+  `handoff`), `handoff_cause` (`no_match` ou `sensitive`), `passed`, `judged`,
+  `reason` (a frase do juiz, até 300), `answer` (até 2000), `retrieved_item_ids`
+  (até 20), `reference_retrieved` e `best_score` (a melhor pontuação que a busca
+  viu, qualquer que seja o corte).
+- **Quando não há chamada a modelo:** a busca não achou nada ou achou item
+  sensível (`handoff`), e quando se esperava `handoff` e a busca achou (não
+  passa, e a resposta nem é gerada).
+- **`review` não escreve nada:** as alterações são postas por cima do publicado
+  em memória. A cópia de busca fica como estava.
+- **Falhou, falhou inteira:** uma chamada que falha ou uma busca que não pôde
+  ser feita encerra a rodada com o código, sem resultado parcial.
+- **`usage`:** soma as respostas e os julgamentos; `usage.model` é o modelo que
+  responde. `cost_usd_micros` é `null` se um dos dois modelos não está na tabela
+  de preços.
+- **Modelos com prefixo:** `EVALS_JUDGE_MODEL` e os modelos de perfil devem levar
+  o prefixo do provedor (`openai/...`). Sem ele, quem responde é o modelo padrão
+  do processo, e o resultado mostra o id como foi configurado.

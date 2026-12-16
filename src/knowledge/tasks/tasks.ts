@@ -1,9 +1,17 @@
 /**
- * The three knowledge tasks that call a model (contract 1.4.0), as the
- * worker of the knowledge queues runs them: one function per request kind,
- * over one gateway and one search copy made for the process.
+ * The knowledge tasks that call a model, as the workers of the knowledge
+ * queues run them: one function per request kind, over one gateway and one
+ * search copy made for the process. Three are short (contract 1.4.0); the
+ * two of contract 1.5.0 are long, many calls in one request:
+ * `ai.generate_questions` and `ai.evaluate`. The evaluation round does not
+ * call the model of the tasks: the agent of the organization answers with
+ * its own model, and the judge has another, so it asks for its gateways.
  */
 import type {
+  AiEvaluatePayload,
+  AiEvaluateResult,
+  AiGenerateQuestionsPayload,
+  AiGenerateQuestionsResult,
   AiSuggestAnswerPayload,
   AiSuggestAnswerResult,
   AiTriagePayload,
@@ -12,6 +20,8 @@ import type {
   AiValidateResult,
 } from "../messages.js";
 
+import { createEvaluator, type EvaluateDeps } from "./evaluate.js";
+import { generateQuestions, type GenerateQuestionsDeps } from "./generate.js";
 import type { KnowledgeTaskDeps, KnowledgeTaskOutcome } from "./runner.js";
 import { suggestAnswer } from "./suggest.js";
 import { triageSearch } from "./triage.js";
@@ -38,12 +48,38 @@ export interface KnowledgeTasks {
     organizationId: string,
     payload: AiTriagePayload,
   ): Promise<KnowledgeTaskOutcome<AiTriageResult>>;
+  /** `ai.generate_questions`. */
+  generateQuestions(
+    organizationId: string,
+    payload: AiGenerateQuestionsPayload,
+  ): Promise<KnowledgeTaskOutcome<AiGenerateQuestionsResult>>;
+  /** `ai.evaluate`. */
+  evaluate(
+    organizationId: string,
+    payload: AiEvaluatePayload,
+  ): Promise<KnowledgeTaskOutcome<AiEvaluateResult>>;
 }
 
-export function createKnowledgeTasks(deps: KnowledgeTaskDeps): KnowledgeTasks {
+/**
+ * What the tasks are made over: the model, the search copy, the minimum
+ * score of a match in the search of the platform, and what an evaluation
+ * round needs besides.
+ */
+export type KnowledgeTasksDeps = KnowledgeTaskDeps &
+  GenerateQuestionsDeps & {
+    /** What `ai.evaluate` is made over: its own search, and the gateways it asks for. */
+    evaluation: EvaluateDeps;
+  };
+
+export function createKnowledgeTasks(deps: KnowledgeTasksDeps): KnowledgeTasks {
+  // Made once: the gateways of the rounds are kept from one round to the next.
+  const evaluate = createEvaluator(deps.evaluation);
   return {
     suggestAnswer: (organizationId, payload) => suggestAnswer(deps, organizationId, payload),
     validate: (organizationId, payload) => validateItem(deps, organizationId, payload),
     triage: (organizationId, payload) => triageSearch(deps, organizationId, payload),
+    generateQuestions: (organizationId, payload) =>
+      generateQuestions(deps, organizationId, payload),
+    evaluate,
   };
 }

@@ -3,9 +3,33 @@ import { describe, expect, it } from "vitest";
 import {
   KNOWLEDGE_AI_KINDS,
   KNOWLEDGE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_BATCH_KINDS,
+  KNOWLEDGE_BATCH_QUEUE_DEFAULT,
   KNOWLEDGE_CATEGORY_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGE_MAX_LENGTH,
   KNOWLEDGE_ERROR_MESSAGES,
+  KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_EXPECTATIONS,
+  KNOWLEDGE_EVALUATE_HANDOFF_CAUSES,
+  KNOWLEDGE_EVALUATE_MODES,
+  KNOWLEDGE_EVALUATE_OUTCOMES,
+  KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH,
+  KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS,
+  KNOWLEDGE_EVALUATE_SCORE_MAX,
+  KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH,
+  KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MAX,
+  KNOWLEDGE_GENERATE_ITEM_WANT_MIN,
+  KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX,
+  KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS,
+  KNOWLEDGE_GENERATE_WANT_TOTAL_MAX,
   KNOWLEDGE_INDEX_KINDS,
   KNOWLEDGE_INSTRUCTIONS_MAX_LENGTH,
   KNOWLEDGE_KEYWORD_MAX_LENGTH,
@@ -36,6 +60,16 @@ import {
   KNOWLEDGE_VALIDATE_FINDING_TYPES,
   KNOWLEDGE_VALIDATE_FINDINGS_MAX_ITEMS,
   KNOWLEDGE_VALIDATE_VERDICTS,
+  aiEvaluateChangeSchema,
+  aiEvaluatePayloadSchema,
+  aiEvaluateQuestionSchema,
+  aiEvaluateResultEntrySchema,
+  aiEvaluateResultSchema,
+  aiGenerateQuestionsItemSchema,
+  aiGenerateQuestionsOffBaseSchema,
+  aiGenerateQuestionsPayloadSchema,
+  aiGenerateQuestionsResultSchema,
+  aiGeneratedQuestionSchema,
   aiSuggestAnswerPayloadSchema,
   aiSuggestAnswerResultSchema,
   aiTriagePayloadSchema,
@@ -53,12 +87,17 @@ import {
   knowledgeResultSchema,
   knowledgeServiceSchema,
   knowledgeUsageSchema,
+  type AiEvaluatePayload,
+  type AiEvaluateResult,
+  type AiEvaluateResultEntry,
+  type AiGenerateQuestionsResult,
   type AiSuggestAnswerResult,
   type AiTriageResult,
   type AiValidateResult,
   type IndexDeleteResult,
   type IndexReconcileResult,
   type IndexUpsertResult,
+  type KnowledgeBatchRequest,
   type KnowledgeRequest,
   type KnowledgeResult,
   type KnowledgeUsage,
@@ -126,6 +165,8 @@ describe("knowledge queues: names and vocabularies", () => {
       "ai.suggest_answer",
       "ai.validate",
       "ai.triage",
+      "ai.generate_questions",
+      "ai.evaluate",
     ]);
     expect(KNOWLEDGE_RESULT_STATUSES).toEqual(["done", "failed"]);
     expect(KNOWLEDGE_RESULT_ERROR_CODES).toEqual([
@@ -604,10 +645,112 @@ function triagePayload(over: Record<string, unknown> = {}): Record<string, unkno
   };
 }
 
+// The two kinds of the batch queue (contract 1.5.0). Their payloads are here,
+// before the tests of the envelope, which pair every kind with every payload.
+
+const QUESTION_ID = "66666666-6666-4666-8666-666666666666";
+
+function generateItem(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    item_id: ITEM_ID,
+    question: "What are the opening hours?",
+    answer: "Monday to Friday, from 9 am to 6 pm.",
+    sensitive: false,
+    want: 3,
+    existing: ["When do you open?"],
+    ...over,
+  };
+}
+
+function offBase(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return { want: 2, existing: ["Do you sell gift cards?"], ...over };
+}
+
+function generatePayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return { locale: "pt-BR", items: [generateItem()], off_base: offBase(), ...over };
+}
+
+/** `count` items of distinct ids, each asking for `want` questions. */
+function itemsWanting(count: number, want: number): Record<string, unknown>[] {
+  return itemIds(count).map((item_id) => generateItem({ item_id, want, existing: [] }));
+}
+
+function evaluateQuestion(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    question_id: QUESTION_ID,
+    text: "When do you open?",
+    expect: "answer",
+    reference: "Monday to Friday, from 9 am to 6 pm.",
+    item_id: ITEM_ID,
+    ...over,
+  };
+}
+
+/** A question the agent is expected to hand to a person: it has no reference. */
+function handoffQuestion(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return evaluateQuestion({ expect: "handoff", reference: null, item_id: null, ...over });
+}
+
+function evaluateChange(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    item_id: ITEM_ID,
+    version_id: VERSION_ID,
+    question: "What are the opening hours?",
+    answer: "Monday to Saturday, from 9 am to 6 pm.",
+    keywords: ["hours", "opening"],
+    category: "General",
+    sensitive: false,
+    ...over,
+  };
+}
+
+function agentConfig(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    system_prompt: "You are the assistant of a made-up clinic.",
+    default_model: "openai/gpt-4o-mini",
+    ...over,
+  };
+}
+
+/** A set of agent profiles as a dispatch carries it. */
+function agentProfiles(): Record<string, unknown> {
+  return {
+    agents: {
+      attendant: {
+        system_prompt: "You answer questions about a made-up clinic.",
+        tools: ["search-faq", "request-human"],
+        knowledge: { mode: "auto", on_no_match: "handoff" },
+      },
+    },
+    routing: { default: "attendant", complaint: "human" },
+  };
+}
+
+function fullPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    mode: "full",
+    locale: "pt-BR",
+    agent_config: agentConfig(),
+    questions: [evaluateQuestion()],
+    ...over,
+  };
+}
+
+function reviewPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...fullPayload(), mode: "review", changes: [evaluateChange()], ...over };
+}
+
 describe("knowledge queues: the kinds and limits of the tasks that call a model", () => {
   it("lists the index kinds, then the kinds that call a model", () => {
     expect(KNOWLEDGE_INDEX_KINDS).toEqual(["index.upsert", "index.delete", "index.reconcile"]);
-    expect(KNOWLEDGE_AI_KINDS).toEqual(["ai.suggest_answer", "ai.validate", "ai.triage"]);
+    // The three of 1.4.0, then the two of the batch queue (1.5.0).
+    expect(KNOWLEDGE_AI_KINDS).toEqual([
+      "ai.suggest_answer",
+      "ai.validate",
+      "ai.triage",
+      "ai.generate_questions",
+      "ai.evaluate",
+    ]);
     expect(KNOWLEDGE_REQUEST_KINDS).toEqual([...KNOWLEDGE_INDEX_KINDS, ...KNOWLEDGE_AI_KINDS]);
   });
 
@@ -885,6 +1028,8 @@ describe("knowledgeRequestSchema: the new kinds keep the rules of the envelope",
     "ai.suggest_answer": suggestPayload(),
     "ai.validate": validatePayload(),
     "ai.triage": triagePayload(),
+    "ai.generate_questions": generatePayload(),
+    "ai.evaluate": reviewPayload(),
   };
   const pairs = KNOWLEDGE_REQUEST_KINDS.flatMap((kind) =>
     KNOWLEDGE_REQUEST_KINDS.filter(
@@ -897,8 +1042,9 @@ describe("knowledgeRequestSchema: the new kinds keep the rules of the envelope",
     for (const kind of KNOWLEDGE_REQUEST_KINDS) {
       expect(accepts(request(kind, payloads[kind])), kind).toBe(true);
     }
-    // 3 new kinds under the 5 other payloads, and 3 old kinds under the 3 new payloads.
-    expect(pairs).toHaveLength(24);
+    // The 5 kinds that call a model under the 7 other payloads, and the 3
+    // index kinds under the 5 payloads of those kinds.
+    expect(pairs).toHaveLength(50);
   });
 
   it.each(pairs)("refuses %s with the payload of %s", (kind, payloadOf) => {
@@ -927,6 +1073,18 @@ describe("knowledgeRequestSchema: the new kinds keep the rules of the envelope",
       request("ai.validate", validatePayload(), { request_id: "request-1" }),
     ],
     ["no organization id", without(request("ai.validate", validatePayload()), "organization_id")],
+    [
+      "an unknown key in a request of the batch queue",
+      request("ai.evaluate", fullPayload(), { priority: 1 }),
+    ],
+    [
+      "no payload in a request of the batch queue",
+      without(request("ai.generate_questions", generatePayload()), "payload"),
+    ],
+    [
+      "a request id that is not a UUID in a request of the batch queue",
+      request("ai.generate_questions", generatePayload(), { request_id: "request-1" }),
+    ],
   ])("refuses %s", (_label, value) => {
     expect(accepts(value)).toBe(false);
   });
@@ -1324,6 +1482,937 @@ describe("knowledgeUsageSchema and usage on a result", () => {
           error: { code, message: KNOWLEDGE_ERROR_MESSAGES[code] },
         };
         expect(acceptsResult(message), code).toBe(true);
+      }
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Test questions and evaluation rounds (contract 1.5.0)
+// ---------------------------------------------------------------------------
+
+describe("knowledge queues: the batch queue and the limits of its two kinds", () => {
+  it("names the batch queue", () => {
+    expect(KNOWLEDGE_BATCH_QUEUE_DEFAULT).toBe("bevox.knowledge.batch");
+  });
+
+  it("lists the kinds that travel on the batch queue: the last two that call a model", () => {
+    expect(KNOWLEDGE_BATCH_KINDS).toEqual(["ai.generate_questions", "ai.evaluate"]);
+    expect(KNOWLEDGE_AI_KINDS.slice(-KNOWLEDGE_BATCH_KINDS.length)).toEqual([
+      ...KNOWLEDGE_BATCH_KINDS,
+    ]);
+    for (const kind of KNOWLEDGE_BATCH_KINDS) {
+      expect(KNOWLEDGE_REQUEST_KINDS, kind).toContain(kind);
+    }
+  });
+
+  it("lists the vocabularies of an evaluation round", () => {
+    expect(KNOWLEDGE_EVALUATE_MODES).toEqual(["full", "review"]);
+    expect(KNOWLEDGE_EVALUATE_EXPECTATIONS).toEqual(["answer", "handoff"]);
+    expect(KNOWLEDGE_EVALUATE_OUTCOMES).toEqual(["answered", "handoff"]);
+    expect(KNOWLEDGE_EVALUATE_HANDOFF_CAUSES).toEqual(["no_match", "sensitive"]);
+  });
+
+  it("keeps the limits of the two kinds as constants", () => {
+    expect(KNOWLEDGE_GENERATE_ITEMS_MAX_ITEMS).toBe(100);
+    expect(KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH).toBe(1500);
+    expect(KNOWLEDGE_GENERATE_ITEM_WANT_MIN).toBe(1);
+    expect(KNOWLEDGE_GENERATE_ITEM_WANT_MAX).toBe(8);
+    expect(KNOWLEDGE_GENERATE_ITEM_EXISTING_MAX_ITEMS).toBe(10);
+    expect(KNOWLEDGE_GENERATE_OFF_BASE_WANT_MAX).toBe(30);
+    expect(KNOWLEDGE_GENERATE_OFF_BASE_EXISTING_MAX_ITEMS).toBe(60);
+    expect(KNOWLEDGE_GENERATE_WANT_TOTAL_MAX).toBe(300);
+    expect(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS).toBe(300);
+    expect(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS).toBe(200);
+    expect(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH).toBe(4000);
+    expect(KNOWLEDGE_EVALUATE_CHANGES_MAX_ITEMS).toBe(50);
+    expect(KNOWLEDGE_EVALUATE_PROFILE_MAX_LENGTH).toBe(40);
+    expect(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS).toBe(200);
+    expect(KNOWLEDGE_EVALUATE_REASON_MAX_LENGTH).toBe(300);
+    expect(KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH).toBe(2000);
+    expect(KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS).toBe(20);
+    expect(KNOWLEDGE_EVALUATE_SCORE_MAX).toBe(1);
+  });
+
+  it("a result has room for everything its request can ask for", () => {
+    // Every question a generation request can ask for fits its result.
+    expect(KNOWLEDGE_GENERATE_QUESTIONS_MAX_ITEMS).toBe(KNOWLEDGE_GENERATE_WANT_TOTAL_MAX);
+    // One entry for each question of a round.
+    expect(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS).toBe(KNOWLEDGE_EVALUATE_QUESTIONS_MAX_ITEMS);
+    // A reference is an answer, and a change carries one: the limit is the same.
+    expect(KNOWLEDGE_EVALUATE_REFERENCE_MAX_LENGTH).toBe(KNOWLEDGE_ANSWER_MAX_LENGTH);
+    // The answer of an item is cut for the generation: it is shorter than a whole one.
+    expect(KNOWLEDGE_GENERATE_ANSWER_MAX_LENGTH).toBeLessThan(KNOWLEDGE_ANSWER_MAX_LENGTH);
+  });
+});
+
+describe("knowledgeRequestSchema: ai.generate_questions", () => {
+  const generate = (over: Record<string, unknown> = {}): Record<string, unknown> =>
+    request("ai.generate_questions", generatePayload(over));
+  const withItem = (over: Record<string, unknown>): Record<string, unknown> =>
+    generate({ items: [generateItem(over)] });
+  const withOffBase = (over: Record<string, unknown>): Record<string, unknown> =>
+    generate({ off_base: offBase(over) });
+
+  it("accepts a valid request and returns it as sent", () => {
+    const sent = generate();
+    const parsed = knowledgeRequestSchema.parse(sent);
+    expect(parsed).toEqual(sent);
+
+    // The kind narrows the payload for the code that handles the request.
+    const typed: KnowledgeRequest = parsed;
+    if (typed.kind === "ai.generate_questions") {
+      expect(typed.payload.items[0]?.want).toBe(3);
+      expect(typed.payload.off_base.want).toBe(2);
+    } else {
+      expect.unreachable("the request was parsed as another kind");
+    }
+  });
+
+  it.each([
+    ["a locale of 2 characters", { locale: "en" }],
+    ["a locale at the limit", { locale: "l".repeat(35) }],
+    ["100 items", { items: itemsWanting(100, 1) }],
+    // Only questions the base does not answer.
+    ["no item, when questions outside the base are asked for", { items: [] }],
+    // Only questions about the items.
+    ["no question outside the base, when there are items", { off_base: offBase({ want: 0 }) }],
+  ])("accepts %s", (_label, over) => {
+    expect(accepts(generate(over))).toBe(true);
+  });
+
+  it.each([
+    ["a question at the limit", { question: "q".repeat(500) }],
+    ["an answer of 1 character", { answer: "a" }],
+    ["an answer at the limit", { answer: "a".repeat(1500) }],
+    ["a sensitive item", { sensitive: true }],
+    ["1 question wanted", { want: 1 }],
+    ["8 questions wanted", { want: 8 }],
+    ["no existing question", { existing: [] }],
+    ["10 existing questions", { existing: Array.from({ length: 10 }, (_, i) => `question ${i}`) }],
+    ["an existing question at the limit", { existing: ["q".repeat(500)] }],
+  ])("accepts an item with %s", (_label, over) => {
+    expect(accepts(withItem(over))).toBe(true);
+  });
+
+  it.each([
+    ["30 questions wanted", { want: 30 }],
+    ["no existing question", { existing: [] }],
+    ["60 existing questions", { existing: Array.from({ length: 60 }, (_, i) => `question ${i}`) }],
+    ["an existing question at the limit", { existing: ["q".repeat(500)] }],
+  ])("accepts questions outside the base with %s", (_label, over) => {
+    expect(accepts(withOffBase(over))).toBe(true);
+  });
+
+  it.each([
+    ["a locale of 1 character", { locale: "p" }],
+    ["a locale over the limit", { locale: "l".repeat(36) }],
+    ["a locale that is null", { locale: null }],
+    ["101 items", { items: itemsWanting(101, 1) }],
+    ["items that are not a list", { items: generateItem() }],
+    ["an item that is a string", { items: ["What are the opening hours?"] }],
+    ["off_base that is null", { off_base: null }],
+    ["off_base that is a number", { off_base: 2 }],
+    ["an unknown key", { instructions: "text" }],
+  ])("refuses %s", (_label, over) => {
+    expect(accepts(generate(over))).toBe(false);
+  });
+
+  it.each([
+    ["an item id that is not a UUID", { item_id: "item-1" }],
+    ["an empty question", { question: "" }],
+    ["a question over the limit", { question: "q".repeat(501) }],
+    ["an empty answer", { answer: "" }],
+    ["an answer over the limit", { answer: "a".repeat(1501) }],
+    ["an answer that is null", { answer: null }],
+    ["sensitive as a string", { sensitive: "no" }],
+    ["no question wanted", { want: 0 }],
+    ["9 questions wanted", { want: 9 }],
+    ["a want that is not an integer", { want: 2.5 }],
+    ["a want that is a string", { want: "3" }],
+    ["11 existing questions", { existing: Array.from({ length: 11 }, (_, i) => `question ${i}`) }],
+    ["an empty existing question", { existing: [""] }],
+    ["an existing question over the limit", { existing: ["q".repeat(501)] }],
+    ["existing that is null", { existing: null }],
+    ["an unknown key", { category: "General" }],
+  ])("refuses an item with %s", (_label, over) => {
+    expect(accepts(withItem(over))).toBe(false);
+  });
+
+  it.each([
+    ["a negative want", { want: -1 }],
+    ["31 questions wanted", { want: 31 }],
+    ["a want that is not an integer", { want: 1.5 }],
+    ["61 existing questions", { existing: Array.from({ length: 61 }, (_, i) => `question ${i}`) }],
+    ["an empty existing question", { existing: [""] }],
+    ["an existing question over the limit", { existing: ["q".repeat(501)] }],
+    ["an unknown key", { item_id: ITEM_ID }],
+  ])("refuses questions outside the base with %s", (_label, over) => {
+    expect(accepts(withOffBase(over))).toBe(false);
+  });
+
+  it.each(["locale", "items", "off_base"])("refuses a payload without %s", (key) => {
+    expect(accepts(request("ai.generate_questions", without(generatePayload(), key)))).toBe(false);
+  });
+
+  it.each(["item_id", "question", "answer", "sensitive", "want", "existing"])(
+    "refuses an item without %s",
+    (key) => {
+      expect(accepts(generate({ items: [without(generateItem(), key)] }))).toBe(false);
+    },
+  );
+
+  it.each(["want", "existing"])("refuses questions outside the base without %s", (key) => {
+    expect(accepts(generate({ off_base: without(offBase(), key) }))).toBe(false);
+  });
+
+  it("refuses a request that asks for nothing: no item and no question outside the base", () => {
+    expect(accepts(generate({ items: [], off_base: offBase({ want: 0 }) }))).toBe(false);
+    expect(accepts(generate({ items: [], off_base: offBase({ want: 0, existing: [] }) }))).toBe(
+      false,
+    );
+    // One question outside the base is a request.
+    expect(accepts(generate({ items: [], off_base: offBase({ want: 1 }) }))).toBe(true);
+  });
+
+  it("accepts every want adding up to 300 and refuses 301", () => {
+    // 34 items of 8 questions are 272.
+    const items = itemsWanting(34, 8);
+    expect(accepts(generate({ items, off_base: offBase({ want: 28 }) }))).toBe(true);
+    expect(accepts(generate({ items, off_base: offBase({ want: 29 }) }))).toBe(false);
+  });
+
+  it("counts the items alone, and the questions outside the base on top of them", () => {
+    // 100 items of 3 questions are 300: nothing is left for outside the base.
+    expect(accepts(generate({ items: itemsWanting(100, 3), off_base: offBase({ want: 0 }) }))).toBe(
+      true,
+    );
+    expect(accepts(generate({ items: itemsWanting(100, 3), off_base: offBase({ want: 1 }) }))).toBe(
+      false,
+    );
+    // 38 items of 8 questions are 304.
+    expect(accepts(generate({ items: itemsWanting(38, 8), off_base: offBase({ want: 0 }) }))).toBe(
+      false,
+    );
+  });
+});
+
+describe("knowledgeRequestSchema: ai.evaluate", () => {
+  const full = (over: Record<string, unknown> = {}): Record<string, unknown> =>
+    request("ai.evaluate", fullPayload(over));
+  const review = (over: Record<string, unknown> = {}): Record<string, unknown> =>
+    request("ai.evaluate", reviewPayload(over));
+  const withQuestion = (over: Record<string, unknown>): Record<string, unknown> =>
+    full({ questions: [evaluateQuestion(over)] });
+  const withChange = (over: Record<string, unknown>): Record<string, unknown> =>
+    review({ changes: [evaluateChange(over)] });
+  /** `count` questions of distinct ids. */
+  const questions = (count: number): Record<string, unknown>[] =>
+    itemIds(count).map((question_id) => evaluateQuestion({ question_id }));
+  /** `count` changes of distinct items. */
+  const changes = (count: number): Record<string, unknown>[] =>
+    itemIds(count).map((item_id) => evaluateChange({ item_id }));
+
+  it("accepts a full round and returns it as sent", () => {
+    const sent = full();
+    const parsed = knowledgeRequestSchema.parse(sent);
+    expect(parsed).toEqual(sent);
+
+    // The kind narrows the payload, and the mode says whether there are changes.
+    const typed: KnowledgeRequest = parsed;
+    if (typed.kind === "ai.evaluate" && typed.payload.mode === "full") {
+      expect(typed.payload.questions[0]?.question_id).toBe(QUESTION_ID);
+      expect(typed.payload).not.toHaveProperty("changes");
+    } else {
+      expect.unreachable("the request was parsed as another kind or mode");
+    }
+  });
+
+  it("accepts a review round and returns it as sent", () => {
+    const sent = review();
+    const parsed = knowledgeRequestSchema.parse(sent);
+    expect(parsed).toEqual(sent);
+
+    const typed: KnowledgeRequest = parsed;
+    if (typed.kind === "ai.evaluate" && typed.payload.mode === "review") {
+      expect(typed.payload.changes[0]?.version_id).toBe(VERSION_ID);
+    } else {
+      expect.unreachable("the request was parsed as another kind or mode");
+    }
+  });
+
+  it("has one shape for each mode, and only a review round carries changes", () => {
+    expect(aiEvaluatePayloadSchema.options.map((option) => Object.keys(option.shape))).toEqual([
+      ["mode", "locale", "agent_config", "questions"],
+      ["mode", "locale", "agent_config", "questions", "changes"],
+    ]);
+
+    const payload: AiEvaluatePayload = aiEvaluatePayloadSchema.parse(reviewPayload());
+    expect(payload.mode).toBe("review");
+  });
+
+  it.each([
+    ["a full round with changes", full({ changes: [evaluateChange()] })],
+    ["a full round with an empty list of changes", full({ changes: [] })],
+    [
+      "a review round with no changes key",
+      request("ai.evaluate", { ...fullPayload(), mode: "review" }),
+    ],
+    ["a review round with an empty list of changes", review({ changes: [] })],
+    ["a review round with changes that are null", review({ changes: null })],
+    ["a mode outside the list", full({ mode: "partial" })],
+    ["no mode", request("ai.evaluate", without(fullPayload(), "mode"))],
+    ["a mode that is null", full({ mode: null })],
+  ])("refuses %s", (_label, value) => {
+    expect(accepts(value)).toBe(false);
+  });
+
+  it.each([
+    ["a locale of 2 characters", { locale: "fr" }],
+    ["a locale at the limit", { locale: "l".repeat(35) }],
+    ["200 questions", { questions: questions(200) }],
+    ["a question that expects a handoff", { questions: [handoffQuestion()] }],
+    [
+      "questions of both expectations",
+      {
+        questions: [
+          evaluateQuestion(),
+          handoffQuestion({ question_id: "77777777-7777-4777-8777-777777777777" }),
+        ],
+      },
+    ],
+    // Two questions may be about the same item: only the question id is one of a kind.
+    ["two questions about the same item", { questions: questions(2) }],
+  ])("accepts a round with %s", (_label, over) => {
+    expect(accepts(full(over))).toBe(true);
+    expect(accepts(review(over))).toBe(true);
+  });
+
+  it.each([
+    ["a locale of 1 character", { locale: "p" }],
+    ["a locale over the limit", { locale: "l".repeat(36) }],
+    ["no question", { questions: [] }],
+    ["201 questions", { questions: questions(201) }],
+    ["questions that are not a list", { questions: evaluateQuestion() }],
+    ["a question that is a string", { questions: ["When do you open?"] }],
+    ["an unknown key", { organization_name: "text" }],
+  ])("refuses a round with %s", (_label, over) => {
+    expect(accepts(full(over))).toBe(false);
+    expect(accepts(review(over))).toBe(false);
+  });
+
+  it.each(["locale", "agent_config", "questions"])("refuses a round without %s", (key) => {
+    expect(accepts(request("ai.evaluate", without(fullPayload(), key)))).toBe(false);
+    expect(accepts(request("ai.evaluate", without(reviewPayload(), key)))).toBe(false);
+  });
+
+  it.each([
+    ["a text of 1 character", { text: "t" }],
+    ["a text at the limit", { text: "t".repeat(500) }],
+    ["a reference of 1 character", { reference: "r" }],
+    ["a reference at the limit", { reference: "r".repeat(4000) }],
+    // A question that is not about one item of the base.
+    ["an answer expected and no item", { item_id: null }],
+    // A question about an item that must end with a person: a sensitive one.
+    ["a handoff expected and an item", { expect: "handoff", reference: null }],
+  ])("accepts a question with %s", (_label, over) => {
+    expect(accepts(withQuestion(over))).toBe(true);
+  });
+
+  it.each([
+    ["a question id that is not a UUID", { question_id: "question-1" }],
+    ["a question id that is a number", { question_id: 7 }],
+    ["an empty text", { text: "" }],
+    ["a text over the limit", { text: "t".repeat(501) }],
+    ["an expectation outside the list", { expect: "refuse" }],
+    ["an expectation that is null", { expect: null }],
+    ["an empty reference", { reference: "" }],
+    ["a reference over the limit", { reference: "r".repeat(4001) }],
+    ["a reference that is a list", { reference: ["Monday to Friday."] }],
+    ["an item id that is not a UUID", { item_id: "item-1" }],
+    ["an unknown key", { category: "General" }],
+  ])("refuses a question with %s", (_label, over) => {
+    expect(accepts(withQuestion(over))).toBe(false);
+  });
+
+  it.each(["question_id", "text", "expect", "reference", "item_id"])(
+    "refuses a question without %s",
+    (key) => {
+      expect(accepts(full({ questions: [without(evaluateQuestion(), key)] }))).toBe(false);
+    },
+  );
+
+  it("a reference goes with an expected answer, and only with it", () => {
+    // An answer is expected, and there is nothing to judge it against.
+    expect(accepts(withQuestion({ expect: "answer", reference: null }))).toBe(false);
+    // A handoff is expected, and yet there is a reference.
+    expect(accepts(withQuestion({ expect: "handoff" }))).toBe(false);
+    expect(
+      aiEvaluateQuestionSchema.safeParse(evaluateQuestion({ expect: "handoff" })).success,
+    ).toBe(false);
+    expect(aiEvaluateQuestionSchema.safeParse(handoffQuestion()).success).toBe(true);
+  });
+
+  it("refuses the same question id twice", () => {
+    const twice = [evaluateQuestion(), evaluateQuestion({ text: "At what time do you close?" })];
+    expect(accepts(full({ questions: twice }))).toBe(false);
+    expect(accepts(review({ questions: twice }))).toBe(false);
+    // Among many, too.
+    expect(accepts(full({ questions: [...questions(50), questions(50)[49]] }))).toBe(false);
+  });
+
+  it("two question ids that differ only in the case of their letters are the same id", () => {
+    const lower = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const upper = lower.toUpperCase();
+    expect(accepts(full({ questions: [evaluateQuestion({ question_id: lower })] }))).toBe(true);
+    expect(accepts(full({ questions: [evaluateQuestion({ question_id: upper })] }))).toBe(true);
+    expect(
+      accepts(
+        full({
+          questions: [
+            evaluateQuestion({ question_id: lower }),
+            evaluateQuestion({ question_id: upper }),
+          ],
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["a question at the limit", { question: "q".repeat(500) }],
+    ["an answer of 1 character", { answer: "a" }],
+    ["an answer at the limit", { answer: "a".repeat(4000) }],
+    ["no keywords", { keywords: [] }],
+    ["20 keywords", { keywords: Array.from({ length: 20 }, (_, i) => `keyword-${i}`) }],
+    ["a keyword at the limit", { keywords: ["k".repeat(60)] }],
+    ["no category", { category: null }],
+    ["a category at the limit", { category: "c".repeat(80) }],
+    ["a sensitive item", { sensitive: true }],
+  ])("accepts a change with %s", (_label, over) => {
+    expect(accepts(withChange(over))).toBe(true);
+  });
+
+  it("accepts 50 changes and refuses 51", () => {
+    expect(accepts(review({ changes: changes(50) }))).toBe(true);
+    expect(accepts(review({ changes: changes(51) }))).toBe(false);
+  });
+
+  it.each([
+    ["an item id that is not a UUID", { item_id: "item-1" }],
+    ["a version id that is not a UUID", { version_id: "v2" }],
+    ["an empty question", { question: "" }],
+    ["a question over the limit", { question: "q".repeat(501) }],
+    ["an empty answer", { answer: "" }],
+    ["an answer over the limit", { answer: "a".repeat(4001) }],
+    // A change is content that could be published: it has an answer.
+    ["an answer that is null", { answer: null }],
+    ["21 keywords", { keywords: Array.from({ length: 21 }, (_, i) => `keyword-${i}`) }],
+    ["an empty keyword", { keywords: [""] }],
+    ["a keyword over the limit", { keywords: ["k".repeat(61)] }],
+    ["an empty category", { category: "" }],
+    ["a category over the limit", { category: "c".repeat(81) }],
+    ["sensitive as a string", { sensitive: "no" }],
+    // A round does not touch the search copy: a change carries no revision.
+    ["a revision", { revision: 3 }],
+    ["an unknown key", { locale: "pt-BR" }],
+  ])("refuses a change with %s", (_label, over) => {
+    expect(accepts(withChange(over))).toBe(false);
+  });
+
+  it.each(["item_id", "version_id", "question", "answer", "keywords", "category", "sensitive"])(
+    "refuses a change without %s",
+    (key) => {
+      expect(accepts(review({ changes: [without(evaluateChange(), key)] }))).toBe(false);
+    },
+  );
+
+  it("refuses two changes of the same item", () => {
+    const twice = [
+      evaluateChange(),
+      evaluateChange({ version_id: "88888888-8888-4888-8888-888888888888" }),
+    ];
+    expect(accepts(review({ changes: twice }))).toBe(false);
+    // The same version of two items is not for this schema to refuse.
+    expect(
+      accepts(
+        review({
+          changes: [
+            evaluateChange(),
+            evaluateChange({ item_id: "99999999-9999-4999-8999-999999999999" }),
+          ],
+        }),
+      ),
+    ).toBe(true);
+  });
+
+  describe("agent_config is the one of a dispatch", () => {
+    const withConfig = (agent_config: unknown): Record<string, unknown> => full({ agent_config });
+
+    it.each([
+      ["a prompt and a model", agentConfig()],
+      ["a prompt and no model", { system_prompt: "You are the assistant." }],
+      ["a model with no provider", agentConfig({ default_model: "gpt-4o-mini" })],
+      // An open object, as in a dispatch: nothing in it is required.
+      ["nothing at all", {}],
+      ["a key the contract does not list", agentConfig({ max_context_tokens: 4000 })],
+      ["a set of agent profiles", agentConfig(agentProfiles())],
+    ])("accepts %s", (_label, agent_config) => {
+      const sent = withConfig(agent_config);
+      // Kept as sent: the profiles are read when the round runs.
+      expect(knowledgeRequestSchema.parse(sent)).toEqual(sent);
+      expect(accepts(review({ agent_config }))).toBe(true);
+    });
+
+    it.each([
+      ["a config that is null", null],
+      ["a config that is a string", "You are the assistant."],
+      ["a config that is a list", [agentConfig()]],
+      ["a model of a provider outside the list", agentConfig({ default_model: "acme/model-1" })],
+      ["a model with a character outside the policy", agentConfig({ default_model: "gpt 4o" })],
+      ["a model that is not a string", agentConfig({ default_model: 4 })],
+      ["a model over the limit", agentConfig({ default_model: "m".repeat(65) })],
+      ["agents without routing", agentConfig({ agents: agentProfiles()["agents"] })],
+      ["routing without agents", agentConfig({ routing: { default: "human" } })],
+      [
+        "a routing table that points to a profile that was not sent",
+        agentConfig({ ...agentProfiles(), routing: { default: "seller" } }),
+      ],
+      [
+        "a profile with an unknown key",
+        agentConfig({
+          agents: { attendant: { system_prompt: "You answer.", tools: [], temperature: 1 } },
+          routing: { default: "attendant" },
+        }),
+      ],
+      [
+        "a profile named human",
+        agentConfig({
+          agents: { human: { system_prompt: "You answer.", tools: [] } },
+          routing: { default: "human" },
+        }),
+      ],
+    ])("refuses %s", (_label, agent_config) => {
+      expect(accepts(withConfig(agent_config))).toBe(false);
+      expect(accepts(review({ agent_config }))).toBe(false);
+    });
+  });
+});
+
+describe("the payload schemas of the batch queue on their own", () => {
+  it("each one accepts its payload and refuses an unknown key", () => {
+    expect(aiGenerateQuestionsPayloadSchema.safeParse(generatePayload()).success).toBe(true);
+    expect(aiGenerateQuestionsPayloadSchema.safeParse(generatePayload({ extra: 1 })).success).toBe(
+      false,
+    );
+    expect(aiGenerateQuestionsItemSchema.safeParse(generateItem()).success).toBe(true);
+    expect(aiGenerateQuestionsItemSchema.safeParse(generateItem({ extra: 1 })).success).toBe(false);
+    expect(aiGenerateQuestionsOffBaseSchema.safeParse(offBase()).success).toBe(true);
+    expect(aiGenerateQuestionsOffBaseSchema.safeParse(offBase({ extra: 1 })).success).toBe(false);
+
+    expect(aiEvaluatePayloadSchema.safeParse(fullPayload()).success).toBe(true);
+    expect(aiEvaluatePayloadSchema.safeParse(fullPayload({ extra: 1 })).success).toBe(false);
+    expect(aiEvaluatePayloadSchema.safeParse(reviewPayload()).success).toBe(true);
+    expect(aiEvaluatePayloadSchema.safeParse(reviewPayload({ extra: 1 })).success).toBe(false);
+    expect(aiEvaluateQuestionSchema.safeParse(evaluateQuestion()).success).toBe(true);
+    expect(aiEvaluateQuestionSchema.safeParse(evaluateQuestion({ extra: 1 })).success).toBe(false);
+    expect(aiEvaluateChangeSchema.safeParse(evaluateChange()).success).toBe(true);
+    expect(aiEvaluateChangeSchema.safeParse(evaluateChange({ extra: 1 })).success).toBe(false);
+  });
+
+  it("each one lists its keys in the order of the contract", () => {
+    expect(Object.keys(aiGenerateQuestionsPayloadSchema.shape)).toEqual([
+      "locale",
+      "items",
+      "off_base",
+    ]);
+    expect(Object.keys(aiGenerateQuestionsItemSchema.shape)).toEqual([
+      "item_id",
+      "question",
+      "answer",
+      "sensitive",
+      "want",
+      "existing",
+    ]);
+    expect(Object.keys(aiGenerateQuestionsOffBaseSchema.shape)).toEqual(["want", "existing"]);
+    expect(Object.keys(aiEvaluateQuestionSchema.shape)).toEqual([
+      "question_id",
+      "text",
+      "expect",
+      "reference",
+      "item_id",
+    ]);
+    expect(Object.keys(aiEvaluateChangeSchema.shape)).toEqual([
+      "item_id",
+      "version_id",
+      "question",
+      "answer",
+      "keywords",
+      "category",
+      "sensitive",
+    ]);
+  });
+
+  it("a change is the content of an upsert without its revision", () => {
+    expect(Object.keys(aiEvaluateChangeSchema.shape)).toEqual(
+      Object.keys(indexUpsertPayloadSchema.shape).filter((key) => key !== "revision"),
+    );
+    const upsert = upsertPayload();
+    expect(aiEvaluateChangeSchema.safeParse(without(upsert, "revision")).success).toBe(true);
+    expect(aiEvaluateChangeSchema.safeParse(upsert).success).toBe(false);
+  });
+
+  it("a request of the batch queue is one of its two kinds", () => {
+    const parsed = knowledgeRequestSchema.parse(request("ai.evaluate", fullPayload()));
+    const batch = (KNOWLEDGE_BATCH_KINDS as readonly string[]).includes(parsed.kind);
+    expect(batch).toBe(true);
+    // The type of such a request, for the code that will run the two tasks.
+    const typed = parsed as KnowledgeBatchRequest;
+    expect(typed.kind === "ai.evaluate" ? typed.payload.mode : undefined).toBe("full");
+  });
+});
+
+describe("the result of ai.generate_questions", () => {
+  const result: AiGenerateQuestionsResult = {
+    questions: [
+      { text: "When do you open?", item_id: ITEM_ID },
+      { text: "Do you sell gift cards?", item_id: null },
+    ],
+    dropped: 1,
+  };
+  const accepted = (value: unknown): boolean =>
+    aiGenerateQuestionsResultSchema.safeParse(value).success;
+
+  it("questions and dropped", () => {
+    expect(aiGenerateQuestionsResultSchema.parse(result)).toEqual(result);
+    expect(Object.keys(aiGenerateQuestionsResultSchema.shape)).toEqual(["questions", "dropped"]);
+    expect(Object.keys(aiGeneratedQuestionSchema.shape)).toEqual(["text", "item_id"]);
+  });
+
+  it.each([
+    // Everything the model wrote was left out.
+    ["no question", { questions: [], dropped: 4 }],
+    ["nothing dropped", { dropped: 0 }],
+    ["a text of 1 character", { questions: [{ text: "t", item_id: ITEM_ID }] }],
+    ["a text at the limit", { questions: [{ text: "t".repeat(500), item_id: null }] }],
+    [
+      "300 questions",
+      { questions: itemIds(300).map((item_id) => ({ text: "When do you open?", item_id })) },
+    ],
+  ])("accepts %s", (_label, over) => {
+    expect(accepted({ ...result, ...over })).toBe(true);
+  });
+
+  it.each([
+    [
+      "301 questions",
+      { questions: itemIds(301).map((item_id) => ({ text: "When do you open?", item_id })) },
+    ],
+    ["questions that are not a list", { questions: "When do you open?" }],
+    ["an empty text", { questions: [{ text: "", item_id: ITEM_ID }] }],
+    ["a text over the limit", { questions: [{ text: "t".repeat(501), item_id: ITEM_ID }] }],
+    ["an item id that is not a UUID", { questions: [{ text: "When do you open?", item_id: "x" }] }],
+    ["a question without item id", { questions: [{ text: "When do you open?" }] }],
+    ["a question without text", { questions: [{ item_id: ITEM_ID }] }],
+    [
+      "an unknown key in a question",
+      { questions: [{ text: "When do you open?", item_id: null, score: 1 }] },
+    ],
+    ["a negative dropped", { dropped: -1 }],
+    ["a dropped that is not an integer", { dropped: 1.5 }],
+    ["a dropped that is null", { dropped: null }],
+    ["an unknown key", { locale: "pt-BR" }],
+  ])("refuses %s", (_label, over) => {
+    expect(accepted({ ...result, ...over })).toBe(false);
+  });
+
+  it.each(["questions", "dropped"])("refuses a result without %s", (key) => {
+    expect(accepted(without(result, key))).toBe(false);
+  });
+});
+
+describe("the result of ai.evaluate", () => {
+  // An answer a model judged against the reference.
+  const answered: AiEvaluateResultEntry = {
+    question_id: QUESTION_ID,
+    evaluated: true,
+    outcome: "answered",
+    handoff_cause: null,
+    passed: true,
+    judged: true,
+    reason: "The answer gives the same hours as the reference.",
+    answer: "We open from Monday to Friday, from 9 am to 6 pm.",
+    retrieved_item_ids: [ITEM_ID],
+    reference_retrieved: true,
+    best_score: 0.82,
+  };
+  // The search found nothing: the conversation would go to a person.
+  const handoff: AiEvaluateResultEntry = {
+    question_id: QUESTION_ID,
+    evaluated: true,
+    outcome: "handoff",
+    handoff_cause: "no_match",
+    passed: false,
+    judged: false,
+    reason: null,
+    answer: null,
+    retrieved_item_ids: [],
+    reference_retrieved: false,
+    best_score: null,
+  };
+  // A review round in which nothing changed for the question.
+  const skipped: AiEvaluateResultEntry = {
+    question_id: QUESTION_ID,
+    evaluated: false,
+    outcome: null,
+    handoff_cause: null,
+    passed: null,
+    judged: false,
+    reason: null,
+    answer: null,
+    retrieved_item_ids: [ITEM_ID],
+    reference_retrieved: null,
+    best_score: 0.4,
+  };
+  const result: AiEvaluateResult = {
+    profile: "attendant",
+    answer_model: "openai/gpt-4o-mini",
+    judge_model: "openai/gpt-4o",
+    results: [answered],
+  };
+  const entryAccepted = (value: unknown): boolean =>
+    aiEvaluateResultEntrySchema.safeParse(value).success;
+  const accepted = (value: unknown): boolean => aiEvaluateResultSchema.safeParse(value).success;
+
+  it("profile, answer_model, judge_model and results", () => {
+    expect(aiEvaluateResultSchema.parse(result)).toEqual(result);
+    expect(Object.keys(aiEvaluateResultSchema.shape)).toEqual([
+      "profile",
+      "answer_model",
+      "judge_model",
+      "results",
+    ]);
+    expect(Object.keys(aiEvaluateResultEntrySchema.shape)).toEqual([
+      "question_id",
+      "evaluated",
+      "outcome",
+      "handoff_cause",
+      "passed",
+      "judged",
+      "reason",
+      "answer",
+      "retrieved_item_ids",
+      "reference_retrieved",
+      "best_score",
+    ]);
+  });
+
+  it.each([
+    ["the defaults of the platform instead of a profile", { profile: null }],
+    ["a profile name of 1 character", { profile: "a" }],
+    ["a profile name at the limit", { profile: "p".repeat(40) }],
+    ["an answer model at the limit", { answer_model: "m".repeat(120) }],
+    // No answer was judged by a model.
+    ["no judge model", { judge_model: null, results: [handoff] }],
+    ["a judge model at the limit", { judge_model: "m".repeat(120) }],
+    ["the three kinds of entry", { results: [answered, handoff, skipped] }],
+    ["200 entries", { results: itemIds(200).map((question_id) => ({ ...answered, question_id })) }],
+  ])("accepts %s", (_label, over) => {
+    expect(accepted({ ...result, ...over })).toBe(true);
+  });
+
+  it.each([
+    ["an empty profile name", { profile: "" }],
+    ["a profile name over the limit", { profile: "p".repeat(41) }],
+    ["an empty answer model", { answer_model: "" }],
+    ["an answer model over the limit", { answer_model: "m".repeat(121) }],
+    ["an answer model that is null", { answer_model: null }],
+    ["an empty judge model", { judge_model: "" }],
+    ["a judge model over the limit", { judge_model: "m".repeat(121) }],
+    ["no entry", { results: [] }],
+    ["201 entries", { results: itemIds(201).map((question_id) => ({ ...answered, question_id })) }],
+    ["results that are not a list", { results: answered }],
+    ["an entry that breaks a rule", { results: [{ ...answered, reason: null }] }],
+    ["an unknown key", { mode: "full" }],
+  ])("refuses %s", (_label, over) => {
+    expect(accepted({ ...result, ...over })).toBe(false);
+  });
+
+  it.each(["profile", "answer_model", "judge_model", "results"])(
+    "refuses a result without %s",
+    (key) => {
+      expect(accepted(without(result, key))).toBe(false);
+    },
+  );
+
+  it("an entry: one for an answer, one for a handoff, one for a question left as it was", () => {
+    expect(aiEvaluateResultEntrySchema.parse(answered)).toEqual(answered);
+    expect(aiEvaluateResultEntrySchema.parse(handoff)).toEqual(handoff);
+    expect(aiEvaluateResultEntrySchema.parse(skipped)).toEqual(skipped);
+  });
+
+  it.each([
+    ["a reason of 1 character", { ...answered, reason: "r" }],
+    ["a reason at the limit", { ...answered, reason: "r".repeat(300) }],
+    ["an answer of 1 character", { ...answered, answer: "a" }],
+    ["an answer at the limit", { ...answered, answer: "a".repeat(2000) }],
+    ["no item retrieved", { ...answered, retrieved_item_ids: [], reference_retrieved: false }],
+    ["20 items retrieved", { ...answered, retrieved_item_ids: itemIds(20) }],
+    // The question is not about one item: there is no reference item to look for.
+    ["nothing to say about the reference item", { ...answered, reference_retrieved: null }],
+    ["a best score of 0", { ...answered, best_score: 0 }],
+    ["a best score of 1", { ...answered, best_score: 1 }],
+    ["no best score", { ...answered, best_score: null }],
+    ["an answer that did not pass", { ...answered, passed: false }],
+    // A handoff was expected and the agent answered: no model is needed to say it failed.
+    ["an answer no model judged", { ...answered, passed: false, judged: false, reason: null }],
+    ["a handoff for a sensitive item", { ...handoff, handoff_cause: "sensitive", passed: true }],
+    [
+      "a handoff that still says what the search found",
+      { ...handoff, retrieved_item_ids: [ITEM_ID], reference_retrieved: true, best_score: 0.31 },
+    ],
+    [
+      "a question left as it was, with nothing from the search",
+      { ...skipped, retrieved_item_ids: [], best_score: null },
+    ],
+  ])("accepts an entry: %s", (_label, entry) => {
+    expect(entryAccepted(entry)).toBe(true);
+  });
+
+  it.each([
+    ["a question id that is not a UUID", { ...answered, question_id: "question-1" }],
+    ["evaluated as a string", { ...answered, evaluated: "yes" }],
+    ["an outcome outside the list", { ...answered, outcome: "refused" }],
+    ["a handoff cause outside the list", { ...handoff, handoff_cause: "unavailable" }],
+    ["passed as a string", { ...answered, passed: "yes" }],
+    ["judged that is null", { ...answered, judged: null }],
+    ["an empty reason", { ...answered, reason: "" }],
+    ["a reason over the limit", { ...answered, reason: "r".repeat(301) }],
+    ["an empty answer", { ...answered, answer: "" }],
+    ["an answer over the limit", { ...answered, answer: "a".repeat(2001) }],
+    ["21 items retrieved", { ...answered, retrieved_item_ids: itemIds(21) }],
+    ["a retrieved item that is not a UUID", { ...answered, retrieved_item_ids: ["item-1"] }],
+    ["retrieved items that are null", { ...answered, retrieved_item_ids: null }],
+    ["reference_retrieved as a string", { ...answered, reference_retrieved: "yes" }],
+    ["a negative best score", { ...answered, best_score: -0.01 }],
+    ["a best score over 1", { ...answered, best_score: 1.01 }],
+    ["a best score that is a string", { ...answered, best_score: "0.82" }],
+    ["an unknown key", { ...answered, text: "When do you open?" }],
+  ])("refuses an entry: %s", (_label, entry) => {
+    expect(entryAccepted(entry)).toBe(false);
+  });
+
+  it.each(Object.keys(answered))("refuses an entry without %s", (key) => {
+    expect(entryAccepted(without(answered, key))).toBe(false);
+    expect(entryAccepted(without(skipped, key))).toBe(false);
+  });
+
+  describe("the rules of an entry", () => {
+    it.each([
+      ["an outcome", { outcome: "answered" }],
+      ["a handoff cause", { handoff_cause: "no_match" }],
+      ["a handoff with its cause", { outcome: "handoff", handoff_cause: "no_match" }],
+      ["passed", { passed: true }],
+      ["passed as false", { passed: false }],
+      ["a reason", { reason: "Nothing changed." }],
+      ["an answer", { answer: "We open from Monday to Friday." }],
+      ["something about the reference item", { reference_retrieved: true }],
+      ["something about the reference item, as false", { reference_retrieved: false }],
+      ["judged", { judged: true }],
+    ])("a question that was not evaluated carries no %s", (_label, over) => {
+      expect(entryAccepted({ ...skipped, ...over })).toBe(false);
+    });
+
+    it("a question that was not evaluated may still say what the search found", () => {
+      expect(entryAccepted({ ...skipped, retrieved_item_ids: itemIds(3), best_score: 0.9 })).toBe(
+        true,
+      );
+    });
+
+    it("an evaluated question has an outcome and passed or did not", () => {
+      expect(entryAccepted({ ...answered, outcome: null })).toBe(false);
+      expect(entryAccepted({ ...handoff, outcome: null, handoff_cause: null })).toBe(false);
+      expect(entryAccepted({ ...answered, passed: null })).toBe(false);
+      expect(entryAccepted({ ...handoff, passed: null })).toBe(false);
+    });
+
+    it("the cause of a handoff is there exactly when the outcome is a handoff", () => {
+      // A handoff with no cause.
+      expect(entryAccepted({ ...handoff, handoff_cause: null })).toBe(false);
+      // An answer with the cause of a handoff.
+      expect(entryAccepted({ ...answered, handoff_cause: "no_match" })).toBe(false);
+      expect(entryAccepted({ ...answered, handoff_cause: "sensitive" })).toBe(false);
+      for (const handoff_cause of KNOWLEDGE_EVALUATE_HANDOFF_CAUSES) {
+        expect(entryAccepted({ ...handoff, handoff_cause }), handoff_cause).toBe(true);
+      }
+    });
+
+    it("only an answer is judged, and a judged answer carries the reason and the answer", () => {
+      // A handoff a model judged: there is no answer to judge.
+      expect(
+        entryAccepted({
+          ...handoff,
+          judged: true,
+          reason: "There was nothing to judge.",
+          answer: "We open from Monday to Friday.",
+        }),
+      ).toBe(false);
+      // Judged, and the judge said nothing.
+      expect(entryAccepted({ ...answered, reason: null })).toBe(false);
+      // Judged, and the answer is not there.
+      expect(entryAccepted({ ...answered, answer: null })).toBe(false);
+    });
+
+    it("the reason is of the judge: with no judge there is none", () => {
+      expect(entryAccepted({ ...answered, judged: false })).toBe(false);
+      expect(entryAccepted({ ...handoff, reason: "The search found nothing." })).toBe(false);
+      expect(entryAccepted({ ...answered, judged: false, reason: null })).toBe(true);
+    });
+  });
+
+  it("each result of the batch queue fits the result of a done message", () => {
+    const generated: AiGenerateQuestionsResult = { questions: [], dropped: 0 };
+    for (const [kind, summary] of [
+      ["ai.generate_questions", generated],
+      ["ai.evaluate", result],
+      ["ai.evaluate", { ...result, profile: null, results: [answered, handoff, skipped] }],
+    ] as const) {
+      const message = {
+        request_id: REQUEST_ID,
+        organization_id: ORGANIZATION_ID,
+        kind,
+        status: "done",
+        result: summary,
+      };
+      expect(knowledgeResultSchema.safeParse(message).success, kind).toBe(true);
+    }
+  });
+
+  it.each([...KNOWLEDGE_BATCH_KINDS])(
+    "a result of %s carries usage on both statuses, and every error code there is",
+    (kind) => {
+      const usage: KnowledgeUsage = {
+        input_tokens: 48_000,
+        output_tokens: 6_200,
+        cost_usd_micros: 10_920,
+        model: "openai/gpt-4o-mini",
+      };
+      const envelope = { request_id: REQUEST_ID, organization_id: ORGANIZATION_ID, kind };
+      const done = {
+        ...envelope,
+        status: "done",
+        result: kind === "ai.evaluate" ? result : { questions: [], dropped: 0 },
+        usage,
+      };
+      expect(knowledgeResultSchema.parse(done)).toEqual(done);
+      // No new error code came with the two kinds: they fail with the ones there were.
+      for (const code of KNOWLEDGE_RESULT_ERROR_CODES) {
+        const failed = {
+          ...envelope,
+          status: "failed",
+          error: { code, message: KNOWLEDGE_ERROR_MESSAGES[code] },
+          usage,
+        };
+        expect(knowledgeResultSchema.safeParse(failed).success, code).toBe(true);
       }
     },
   );

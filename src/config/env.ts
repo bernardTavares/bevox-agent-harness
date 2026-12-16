@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { isValidModelString } from "../integration/llm/model-id.js";
 import {
+  KNOWLEDGE_BATCH_QUEUE_DEFAULT,
   KNOWLEDGE_REQUESTS_QUEUE_DEFAULT,
   KNOWLEDGE_RESULTS_QUEUE_DEFAULT,
 } from "../knowledge/messages.js";
@@ -180,6 +181,12 @@ const envSchema = z
     KNOWLEDGE_REQUESTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_REQUESTS_QUEUE_DEFAULT),
     KNOWLEDGE_RESULTS_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_RESULTS_QUEUE_DEFAULT),
     KNOWLEDGE_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(2),
+    // The batch queue (contract 1.5.0): the long requests (ai.generate_questions,
+    // ai.evaluate) travel on a third queue, with a worker and a concurrency
+    // of their own, so a long one never holds the short requests. The three
+    // queue names must differ: checked below.
+    KNOWLEDGE_BATCH_QUEUE_NAME: z.string().min(1).default(KNOWLEDGE_BATCH_QUEUE_DEFAULT),
+    KNOWLEDGE_BATCH_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
     // Model of the knowledge tasks that call a model (contract 1.4.0:
     // ai.suggest_answer, ai.validate, ai.triage), with its provider prefix
     // (openai/, gemini/ or anthropic/, in lower case). Absent or empty = the
@@ -196,6 +203,11 @@ const envSchema = z
           (isValidModelString(model) && /^(?:openai|gemini|anthropic)\/./.test(model)),
         "KNOWLEDGE_TASK_MODEL is a model id after a provider prefix (openai/, gemini/ or anthropic/)",
       ),
+    // Questions one evaluation round (contract 1.5.0, ai.evaluate) evaluates
+    // at the same time: each is a search and up to two model calls. From 1 to
+    // 16. With KNOWLEDGE_BATCH_WORKER_CONCURRENCY rounds running at once, the
+    // model calls in flight are at most the product of the two.
+    KNOWLEDGE_EVALUATION_PARALLELISM: z.coerce.number().int().min(1).max(16).default(4),
     // Sprint D.3 — Semantic + Observational Memory
     // All flags default OFF: D.3 adds capability without changing behaviour
     // unless explicitly enabled.
@@ -241,7 +253,20 @@ const envSchema = z
   })
   .refine((env) => !env.MCP_CLIENT_ENABLED || !!env.MCP_SERVERS_CONFIG_PATH, {
     message: "MCP_SERVERS_CONFIG_PATH required when MCP_CLIENT_ENABLED=true",
-  });
+  })
+  .refine(
+    (env) =>
+      new Set([
+        env.KNOWLEDGE_REQUESTS_QUEUE_NAME,
+        env.KNOWLEDGE_BATCH_QUEUE_NAME,
+        env.KNOWLEDGE_RESULTS_QUEUE_NAME,
+      ]).size === 3,
+    {
+      message:
+        "KNOWLEDGE_REQUESTS_QUEUE_NAME, KNOWLEDGE_BATCH_QUEUE_NAME and " +
+        "KNOWLEDGE_RESULTS_QUEUE_NAME must be three different queue names",
+    },
+  );
 
 export type HarnessEnv = z.infer<typeof envSchema>;
 

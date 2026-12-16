@@ -104,3 +104,60 @@ describe("PgVectorStore.similaritySearch — tenant guard (ADR-019)", () => {
     expect(out[0]?.chunkId).toBe(1);
   });
 });
+
+describe("PgVectorStore.similaritySearch: documents left out of the search", () => {
+  // Made-up ids: the right shape for a UUID and nothing else.
+  const ITEM_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const ITEM_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+  async function search(exclude?: { source: string; externalIds: readonly string[] }) {
+    const pool = makePool();
+    pool.query.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const store = new PgVectorStore(pool as never);
+    await store.similaritySearch({
+      queryEmbedding: [0.1, 0.2],
+      organizationId: ORG,
+      source: "faq",
+      topK: 3,
+      ...(exclude ? { exclude } : {}),
+    });
+    const [sql, args] = pool.query.mock.calls[0]! as [string, unknown[]];
+    return { sql, args };
+  }
+
+  it("without an exclusion the two parameters are null, and the query leaves nothing out", async () => {
+    const { sql, args } = await search();
+
+    expect(args).toHaveLength(7);
+    expect(args[5]).toBeNull();
+    expect(args[6]).toBeNull();
+    expect(sql).toContain("$6::text[] IS NULL");
+  });
+
+  it("leaves the documents out in the query itself, by external id within the source", async () => {
+    const { sql, args } = await search({ source: "faq", externalIds: [ITEM_A, ITEM_B] });
+
+    expect(args[5]).toEqual([ITEM_A, ITEM_B]);
+    expect(args[6]).toBe("faq");
+    // Part of the WHERE, before the ORDER BY and the LIMIT: the rows returned
+    // are the best of what is left, not a longer list cut afterwards.
+    const where = sql.slice(sql.indexOf("WHERE"), sql.indexOf("ORDER BY"));
+    expect(where).toContain("d.source <> $7::text");
+    expect(where).toContain("d.external_id IS NULL");
+    expect(where).toContain("lower(d.external_id) <> ALL($6::text[])");
+    expect(args[4]).toBe(3);
+  });
+
+  it("an id is a UUID: it is compared without regard to the case of its letters", async () => {
+    const { args } = await search({ source: "faq", externalIds: [ITEM_A.toUpperCase()] });
+
+    expect(args[5]).toEqual([ITEM_A]);
+  });
+
+  it("an empty list leaves nothing out", async () => {
+    const { args } = await search({ source: "faq", externalIds: [] });
+
+    expect(args[5]).toBeNull();
+    expect(args[6]).toBeNull();
+  });
+});

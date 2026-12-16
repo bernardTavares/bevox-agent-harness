@@ -68,6 +68,15 @@ export interface SimilaritySearchOptions {
    * during model migrations (e.g. mid-reembed where some chunks are stale).
    */
   embeddingModel?: string;
+  /**
+   * Documents to leave out of the search: the ones of this source whose
+   * external id is one of these. The store applies it in the query itself,
+   * so the rows returned are the best `topK` of what is left, exactly: never
+   * a longer list cut afterwards. An external id here is the id of an item
+   * (a UUID), compared without regard to the case of its letters. A document
+   * of another source, and one with no external id, is never left out.
+   */
+  exclude?: { source: string; externalIds: readonly string[] };
 }
 
 export interface VectorStore {
