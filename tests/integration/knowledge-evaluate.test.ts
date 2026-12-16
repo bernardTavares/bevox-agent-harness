@@ -187,7 +187,8 @@ describe.skipIf(!RUN)("knowledge evaluation round (integration)", () => {
     );
 
     // The tasks as the process makes them. The gateway of the short tasks is
-    // never called here; a round asks for its own, by model.
+    // never called here; a round asks for its own, by model. No audit report
+    // runs in this file (see knowledge-audit.test.ts).
     const tasks = createKnowledgeTasks({
       gateway: models,
       retriever: new RagRetriever(embedder, vectorStore),
@@ -201,6 +202,14 @@ describe.skipIf(!RUN)("knowledge evaluation round (integration)", () => {
         judgeModel: "openai/gpt-4o",
         defaultModel: "openai/gpt-4o-mini",
         defaults: { topK: 5, minScore: 0.5 },
+        parallelism: 2,
+      },
+      audit: {
+        embedder,
+        vectorStore,
+        chunker,
+        minSimilarity: 0.5,
+        maxGroups: 200,
         parallelism: 2,
       },
     });
@@ -830,6 +839,8 @@ describe.skipIf(!RUN)("knowledge evaluation round (integration)", () => {
         question: park.question,
         content: itemContent(park),
         sensitive: false,
+        // The version that is published: the pending one was never written.
+        versionId: park.version_id,
       },
     ]);
   }, 60_000);

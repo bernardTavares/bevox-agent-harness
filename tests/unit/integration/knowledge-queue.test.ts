@@ -41,6 +41,7 @@ import {
 import { KnowledgeIndexError, type KnowledgeIndexer } from "../../../src/knowledge/indexer.js";
 import {
   KNOWLEDGE_ERROR_MESSAGES,
+  aiAuditResultSchema,
   aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
@@ -54,12 +55,14 @@ import {
 } from "../../../src/knowledge/messages.js";
 import { KnowledgeTaskError } from "../../../src/knowledge/tasks/errors.js";
 import {
+  AUDIT_SYSTEM_PROMPT,
   EVALUATE_JUDGE_SYSTEM_PROMPT,
   GENERATE_SYSTEM_PROMPT,
   OFF_BASE_SYSTEM_PROMPT,
 } from "../../../src/knowledge/tasks/prompts.js";
 import { createKnowledgeTasks, type KnowledgeTasks } from "../../../src/knowledge/tasks/tasks.js";
 import { FakeLLMGateway } from "../../fakes/llm-gateway.fake.js";
+import { makeAuditCopy, plane } from "../knowledge/tasks/audit-helpers.js";
 import {
   item,
   makeCopy,
@@ -80,7 +83,7 @@ const QUESTION = "66666666-6666-4666-8666-666666666666";
 
 // Strings that must never reach a log line. What a request or a failure
 // carries (the first eleven) never reaches a result either. What a task that
-// calls a model produced (the last eight) is carried by the result of an
+// calls a model produced (the last nine) is carried by the result of an
 // `ai.*` kind, and by no log line.
 const MARKERS = {
   question: "MARKER-QUESTION-TEXT",
@@ -102,6 +105,7 @@ const MARKERS = {
   generated: "MARKER-GENERATED-QUESTION-TEXT",
   agentAnswer: "MARKER-AGENT-ANSWER-TEXT",
   judgeReason: "MARKER-JUDGE-REASON-TEXT",
+  fix: "MARKER-FIX-TEXT",
 };
 
 /** What one model call used, as a task reports it. */
@@ -169,6 +173,32 @@ const ROUND_USAGE = {
   output_tokens: 170,
   cost_usd_micros: 4081,
   model: "openai/gpt-4o-mini",
+};
+
+/** What a report of the auditor answers: one finding, with a fix. */
+const AUDIT_RESULT = {
+  audited: 2,
+  skipped: 0,
+  groups: 1,
+  groups_left_out: 0,
+  findings: [
+    {
+      type: "contradiction" as const,
+      severity: "high" as const,
+      items: [
+        { item_id: ITEM, version_id: VERSION },
+        { item_id: OTHER_ITEM, version_id: OTHER_VERSION },
+      ],
+      explanation: `One says closed on Saturdays, the other open. ${MARKERS.explanation}`,
+      fix: {
+        kind: "rewrite" as const,
+        item_id: ITEM,
+        question: `Do you open on Saturdays? ${MARKERS.fix}`,
+        answer: `Yes, in the morning. ${MARKERS.fix}`,
+      },
+    },
+  ],
+  findings_left_out: 0,
 };
 
 function upsertPayload(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -375,6 +405,11 @@ function makeTasks(): FakeTasks {
       usage: USAGE,
       calls: 2,
     })),
+    audit: vi.fn<KnowledgeTasks["audit"]>(async () => ({
+      result: AUDIT_RESULT,
+      usage: USAGE,
+      calls: 1,
+    })),
   };
 }
 
@@ -385,6 +420,7 @@ const TASK_METHODS = [
   "triage",
   "generateQuestions",
   "evaluate",
+  "audit",
 ] as const;
 
 const LEVELS = ["trace", "debug", "info", "warn", "error", "fatal"] as const;
@@ -612,6 +648,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
     ["ai.generate_questions", generatePayload(), "generateQuestions", GENERATE_RESULT],
     ["ai.evaluate", evaluatePayload(), "evaluate", EVALUATE_RESULT],
     ["ai.evaluate", reviewPayload(), "evaluate", EVALUATE_RESULT],
+    ["ai.audit", auditPayload(), "audit", AUDIT_RESULT],
   ] as const;
   const strictSchemas = {
     "ai.suggest_answer": aiSuggestAnswerResultSchema,
@@ -619,6 +656,7 @@ describe("knowledge worker: a request of a kind that calls a model", () => {
     "ai.triage": aiTriageResultSchema,
     "ai.generate_questions": aiGenerateQuestionsResultSchema,
     "ai.evaluate": aiEvaluateResultSchema,
+    "ai.audit": aiAuditResultSchema,
   };
 
   it.each(aiRequests)(
@@ -804,6 +842,18 @@ describe("knowledge worker: the result of a task is checked before it is publish
         results: [{ ...EVALUATE_RESULT.results[0], reason: null }],
       },
     ],
+    [
+      "ai.audit",
+      auditPayload(),
+      "audit",
+      // A finding about one item only.
+      {
+        ...AUDIT_RESULT,
+        findings: [
+          { ...AUDIT_RESULT.findings[0], items: [AUDIT_RESULT.findings[0]!.items[0]], fix: null },
+        ],
+      },
+    ],
   ] as const)(
     "%s: a result that is not the one of its kind is never published",
     async (kind, payload, method, wrong) => {
@@ -844,6 +894,7 @@ describe("knowledge worker: a task fails", () => {
     ["ai.triage", triagePayload(), "triage"],
     ["ai.generate_questions", generatePayload(), "generateQuestions"],
     ["ai.evaluate", evaluatePayload(), "evaluate"],
+    ["ai.audit", auditPayload(), "audit"],
   ] as const;
 
   it.each(kinds)(
@@ -1017,6 +1068,7 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
     ["ai.generate_questions", generatePayload()],
     ["ai.evaluate", evaluatePayload()],
     ["ai.evaluate", reviewPayload()],
+    ["ai.audit", auditPayload()],
   ] as const;
 
   it.each(kinds)(
@@ -1070,6 +1122,8 @@ describe("knowledge worker: a worker with no model for the tasks", () => {
       expect(spies.error).not.toHaveBeenCalled();
       // The instructions, the questions, the items and the customer's search text stay out of the log.
       expectNoMarker(everything());
+      // And so do the ids of the items of a report.
+      if (kind === "ai.audit") expect(everything()).not.toContain(OTHER_ITEM);
     },
   );
 
@@ -1300,14 +1354,10 @@ describe("knowledge worker: a request of the kind ai.evaluate", () => {
   });
 });
 
-describe("knowledge worker: a request of a kind of the auditor", () => {
-  // The two tasks are not in the worker yet: they arrive with their own
-  // modules. Until then a valid request of one of these kinds is answered
-  // `failed` with `internal`, at once.
-  const auditorRequests = [
-    ["ai.audit", "published items and items in review", auditPayload()],
+describe("knowledge worker: a request of the kind ai.audit", () => {
+  const audits = [
+    ["published items and items in review", auditPayload()],
     [
-      "ai.audit",
       "published items only",
       auditPayload({
         published: [
@@ -1317,108 +1367,146 @@ describe("knowledge worker: a request of a kind of the auditor", () => {
         in_review: [],
       }),
     ],
-    ["ai.audit_chat", "a message with its history and its items", auditChatPayload()],
-    [
-      "ai.audit_chat",
-      "a first message, about no item",
-      auditChatPayload({ history: [], item_ids: [] }),
-    ],
   ] as const;
 
-  it.each(auditorRequests)(
-    "%s, %s: publishes failed with internal at once and fails the job without retry",
-    async (kind, _label, payload) => {
+  /** A report that had nothing to compare: no model was called. */
+  const NO_CALL_RESULT = {
+    audited: 1,
+    skipped: 1,
+    groups: 0,
+    groups_left_out: 0,
+    findings: [],
+    findings_left_out: 0,
+  };
+
+  it.each(audits)(
+    "%s: runs the report and publishes a done result with the usage",
+    async (_label, payload) => {
       const { indexer, tasks, processor, published } = setup();
 
-      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
-        (e: unknown) => e,
-      );
+      await processor(makeJob(request("ai.audit", payload), { attempts: 3 }));
 
-      // Another attempt would end the same way: the job is not retried.
-      expect(failure).toBeInstanceOf(UnrecoverableError);
-      // Nothing ran: no operation on the copy and no task.
+      expect(tasks.audit).toHaveBeenCalledTimes(1);
+      expect(tasks.audit).toHaveBeenCalledWith(ORG, payload);
+      for (const method of TASK_METHODS) {
+        if (method !== "audit") expect(tasks[method]).not.toHaveBeenCalled();
+      }
+      // A report reads the search copy and never writes it.
       expect(indexer.upsert).not.toHaveBeenCalled();
       expect(indexer.delete).not.toHaveBeenCalled();
       expect(indexer.reconcile).not.toHaveBeenCalled();
-      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
       const { name, data: result, opts } = published();
-      expect(name).toBe(kind);
+      expect(name).toBe("ai.audit");
       expect(result).toEqual({
         request_id: REQUEST_ID,
         organization_id: ORG,
-        kind,
-        status: "failed",
-        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+        kind: "ai.audit",
+        status: "done",
+        result: AUDIT_RESULT,
+        usage: USAGE,
       });
       expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
-      // No model was called: the result carries no usage.
-      expect(result).not.toHaveProperty("usage");
-      expectNoMarker(JSON.stringify(result));
       expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
     },
   );
 
-  it.each(auditorRequests)(
-    "%s, %s: logs the ids, the kind and the code, and no content",
-    async (kind, _label, payload) => {
-      const { processor, spies, everything } = setup();
+  it("a report that called no model publishes a done result with no usage", async () => {
+    const { tasks, processor, published } = setup();
+    tasks.audit.mockResolvedValueOnce({ result: NO_CALL_RESULT, calls: 0 });
 
-      await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(() => undefined);
+    await processor(makeJob(request("ai.audit", auditPayload())));
 
-      expect(spies.warn).toHaveBeenCalledTimes(1);
-      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
-        job_id: "job-1",
-        request_id: REQUEST_ID,
-        organization_id: ORG,
-        kind,
-        status: "failed",
-        error_code: "internal",
-      });
-      expect(spies.info).not.toHaveBeenCalled();
-      expect(spies.error).not.toHaveBeenCalled();
-      // The items in review, the message and the earlier messages stay out of
-      // the log, and so do the ids of the items.
-      expectNoMarker(everything());
-      expect(everything()).not.toContain(ITEM);
-      expect(everything()).not.toContain(OTHER_ITEM);
-    },
-  );
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "done",
+      result: NO_CALL_RESULT,
+    });
+    expect(result).not.toHaveProperty("usage");
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+  });
 
-  it.each(auditorRequests)(
-    "%s, %s: a worker with no model for the tasks answers the same",
-    async (kind, _label, payload) => {
-      const { processor, published } = setup({ tasks: null });
+  it("the result carries the explanation and the fix of a finding, and nothing of the request", async () => {
+    const { processor, published } = setup();
 
-      const failure = await processor(makeJob(request(kind, payload), { attempts: 3 })).catch(
-        (e: unknown) => e,
-      );
+    await processor(makeJob(request("ai.audit", auditPayload())));
 
-      // Not `llm_failed`: what is missing is the task, with or without a model.
-      expect(failure).toBeInstanceOf(UnrecoverableError);
-      expect(published().data).toEqual({
-        request_id: REQUEST_ID,
-        organization_id: ORG,
-        kind,
-        status: "failed",
-        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
-      });
-    },
-  );
+    const text = JSON.stringify(published().data);
+    expect(text).toContain(MARKERS.explanation);
+    expect(text).toContain(MARKERS.fix);
+    // Neither the question, the answer, a keyword nor the category of an item in review.
+    for (const marker of [MARKERS.question, MARKERS.answer, MARKERS.keyword, MARKERS.category]) {
+      expect(text).not.toContain(marker);
+    }
+  });
 
-  it.each([
-    ["ai.audit", auditPayload(), "ai.evaluate"],
-    ["ai.audit_chat", auditChatPayload(), "ai.validate"],
-  ] as const)("%s: the data of the job decides, not its name", async (kind, payload, name) => {
+  it("the data of the job decides, not its name", async () => {
     const { indexer, tasks, processor, published } = setup();
 
-    await processor(makeJob(request(kind, payload), { name })).catch(() => undefined);
+    await processor(makeJob(request("ai.audit", auditPayload()), { name: "ai.evaluate" }));
 
-    for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+    expect(tasks.evaluate).not.toHaveBeenCalled();
     expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(tasks.audit).toHaveBeenCalledTimes(1);
     expect(published()).toMatchObject({
-      name: kind,
-      data: { kind, status: "failed", error: { code: "internal" } },
+      name: "ai.audit",
+      data: { kind: "ai.audit", status: "done" },
     });
+  });
+
+  it("a report that fails publishes nothing before the last attempt, then failed with what it spent", async () => {
+    const { tasks, add, processor, published } = setup();
+    const failed = () =>
+      new KnowledgeTaskError("llm_failed", {
+        usage: USAGE,
+        cause: Object.assign(new Error(`provider echoed: ${MARKERS.error} ${MARKERS.question}`), {
+          name: "LLMProviderError",
+          statusCode: 503,
+        }),
+      });
+    tasks.audit.mockRejectedValueOnce(failed()).mockRejectedValueOnce(failed());
+
+    const first = await processor(
+      makeJob(request("ai.audit", auditPayload()), { attemptsMade: 0, attempts: 2 }),
+    ).catch((e: unknown) => e);
+    expect(first).toBeInstanceOf(KnowledgeTaskError);
+    expect(add).not.toHaveBeenCalled();
+
+    await processor(
+      makeJob(request("ai.audit", auditPayload()), { attemptsMade: 1, attempts: 2 }),
+    ).catch(() => undefined);
+
+    // Nothing partial: the code, the fixed sentence and the usage.
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "failed",
+      error: { code: "llm_failed", message: KNOWLEDGE_ERROR_MESSAGES.llm_failed },
+      usage: USAGE,
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expectNoMarker(JSON.stringify(result));
+  });
+
+  it("is retried when the result cannot be published: the report runs again", async () => {
+    const { tasks, add, processor } = setup();
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+    const job = makeJob(request("ai.audit", auditPayload()), { attempts: 3 });
+
+    const failure = await processor(job).catch((e: unknown) => e);
+
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
+
+    await processor(job);
+    expect(tasks.audit).toHaveBeenCalledTimes(2);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({ kind: "ai.audit", status: "done" });
   });
 
   it.each([
@@ -1441,6 +1529,161 @@ describe("knowledge worker: a request of a kind of the auditor", () => {
     ],
     ["an unknown key in an audit payload", request("ai.audit", auditPayload({ contact: "x" }))],
     ["an audit with the payload of a conversation", request("ai.audit", auditChatPayload())],
+  ])(
+    "%s: out of the format, it is answered with invalid_payload, as any other request is",
+    async (_label, data) => {
+      const { tasks, processor, published, spies, everything } = setup();
+
+      const failure = await processor(makeJob(data, { attempts: 3 })).catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      // No task runs, so no model is paid for.
+      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+      const { name, data: result } = published();
+      expect(name).toBe("ai.audit");
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: "ai.audit",
+        status: "failed",
+        error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      expect(spies.warn.mock.calls[0]?.[0]).toMatchObject({ error_code: "invalid_payload" });
+      expectNoMarker(everything());
+    },
+  );
+
+  it("the requests next to it still run, the other kinds of the batch queue included", async () => {
+    const { indexer, tasks, add, processor } = setup();
+
+    await processor(makeJob(request("ai.audit", auditPayload())));
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+    await processor(makeJob(request("ai.triage", triagePayload())));
+    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
+    await processor(makeJob(request("ai.generate_questions", generatePayload())));
+
+    expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(tasks.audit).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls.map(([, data]) => [data.kind, data.status])).toEqual([
+      ["ai.audit", "done"],
+      ["index.delete", "done"],
+      ["ai.triage", "done"],
+      ["ai.evaluate", "done"],
+      ["ai.generate_questions", "done"],
+    ]);
+  });
+});
+
+describe("knowledge worker: a request of the kind ai.audit_chat", () => {
+  // The conversation with the auditor is not in the worker yet: its task
+  // arrives with its own module. Until then a valid request of this kind is
+  // answered `failed` with `internal`, at once. The report of the auditor,
+  // `ai.audit`, does run.
+  const chats = [
+    ["a message with its history and its items", auditChatPayload()],
+    ["a first message, about no item", auditChatPayload({ history: [], item_ids: [] })],
+  ] as const;
+
+  it.each(chats)(
+    "%s: publishes failed with internal at once and fails the job without retry",
+    async (_label, payload) => {
+      const { indexer, tasks, processor, published } = setup();
+
+      const failure = await processor(
+        makeJob(request("ai.audit_chat", payload), { attempts: 3 }),
+      ).catch((e: unknown) => e);
+
+      // Another attempt would end the same way: the job is not retried.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      // Nothing ran: no operation on the copy and no task, the report of the auditor included.
+      expect(indexer.upsert).not.toHaveBeenCalled();
+      expect(indexer.delete).not.toHaveBeenCalled();
+      expect(indexer.reconcile).not.toHaveBeenCalled();
+      for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+      const { name, data: result, opts } = published();
+      expect(name).toBe("ai.audit_chat");
+      expect(result).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: "ai.audit_chat",
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+      expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+      // No model was called: the result carries no usage.
+      expect(result).not.toHaveProperty("usage");
+      expectNoMarker(JSON.stringify(result));
+      expect(opts).toBe(KNOWLEDGE_RESULT_JOB_OPTIONS);
+    },
+  );
+
+  it.each(chats)(
+    "%s: logs the ids, the kind and the code, and no content",
+    async (_label, payload) => {
+      const { processor, spies, everything } = setup();
+
+      await processor(makeJob(request("ai.audit_chat", payload), { attempts: 3 })).catch(
+        () => undefined,
+      );
+
+      expect(spies.warn).toHaveBeenCalledTimes(1);
+      expect(spies.warn.mock.calls[0]?.[0]).toEqual({
+        job_id: "job-1",
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: "ai.audit_chat",
+        status: "failed",
+        error_code: "internal",
+      });
+      expect(spies.info).not.toHaveBeenCalled();
+      expect(spies.error).not.toHaveBeenCalled();
+      // The message and the earlier messages stay out of the log, and so do
+      // the ids of the items.
+      expectNoMarker(everything());
+      expect(everything()).not.toContain(ITEM);
+      expect(everything()).not.toContain(OTHER_ITEM);
+    },
+  );
+
+  it.each(chats)(
+    "%s: a worker with no model for the tasks answers the same",
+    async (_label, payload) => {
+      const { processor, published } = setup({ tasks: null });
+
+      const failure = await processor(
+        makeJob(request("ai.audit_chat", payload), { attempts: 3 }),
+      ).catch((e: unknown) => e);
+
+      // Not `llm_failed`: what is missing is the task, with or without a model.
+      expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(published().data).toEqual({
+        request_id: REQUEST_ID,
+        organization_id: ORG,
+        kind: "ai.audit_chat",
+        status: "failed",
+        error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
+      });
+    },
+  );
+
+  it("the data of the job decides, not its name", async () => {
+    const { indexer, tasks, processor, published } = setup();
+
+    // Named after the report, which does run: the conversation is still refused.
+    await processor(
+      makeJob(request("ai.audit_chat", auditChatPayload()), { name: "ai.audit" }),
+    ).catch(() => undefined);
+
+    for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
+    expect(indexer.reconcile).not.toHaveBeenCalled();
+    expect(published()).toMatchObject({
+      name: "ai.audit_chat",
+      data: { kind: "ai.audit_chat", status: "failed", error: { code: "internal" } },
+    });
+  });
+
+  it.each([
     ["a conversation with no message", request("ai.audit_chat", auditChatPayload({ message: "" }))],
     [
       "a conversation with a role outside the list in its history",
@@ -1468,11 +1711,11 @@ describe("knowledge worker: a request of a kind of the auditor", () => {
       expect(failure).toBeInstanceOf(UnrecoverableError);
       for (const method of TASK_METHODS) expect(tasks[method]).not.toHaveBeenCalled();
       const { name, data: result } = published();
-      expect(name).toBe(data.kind);
+      expect(name).toBe("ai.audit_chat");
       expect(result).toEqual({
         request_id: REQUEST_ID,
         organization_id: ORG,
-        kind: data.kind,
+        kind: "ai.audit_chat",
         status: "failed",
         error: { code: "invalid_payload", message: KNOWLEDGE_ERROR_MESSAGES.invalid_payload },
       });
@@ -1482,52 +1725,43 @@ describe("knowledge worker: a request of a kind of the auditor", () => {
     },
   );
 
-  it.each([
-    ["ai.audit", auditPayload()],
-    ["ai.audit_chat", auditChatPayload()],
-  ] as const)(
-    "%s: is retried when the failed result cannot be published",
-    async (kind, payload) => {
-      const { add, processor } = setup();
-      const down = new Error("redis is down");
-      add.mockRejectedValueOnce(down);
-      const job = makeJob(request(kind, payload), { attempts: 3 });
+  it("is retried when the failed result cannot be published", async () => {
+    const { add, processor } = setup();
+    const down = new Error("redis is down");
+    add.mockRejectedValueOnce(down);
+    const job = makeJob(request("ai.audit_chat", auditChatPayload()), { attempts: 3 });
 
-      const failure = await processor(job).catch((e: unknown) => e);
+    const failure = await processor(job).catch((e: unknown) => e);
 
-      // Not unrecoverable: the next attempt publishes the result.
-      expect(failure).toBe(down);
-      expect(failure).not.toBeInstanceOf(UnrecoverableError);
+    // Not unrecoverable: the next attempt publishes the result.
+    expect(failure).toBe(down);
+    expect(failure).not.toBeInstanceOf(UnrecoverableError);
 
-      await processor(job).catch(() => undefined);
-      expect(add).toHaveBeenCalledTimes(2);
-      expect(add.mock.calls[1]?.[1]).toMatchObject({
-        kind,
-        status: "failed",
-        error: { code: "internal" },
-      });
-    },
-  );
+    await processor(job).catch(() => undefined);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1]?.[1]).toMatchObject({
+      kind: "ai.audit_chat",
+      status: "failed",
+      error: { code: "internal" },
+    });
+  });
 
-  it("the requests next to them still run", async () => {
+  it("the requests next to it still run, the report of the auditor included", async () => {
     const { indexer, tasks, add, processor } = setup();
 
-    await processor(makeJob(request("ai.audit", auditPayload()))).catch(() => undefined);
-    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
     await processor(makeJob(request("ai.audit_chat", auditChatPayload()))).catch(() => undefined);
+    await processor(makeJob(request("index.delete", { item_id: ITEM, revision: 4 })));
+    await processor(makeJob(request("ai.audit", auditPayload())));
     await processor(makeJob(request("ai.triage", triagePayload())));
-    await processor(makeJob(request("ai.evaluate", evaluatePayload())));
 
     expect(indexer.delete).toHaveBeenCalledTimes(1);
+    expect(tasks.audit).toHaveBeenCalledTimes(1);
     expect(tasks.triage).toHaveBeenCalledTimes(1);
-    expect(tasks.evaluate).toHaveBeenCalledTimes(1);
-    expect(add).toHaveBeenCalledTimes(5);
     expect(add.mock.calls.map(([, data]) => [data.kind, data.status])).toEqual([
-      ["ai.audit", "failed"],
-      ["index.delete", "done"],
       ["ai.audit_chat", "failed"],
+      ["index.delete", "done"],
+      ["ai.audit", "done"],
       ["ai.triage", "done"],
-      ["ai.evaluate", "done"],
     ]);
   });
 });
@@ -2089,6 +2323,109 @@ describe("knowledge worker: the logs of a task carry ids, counts, tokens, the mo
     });
   });
 
+  it("a done report logs how many items it had, read and skipped, its groups and its findings, and the model calls", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.audit.mockResolvedValueOnce({
+      result: { ...AUDIT_RESULT, audited: 1, skipped: 1, groups: 3, groups_left_out: 2 },
+      usage: USAGE,
+      calls: 4,
+    });
+
+    await processor(makeJob(request("ai.audit", auditPayload()), { attempts: 3 }));
+
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.audit",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      // What the request names: one published item and one in review.
+      published: 1,
+      in_review: 1,
+      audited: 1,
+      skipped: 1,
+      groups: 3,
+      groups_left_out: 2,
+      findings: 1,
+      findings_left_out: 0,
+      model_calls: 4,
+      input_tokens: 1200,
+      output_tokens: 85,
+      cost_usd_micros: 231,
+      model: "gpt-4o-mini",
+    });
+    expect(spies.warn).not.toHaveBeenCalled();
+    expect(spies.error).not.toHaveBeenCalled();
+    // Neither an item in review, an explanation nor a fix: and no id of an item.
+    expectNoMarker(everything());
+    expect(everything()).not.toContain(ITEM);
+    expect(everything()).not.toContain(OTHER_ITEM);
+  });
+
+  it("a report that called no model logs no token and no model, and no call when the task named none", async () => {
+    const { tasks, processor, spies } = setup();
+    tasks.audit.mockResolvedValueOnce({
+      result: {
+        audited: 0,
+        skipped: 1,
+        groups: 0,
+        groups_left_out: 0,
+        findings: [],
+        findings_left_out: 0,
+      },
+    });
+
+    await processor(makeJob(request("ai.audit", auditPayload())));
+
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.audit",
+      attempt: 1,
+      attempts: 1,
+      status: "done",
+      published: 1,
+      in_review: 1,
+      audited: 0,
+      skipped: 1,
+      groups: 0,
+      groups_left_out: 0,
+      findings: 0,
+      findings_left_out: 0,
+      model_calls: 0,
+    });
+  });
+
+  it("a report that fails before any model call logs the code and the class of the cause, and no text", async () => {
+    const { tasks, processor, spies, everything } = setup();
+    tasks.audit.mockRejectedValueOnce(
+      new KnowledgeTaskError("embedding_failed", {
+        cause: Object.assign(new Error(`embedder echoed: ${MARKERS.question} ${MARKERS.answer}`), {
+          name: "LLMProviderError",
+          statusCode: 429,
+        }),
+      }),
+    );
+
+    await processor(
+      makeJob(request("ai.audit", auditPayload()), { attemptsMade: 2, attempts: 3 }),
+    ).catch(() => undefined);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(spies.error.mock.calls[0]?.[0]).toEqual({
+      ...ids,
+      kind: "ai.audit",
+      attempt: 3,
+      attempts: 3,
+      status: "failed",
+      error_code: "embedding_failed",
+      cause_name: "LLMProviderError",
+      cause_code: "429",
+    });
+    expectNoMarker(everything());
+    expect(everything()).not.toContain(OTHER_ITEM);
+  });
+
   it("a round that fails logs the code, what it spent and the class of the cause, and no text", async () => {
     const { tasks, processor, spies, everything } = setup();
     tasks.evaluate.mockRejectedValueOnce(
@@ -2338,11 +2675,33 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
       vector: scored(0.9),
     });
     const gatewayFor = vi.fn((_model: string | undefined) => gateway);
+    // What an audit report reads: the published item of `auditPayload()`, at
+    // the version it names, and the vectors of that item and of the item in
+    // review of the request, which are alike at 0.94.
+    const audited = makeAuditCopy(ORG);
+    audited.publish(
+      {
+        item_id: ITEM,
+        version_id: VERSION,
+        question: "What are the opening hours?",
+        answer: `Monday to Friday. ${MARKERS.published}`,
+      },
+      plane(0, 0),
+    );
+    const [pending] = auditPayload()["in_review"] as Parameters<typeof audited.review>;
+    audited.review(pending, plane(0, 20));
     const made = setup({
       tasks: createKnowledgeTasks({
         gateway,
         retriever: copy.retriever,
-        store: copy.store,
+        // One store for the tasks: it reads the two copies of the test.
+        store: {
+          readItems: async (organizationId, itemIds) => [
+            ...(await copy.readItems(organizationId, itemIds)),
+            ...(await audited.readItems(organizationId, itemIds)),
+          ],
+          readQuestions: copy.readQuestions,
+        },
         minScore: 0.5,
         evaluation: {
           embedder: vectors.embedder,
@@ -2354,9 +2713,17 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
           defaults: { topK: 5, minScore: 0.5 },
           parallelism: 1,
         },
+        audit: {
+          embedder: audited.embedder,
+          vectorStore: audited.vectorStore,
+          chunker: audited.chunker,
+          minSimilarity: 0.5,
+          maxGroups: 200,
+          parallelism: 2,
+        },
       }),
     });
-    return { ...made, gateway, copy, vectors, gatewayFor };
+    return { ...made, gateway, copy, vectors, gatewayFor, audited };
   }
 
   /** Everything the model was sent, as text. */
@@ -2792,6 +3159,184 @@ describe("knowledge worker: the real tasks, from the request to the result", () 
     expectNoMarker(everything());
   });
 
+  it("ai.audit: the model gets the items of the group, the result carries the finding and its fix, the log carries neither", async () => {
+    const finding = {
+      type: "contradiction",
+      severity: "high",
+      explanation: `One says closed on Saturdays, the other open. ${MARKERS.explanation}`,
+      fix: {
+        kind: "rewrite",
+        item_id: ITEM,
+        question: `Do you open on Saturdays? ${MARKERS.fix}`,
+        answer: `Yes, in the morning. ${MARKERS.fix}`,
+      },
+    };
+    const { gateway, audited, indexer, processor, published, spies, everything } = realSetup([
+      response(JSON.stringify({ findings: [{ ...finding, item_ids: [ITEM, OTHER_ITEM] }] })),
+    ]);
+
+    await processor(makeJob(request("ai.audit", auditPayload()), { attempts: 3 }));
+
+    // One call, for the one group: the published item and the item in review.
+    expect(gateway.calls).toHaveLength(1);
+    expect(gateway.calls[0]!.meta).toEqual({ organizationId: ORG, purpose: "knowledge:audit" });
+    expect(gateway.calls[0]!.messages[0]!.content).toBe(AUDIT_SYSTEM_PROMPT);
+    // The text of the published item comes from the copy; the one in review, from the request.
+    for (const marker of [MARKERS.published, MARKERS.question, MARKERS.answer, MARKERS.keyword]) {
+      expect(gateway.calls[0]!.messages[1]!.content).toContain(marker);
+    }
+    expect(audited.readItems).toHaveBeenCalledWith(ORG, [ITEM]);
+
+    const { name, data: result } = published();
+    expect(name).toBe("ai.audit");
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "done",
+      result: {
+        audited: 2,
+        skipped: 0,
+        groups: 1,
+        groups_left_out: 0,
+        findings: [
+          {
+            ...finding,
+            // Each item at the version that was read.
+            items: [
+              { item_id: ITEM, version_id: VERSION },
+              { item_id: OTHER_ITEM, version_id: OTHER_VERSION },
+            ],
+          },
+        ],
+        findings_left_out: 0,
+      },
+      usage: USAGE,
+    });
+    expect(knowledgeResultSchema.safeParse(result).success).toBe(true);
+    expect(aiAuditResultSchema.safeParse((result as { result: unknown }).result).success).toBe(
+      true,
+    );
+    // The copy is read and never written.
+    expect(indexer.upsert).not.toHaveBeenCalled();
+    expect(spies.info).toHaveBeenCalledTimes(1);
+    expect(spies.info.mock.calls[0]?.[0]).toEqual({
+      job_id: "job-1",
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      attempt: 1,
+      attempts: 3,
+      status: "done",
+      published: 1,
+      in_review: 1,
+      audited: 2,
+      skipped: 0,
+      groups: 1,
+      groups_left_out: 0,
+      findings: 1,
+      findings_left_out: 0,
+      model_calls: 1,
+      ...USAGE,
+    });
+    expectNoMarker(everything());
+  });
+
+  it("ai.audit: a published item at another version than the copy holds is skipped, and no model is called", async () => {
+    const { gateway, processor, published, spies } = realSetup([]);
+
+    await processor(
+      makeJob(
+        request(
+          "ai.audit",
+          auditPayload({ published: [{ item_id: ITEM, version_id: OTHER_VERSION }] }),
+        ),
+      ),
+    );
+
+    expect(gateway.calls).toHaveLength(0);
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "done",
+      // The item in review is all that was read: nothing to compare it with.
+      result: {
+        audited: 1,
+        skipped: 1,
+        groups: 0,
+        groups_left_out: 0,
+        findings: [],
+        findings_left_out: 0,
+      },
+    });
+    expect(result).not.toHaveProperty("usage");
+    expect(spies.info.mock.calls[0]?.[0]).toMatchObject({
+      status: "done",
+      audited: 1,
+      skipped: 1,
+      model_calls: 0,
+    });
+    expect(spies.info.mock.calls[0]?.[0]).not.toHaveProperty("model");
+  });
+
+  it("ai.audit: a model that answers out of the format twice fails the report at once, and no text is anywhere", async () => {
+    const { gateway, processor, published, everything } = realSetup([
+      response(`Let me look at them. ${MARKERS.explanation}`),
+      response(`Here they are: ${MARKERS.explanation}`),
+    ]);
+
+    const failure = await processor(
+      makeJob(request("ai.audit", auditPayload()), { attemptsMade: 0, attempts: 3 }),
+    ).catch((e: unknown) => e);
+
+    expect(failure).toBeInstanceOf(UnrecoverableError);
+    expect((failure as Error).message).not.toContain("MARKER-");
+    expect(gateway.calls).toHaveLength(2);
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "failed",
+      error: { code: "llm_invalid_output", message: KNOWLEDGE_ERROR_MESSAGES.llm_invalid_output },
+      usage: { input_tokens: 2400, output_tokens: 170, cost_usd_micros: 462, model: "gpt-4o-mini" },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+
+  it("ai.audit: a vector that cannot be made fails the report with its code, and the text of the provider is nowhere", async () => {
+    const { gateway, audited, processor, published, everything } = realSetup([]);
+    audited.embed.mockRejectedValueOnce(
+      Object.assign(new Error(`embedder echoed: ${MARKERS.error} ${MARKERS.question}`), {
+        name: "LLMProviderError",
+        statusCode: 503,
+      }),
+    );
+
+    const failure = await processor(makeJob(request("ai.audit", auditPayload()))).catch(
+      (e: unknown) => e,
+    );
+
+    expect(failure).toBeInstanceOf(KnowledgeTaskError);
+    expect(`${(failure as Error).message} ${(failure as Error).stack ?? ""}`).not.toContain(
+      "MARKER-",
+    );
+    expect(gateway.calls).toHaveLength(0);
+    const { data: result } = published();
+    expect(result).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "failed",
+      error: { code: "embedding_failed", message: KNOWLEDGE_ERROR_MESSAGES.embedding_failed },
+    });
+    expectNoMarker(JSON.stringify(result));
+    expectNoMarker(everything());
+  });
+
   it("the model answers out of the format twice: failed at once, and what it wrote is nowhere", async () => {
     const { gateway, processor, published, everything } = realSetup([
       response(`Let me think. ${MARKERS.suggestion}`),
@@ -3086,27 +3631,46 @@ describe("startKnowledgeBatchWorker", () => {
   });
 
   it.each([
-    ["ai.audit", "the batch queue", "batchWorker"],
-    ["ai.audit", "the requests queue", "requestsWorker"],
-    ["ai.audit_chat", "the requests queue", "requestsWorker"],
-    ["ai.audit_chat", "the batch queue", "batchWorker"],
+    ["the batch queue", "batchWorker"],
+    ["the requests queue", "requestsWorker"],
+  ] as const)("ai.audit on %s runs the report", async (_label, which) => {
+    const made = start();
+
+    await made[which].processor(makeJob(request("ai.audit", auditPayload()), { attempts: 3 }));
+
+    expect(made.tasks.audit).toHaveBeenCalledWith(ORG, auditPayload());
+    expect(made.add).toHaveBeenCalledTimes(1);
+    expect(made.add.mock.calls[0]?.[0]).toBe("ai.audit");
+    expect(made.add.mock.calls[0]?.[1]).toEqual({
+      request_id: REQUEST_ID,
+      organization_id: ORG,
+      kind: "ai.audit",
+      status: "done",
+      result: AUDIT_RESULT,
+      usage: USAGE,
+    });
+  });
+
+  it.each([
+    ["the requests queue", "requestsWorker"],
+    ["the batch queue", "batchWorker"],
   ] as const)(
-    "%s on %s is answered failed with internal: its task is not in the worker yet",
-    async (kind, _label, which) => {
+    "ai.audit_chat on %s is answered failed with internal: its task is not in the worker yet",
+    async (_label, which) => {
       const made = start();
-      const payload = kind === "ai.audit" ? auditPayload() : auditChatPayload();
 
       const failure = await made[which]
-        .processor(makeJob(request(kind, payload), { attempts: 3 }))
+        .processor(makeJob(request("ai.audit_chat", auditChatPayload()), { attempts: 3 }))
         .catch((e: unknown) => e);
 
       expect(failure).toBeInstanceOf(UnrecoverableError);
+      expect(made.tasks.audit).not.toHaveBeenCalled();
       expect(made.add).toHaveBeenCalledTimes(1);
-      expect(made.add.mock.calls[0]?.[0]).toBe(kind);
+      expect(made.add.mock.calls[0]?.[0]).toBe("ai.audit_chat");
       expect(made.add.mock.calls[0]?.[1]).toEqual({
         request_id: REQUEST_ID,
         organization_id: ORG,
-        kind,
+        kind: "ai.audit_chat",
         status: "failed",
         error: { code: "internal", message: KNOWLEDGE_ERROR_MESSAGES.internal },
       });

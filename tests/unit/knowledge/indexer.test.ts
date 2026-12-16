@@ -247,6 +247,19 @@ describe("itemContent", () => {
       }),
     ).toBe("What are the opening hours?\nMonday to Friday, from 9 am to 6 pm.");
   });
+
+  it("an item with no answer yet is the same without the answer", () => {
+    expect(
+      itemContent({
+        question: "Do you open on Saturdays?",
+        keywords: ["saturday", "weekend"],
+        answer: null,
+      }),
+    ).toBe("Do you open on Saturdays?\nsaturday, weekend");
+    expect(itemContent({ question: "Do you open on Saturdays?", keywords: [], answer: null })).toBe(
+      "Do you open on Saturdays?",
+    );
+  });
 });
 
 describe("FaqKnowledgeIndexer.upsert: a new item", () => {

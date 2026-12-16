@@ -6,6 +6,7 @@ import { FAQ_SOURCE, PgFaqIndexStore } from "../../../src/knowledge/faq-index-st
 const ORG = "22222222-2222-4222-8222-222222222222";
 const ITEM = "33333333-3333-4333-8333-333333333333";
 const OTHER_ITEM = "55555555-5555-4555-8555-555555555555";
+const VERSION = "44444444-4444-4444-8444-444444444444";
 
 interface Call {
   sql: string;
@@ -115,6 +116,8 @@ describe("PgFaqIndexStore.readItems", () => {
       title: "What are the opening hours?",
       content: "What are the opening hours?\nhours\nMonday to Friday.",
       metadata: { item_id: ITEM, version_id: "v", sensitive: false, category: null, revision: 3 },
+      // What the statement reads from the chunks of the document.
+      version_id: VERSION,
       ...over,
     };
   }
@@ -129,6 +132,7 @@ describe("PgFaqIndexStore.readItems", () => {
             title: "Where can I park?",
             content: "Where can I park?\nThere is a garage next door.",
             metadata: { item_id: OTHER_ITEM, sensitive: true },
+            version_id: null,
           }),
         ],
       },
@@ -149,14 +153,42 @@ describe("PgFaqIndexStore.readItems", () => {
         question: "What are the opening hours?",
         content: "What are the opening hours?\nhours\nMonday to Friday.",
         sensitive: false,
+        versionId: VERSION,
       },
       {
         itemId: OTHER_ITEM,
         question: "Where can I park?",
         content: "Where can I park?\nThere is a garage next door.",
         sensitive: true,
+        versionId: null,
       },
     ]);
+  });
+
+  it("reads the version of an item from the metadata of its chunks, in the same statement", async () => {
+    const { pool, calls } = makePool({ "FROM rag_documents": { rows: [itemRow()] } });
+
+    const items = await new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM]);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sql).toContain("c.metadata->>'version_id'");
+    expect(calls[0]?.sql).toContain("FROM rag_chunks c WHERE c.document_id = d.id) AS version_id");
+    // The version the chunks carry, not the one of the document row.
+    expect(items[0]?.versionId).toBe(VERSION);
+  });
+
+  it.each([
+    ["no version at all", null],
+    ["a version that is not text", 7],
+    ["an empty version", ""],
+  ])("an item whose chunks carry %s has no version", async (_label, version) => {
+    const { pool } = makePool({
+      "FROM rag_documents": { rows: [itemRow({ version_id: version })] },
+    });
+
+    const items = await new PgFaqIndexStore(pool as never).readItems(ORG, [ITEM]);
+
+    expect(items[0]?.versionId).toBeNull();
   });
 
   it("only reads a document that has chunks: a tombstone has none", async () => {

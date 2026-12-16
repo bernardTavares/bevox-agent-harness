@@ -53,13 +53,18 @@ export interface KnowledgeIndexer {
   reconcile(organizationId: string, keep: readonly string[]): Promise<{ deleted: number }>;
 }
 
-/** The text the search uses for an item: the question, the keywords and the answer, one part per line. */
+/**
+ * The text the search uses for an item: the question, the keywords and the
+ * answer, one part per line. A published item always has an answer. An item
+ * in review of an audit report (contract 1.6.0) may have none yet: its text
+ * is then the same without the answer.
+ */
 export function itemContent(
-  item: Pick<IndexUpsertPayload, "question" | "keywords" | "answer">,
+  item: Pick<IndexUpsertPayload, "question" | "keywords"> & { answer: string | null },
 ): string {
   const parts = [item.question];
   if (item.keywords.length > 0) parts.push(item.keywords.join(", "));
-  parts.push(item.answer);
+  if (item.answer !== null) parts.push(item.answer);
   return parts.join("\n");
 }
 
