@@ -257,13 +257,15 @@ Chamado **uma única vez** ao final da execução bem-sucedida. O `CompletePaylo
 
 `handoff_reason: "sensitive_topic"` (1.3.0) é escrito pelo próprio harness quando uma busca acha um item de FAQ marcado como sensível: a resposta vai vazia e a conversa passa para uma pessoa. Ver `docs/architecture/rag.md`, "Sensitive items".
 
-### Filas de conhecimento (contrato 1.3.0; tarefas de modelo no 1.4.0; fila longa no 1.5.0)
+### Filas de conhecimento (contrato 1.3.0; tarefas de modelo no 1.4.0; fila longa no 1.5.0; auditor no 1.6.0)
 
 Além dos callbacks HTTP, o harness consome `bevox.knowledge.requests` e produz `bevox.knowledge.results`, no mesmo Redis da fila de execução. Por elas o backend mantém em dia a cópia de busca dos itens de FAQ publicados. Não são rotas HTTP. Formatos, ordem e garantias: seção "Filas de conhecimento" de `openapi/agent-harness-v1.yaml` e `docs/architecture/rag.md`.
 
 Desde o contrato 1.4.0 as mesmas filas levam três pedidos que chamam um modelo e não mexem na cópia: `ai.suggest_answer`, `ai.validate` e `ai.triage`. O resultado deles leva o que a tarefa produziu (uma sugestão, as explicações, a pergunta limpa) e `usage` com os tokens, o modelo e o custo estimado. O texto de `ai.triage` é fala de cliente: nunca vai para log, e quem produz o pedido define a retenção curta do job. Formatos: seção "Tarefas que chamam um modelo" do contrato; funcionamento: `docs/architecture/rag.md`, "Tasks that call a model".
 
 Desde o contrato 1.5.0 há uma terceira fila, `bevox.knowledge.batch`, para dois pedidos longos: `ai.generate_questions` (escreve perguntas de teste para a FAQ de uma organização) e `ai.evaluate` (uma rodada de avaliação: responde cada pergunta de teste só com a base e julga a resposta). Ela tem worker próprio, para uma rodada de minutos não segurar os pedidos que mantêm a cópia de busca em dia; os resultados voltam pela mesma fila de resultados. Uma rodada nunca escreve a cópia de busca, nem quando avalia alterações pendentes: elas são postas por cima em memória. Formatos: seção "Perguntas de teste e rodadas de avaliação" do contrato; funcionamento: `docs/architecture/rag.md`, "Test questions and evaluation rounds".
+
+Desde o contrato 1.6.0 as filas levam os dois pedidos do auditor da base de conhecimento, que procura problemas entre os itens de uma organização (contradição, sobreposição, ambiguidade). `ai.audit` é o relatório: viaja na fila longa, recebe a lista dos itens publicados (id e versão, sem texto; o harness lê o texto da cópia de busca) e os itens em revisão com o texto, compara só os itens parecidos e devolve os achados, cada um com os itens e as versões que leu, a gravidade, a explicação e, quando há, uma correção sugerida. `ai.audit_chat` é uma mensagem de uma pessoa ao auditor: viaja na fila de pedidos e devolve a resposta, os itens citados e, às vezes, uma proposta no formato de um achado. Nenhum dos dois escreve a cópia de busca, e a correção é só uma proposta: quem decide é o backend. Formatos: seção "Auditor da base de conhecimento" do contrato; funcionamento: `docs/architecture/rag.md`, "The auditor of the knowledge base".
 
 ### Ordem dos callbacks numa execução típica
 

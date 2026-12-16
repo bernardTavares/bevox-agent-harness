@@ -497,6 +497,149 @@ excerpt.
   judge's. This is not checked when the process starts: without one, the
   round fails with `llm_failed`.
 
+## The auditor of the knowledge base (contract 1.6.0)
+
+Two more kinds of request look for problems **between** the items of one
+organization's FAQ: two items that contradict each other, that overlap, or
+that are ambiguous together. Both call a language model and neither writes
+the search copy. The shapes are in `openapi/agent-harness-v1.yaml` (section
+"Auditor da base de conhecimento") and in `src/knowledge/messages.ts`.
+
+| Kind            | What it does                                                             | Queue    | Model calls                         |
+| --------------- | ------------------------------------------------------------------------ | -------- | ----------------------------------- |
+| `ai.audit`      | The report: compares the items that are alike and answers the findings   | batch    | One per group of similar items      |
+| `ai.audit_chat` | One message of a person to the auditor, answered from the items it shows | requests | One (one more if out of the format) |
+
+| Module                                    | Responsibility                                                          |
+| ----------------------------------------- | ----------------------------------------------------------------------- |
+| `src/knowledge/tasks/audit.ts`            | `ai.audit`: the report                                                  |
+| `src/knowledge/tasks/audit-neighbours.ts` | What a report reads, and which items are neighbours of which            |
+| `src/knowledge/tasks/audit-groups.ts`     | The groups of a report, pure functions                                  |
+| `src/knowledge/tasks/audit-chat.ts`       | `ai.audit_chat`: the conversation                                       |
+| `src/knowledge/tasks/audit-finding.ts`    | What is kept of a finding and of its fix: the rules the two tasks share |
+
+**A finding** is the same object in the two results: a `type`
+(`contradiction`, `overlap` or `ambiguity`), a `severity` (`high`, `medium`
+or `low`), the `items` it is about (2 to 6, each with the version that was
+read), an `explanation` and a `fix`, which is null or one of two kinds:
+`rewrite` (a new question and answer for one item) or `merge` (one unified
+question and answer for the item that stays, and the items to archive). A
+fix is a proposal: the harness writes nothing, and the backend decides what
+to do with it.
+
+**What a report reads.** The request names the published items, each at the
+version the backend holds as published, and does not send their text: the
+report reads it from the search copy, which is what the agent answers from.
+The reader of the copy says at which version it holds an item (the
+`version_id` in the metadata of its chunks). A published item the copy does
+not hold, or holds at another version, is left out and counted in `skipped`.
+The items in review were never published, so the copy does not have them:
+they travel with their text, and the text audited is the one the index would
+hold for them. A document of the copy that the request does not name is
+never read and never compared.
+
+**Only items that are alike are compared.** Each item is embedded with the
+embedder of the index (a published text is in its cache already) and gets
+its neighbours: among the published items by the vector search of the copy,
+the item itself left out, four searches in flight at a time; among the items
+in review in memory, with the same measure. A neighbour counts at or above a
+floor (`KNOWLEDGE_AUDIT_MIN_SIMILARITY`, default 0.5) and an item keeps its 5
+best. A group is one item and its neighbours, 2 to 6 items. The groups are
+made nearest first, and one is made only when it brings together two items
+that no earlier group did. A report shows at most
+`KNOWLEDGE_AUDIT_MAX_GROUPS` groups (default 200) and counts the others in
+`groups_left_out`. With fewer than 2 items read, or with no two items alike,
+no model is called.
+
+**One call per group**, a few at a time (`KNOWLEDGE_AUDIT_PARALLELISM`,
+default 4), with the model of the tasks (`KNOWLEDGE_TASK_MODEL`). The items
+go in delimited blocks, each with its id: whether it is published or in
+review, whether it is sensitive, its question and its text. The model
+answers at most 5 findings for a group.
+
+**The model writes; the code decides what is kept** (`audit-finding.ts`):
+
+- an id that is not of an item the model was shown is dropped from the
+  finding, and a finding left with fewer than 2 items, or with no
+  explanation, is dropped;
+- an explanation is cut at 500 characters;
+- a fix loses, and its finding stays with `fix: null`, when it names an item
+  its finding is not about, when its question or answer is empty or over the
+  limit of an item, when it rewrites an item in review or merges into one,
+  when it merges a sensitive item with one that is not, or when the contract
+  refuses it (a merge that archives nothing, or that archives the item it
+  keeps). A merge may archive an item in review;
+- the same finding from two groups (the same type about the same items)
+  counts once;
+- a report carries 200 findings at most, the most severe first, and
+  `findings_left_out` counts the rest.
+
+**The conversation.** One request is one message and gets one answer. The
+model is shown the items the person named (up to 10, read from the copy; one
+the copy does not hold is left out) and then the published items most like
+the message, up to 20 items in all, plus the earlier messages the request
+carries. It answers from those items alone, says so when they do not answer
+what was asked, and names the items the answer is about (`cited_item_ids`;
+an id that was not shown is dropped). It may bring one `proposal`, which is
+a finding and is kept by the same rules, with each item at the version the
+copy holds. A proposal never costs the answer: one that is not shaped like a
+finding, one the rules drop, and one that names an item whose version the
+copy does not know become `proposal: null`, and the answer stays. With no
+item to show the model is still called, and says that the base has nothing
+about it.
+
+**Content is data.** The items, the earlier messages and the new message go
+in the user message, each in its own delimited block, and the system prompt
+of each task is fixed text.
+
+```env
+KNOWLEDGE_AUDIT_MIN_SIMILARITY=0.5
+KNOWLEDGE_AUDIT_MAX_GROUPS=200
+KNOWLEDGE_AUDIT_PARALLELISM=4
+```
+
+`KNOWLEDGE_AUDIT_MIN_SIMILARITY` is the floor of a neighbour, from 0 to 1: a
+lower floor makes more groups, so more model calls.
+`KNOWLEDGE_AUDIT_MAX_GROUPS` is how many groups one report shows to the
+model, and `KNOWLEDGE_AUDIT_PARALLELISM` how many of them at a time (1 to
+16). With `KNOWLEDGE_BATCH_WORKER_CONCURRENCY` reports running at once, the
+model calls in flight are at most the product of the two. The conversation
+has no setting of its own.
+
+**Failures.** A copy that cannot be read is `store_failed`; a vector that
+cannot be made, or a search that cannot be run, is `embedding_failed`; a
+model call that failed after the retries of the gateway is `llm_failed`; an
+answer out of the format twice is `llm_invalid_output`. One failure fails
+the whole report: no further group is started and nothing partial is
+returned. `usage` adds up every call, and goes on a failed result too.
+
+**Logs** carry ids of the request, the kind, counts, tokens, the model and
+codes. They never carry a question, an answer, a message, an explanation or
+a fix, nor the id of an item.
+
+**Known limits.**
+
+- A report of 2,000 published items makes one vector search for each chunk
+  of each item (some 2,200, four at a time) and up to 200 model calls, 400 if
+  every group has to be asked again. Producers should give it a deadline of
+  minutes and send it with one attempt.
+- The vector search filters by organization after it finds the nearest
+  chunks, and documents the request does not name still take places in what
+  it returns. An item can come out with fewer neighbours than it has; never
+  with one that is not of the report.
+- Of one answer only the first 5 findings are read; a model that writes more
+  loses the rest, and they are not counted in `findings_left_out`.
+- A published item whose answer is long may be cut into chunks differently
+  from how the index cut it, and is then embedded again. This costs money,
+  not correctness.
+- The id of a published item is matched as the copy stores it: one the
+  request spells in another letter case is skipped and counted.
+- The floor of similarity is one number for every organization and every
+  language. Too low, a report pays for groups with nothing to find; too
+  high, it misses a contradiction between items that are worded differently.
+- The conversation sees only what is published: an item in review, or a
+  pending change, is not in the search copy.
+
 ## search-faq schema versioning
 
 `search-faq` result schema bumped to `schema_version: 2`. Consumers can
