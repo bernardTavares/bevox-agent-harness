@@ -68,6 +68,15 @@ tem a rodada respondendo com o modelo do perfil, não com aquele. Id de modelo s
 prefixo de provedor cai no modelo padrão do processo: configurar sempre com
 prefixo.
 
+O auditor da base (`src/knowledge/tasks/audit.ts` e `audit-chat.ts`, contrato
+1.6.0) é da mesma família e usa o modelo das tarefas (`KNOWLEDGE_TASK_MODEL`):
+o relatório faz uma chamada por grupo de itens parecidos (propósito
+`knowledge:audit`), algumas por vez (`KNOWLEDGE_AUDIT_PARALLELISM`), e a
+conversa faz uma por mensagem (`knowledge:audit:chat`). As duas mensagens de
+sistema são texto fixo; os itens, o histórico e a mensagem da pessoa vão como
+dado delimitado na mensagem de usuário. O que o modelo escreve passa pelas
+regras de `audit-finding.ts` antes de virar resultado.
+
 O esforço de raciocínio só é enviado pelo adaptador do protocolo OpenAI, em
 `complete()`: como `reasoning_effort` no endpoint nativo e como objeto
 `reasoning` em endpoint compatível.

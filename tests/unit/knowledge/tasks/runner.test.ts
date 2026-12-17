@@ -90,6 +90,8 @@ describe("runStructuredTask: a good answer", () => {
       generate: "knowledge:generate",
       evaluateAnswer: "knowledge:evaluate:answer",
       evaluateJudge: "knowledge:evaluate:judge",
+      audit: "knowledge:audit",
+      auditChat: "knowledge:audit:chat",
     });
   });
 

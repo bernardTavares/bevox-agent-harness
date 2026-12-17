@@ -49,6 +49,6 @@ backend ──(BullMQ job)──► harness ──tools──► (calendar, mess
 ## Estrutura
 
 - `references/mcp-tools.md` — tools do MCP server do harness
-- `references/execution-payload.md` — schema do payload BullMQ; `knowledge_gaps` e `sensitive_topic` no `/complete`; filas de conhecimento (contrato 1.3.0), as tarefas que chamam um modelo (1.4.0) e a fila longa, com as perguntas de teste e as rodadas de avaliação (1.5.0)
+- `references/execution-payload.md` — schema do payload BullMQ; `knowledge_gaps` e `sensitive_topic` no `/complete`; filas de conhecimento (contrato 1.3.0), as tarefas que chamam um modelo (1.4.0), a fila longa, com as perguntas de teste e as rodadas de avaliação (1.5.0), e o auditor da base, com o relatório e a conversa (1.6.0)
 - `references/error-codes.md` — códigos de erro padronizados
 - `references/heartbeat.md` — como ler quais instâncias do harness estão vivas

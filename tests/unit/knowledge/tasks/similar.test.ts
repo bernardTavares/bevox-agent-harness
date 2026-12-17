@@ -36,6 +36,7 @@ function item(itemId: string, over: Partial<FaqItemContent> = {}): FaqItemConten
     question: `Question of ${itemId.slice(0, 1)}?`,
     content: `Question of ${itemId.slice(0, 1)}?\nAnswer of ${itemId.slice(0, 1)}.`,
     sensitive: false,
+    versionId: "v",
     ...over,
   };
 }

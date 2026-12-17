@@ -1,5 +1,5 @@
 /**
- * The knowledge queues (contract 1.5.0): the worker that consumes the
+ * The knowledge queues (contract 1.6.0): the worker that consumes the
  * requests queue, the worker that consumes the batch queue and the producer
  * of the results queue.
  *
@@ -29,11 +29,17 @@
  *    model twice, and another attempt would pay for the same answer;
  *  - an `ai.*` request in a worker with no model for the tasks: `failed`
  *    with `llm_failed`, at once, and the job fails without retry.
+ * Every kind of the contract runs: the two of the auditor (contract 1.6.0)
+ * as the others, the report (`ai.audit`) as a long kind and the conversation
+ * (`ai.audit_chat`) as a short one.
  *
  * `usage` goes on the result whenever a model answered, with `done` and with
  * `failed`. It is what the attempt that produced the result used. An
  * evaluation round (`ai.evaluate`) calls two models: its usage names the one
- * that answered and adds up the calls of both.
+ * that answered and adds up the calls of both. An audit report (`ai.audit`)
+ * adds up one call for each group of items it showed to the model. A
+ * conversation with the auditor (`ai.audit_chat`) makes one call, and one
+ * more when the first answer was out of the format.
  *
  * A result that cannot be published fails the job, which is retried: an
  * operation on the copy is idempotent, and a task runs again.
@@ -61,6 +67,8 @@ import {
   KNOWLEDGE_AI_KINDS,
   KNOWLEDGE_ERROR_MESSAGES,
   KNOWLEDGE_REQUEST_KINDS,
+  aiAuditChatResultSchema,
+  aiAuditResultSchema,
   aiEvaluateResultSchema,
   aiGenerateQuestionsResultSchema,
   aiSuggestAnswerResultSchema,
@@ -309,7 +317,11 @@ function checked<R>(schema: z.ZodType<R>, outcome: KnowledgeTaskOutcome<unknown>
   return parsed.data;
 }
 
-/** Runs the task of the kind and returns the `result` of a done message, its counts and the usage. */
+/**
+ * Runs the task of the kind and returns the `result` of a done message, its
+ * counts and the usage. Every `ai.*` kind has its case: one that had none
+ * would not compile, since the function would end without an outcome.
+ */
 async function runTask(tasks: KnowledgeTasks, request: KnowledgeAiRequest): Promise<Outcome> {
   const organizationId = request.organization_id;
   switch (request.kind) {
@@ -378,6 +390,39 @@ async function runTask(tasks: KnowledgeTasks, request: KnowledgeAiRequest): Prom
         judged: evaluated.filter((entry) => entry.judged).length,
         changes: request.payload.mode === "review" ? request.payload.changes.length : 0,
         model_calls: outcome.calls ?? 0,
+      };
+      return { result, counts, ...usageOn(outcome.usage) };
+    }
+    case "ai.audit": {
+      const outcome = await tasks.audit(organizationId, request.payload);
+      const result = checked(aiAuditResultSchema, outcome);
+      // Counts only: the items in review, the explanations and the fixes are
+      // in the request and in the result, never in the log, and neither are
+      // the ids of the items, which a report has by the thousand.
+      const counts = {
+        published: request.payload.published.length,
+        in_review: request.payload.in_review.length,
+        audited: result.audited,
+        skipped: result.skipped,
+        groups: result.groups,
+        groups_left_out: result.groups_left_out,
+        findings: result.findings.length,
+        findings_left_out: result.findings_left_out,
+        model_calls: outcome.calls ?? 0,
+      };
+      return { result, counts, ...usageOn(outcome.usage) };
+    }
+    case "ai.audit_chat": {
+      const outcome = await tasks.auditChat(organizationId, request.payload);
+      const result = checked(aiAuditChatResultSchema, outcome);
+      // Counts only: how many items the model was shown, how many the answer
+      // names and whether it proposes a finding. The message, the earlier
+      // messages, the answer and the proposal are in the request and in the
+      // result, never in the log, and neither is the id of an item.
+      const counts = {
+        shown: outcome.shown,
+        cited: result.cited_item_ids.length,
+        proposal: result.proposal !== null,
       };
       return { result, counts, ...usageOn(outcome.usage) };
     }
@@ -468,8 +513,10 @@ export function createKnowledgeProcessor(
       // The request is answered at once and is not retried: another attempt
       // would end the same way. The log carries ids and the kind, never the
       // payload: the text of an `ai.triage` is customer speech, and the items
-      // of an `ai.generate_questions` and the questions, the references, the
-      // changes and the agent configuration of an `ai.evaluate` are content.
+      // of an `ai.generate_questions`, the questions, the references, the
+      // changes and the agent configuration of an `ai.evaluate`, the items
+      // in review of an `ai.audit` and the messages of an `ai.audit_chat`
+      // are content.
       const fields = {
         job_id: job.id,
         request_id: request.request_id,

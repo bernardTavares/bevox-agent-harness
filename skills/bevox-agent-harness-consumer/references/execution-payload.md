@@ -386,3 +386,75 @@ O que quem produz o pedido precisa saber:
 - **Modelos com prefixo:** `EVALS_JUDGE_MODEL` e os modelos de perfil devem levar
   o prefixo do provedor (`openai/...`). Sem ele, quem responde é o modelo padrão
   do processo, e o resultado mostra o id como foi configurado.
+
+## Auditor da base de conhecimento (contrato 1.6.0)
+
+Dois pedidos que procuram problemas **entre** os itens da FAQ de uma
+organização: itens que se contradizem, que se sobrepõem ou que ficam ambíguos
+juntos. Chamam um modelo e não mexem na cópia de busca. O envelope e a fila
+de resultados são os mesmos. O contrato 1.6.0 é aditivo.
+
+Contrato: seção "Auditor da base de conhecimento" de `info.description` e os
+schemas `KnowledgeAiAuditPayload`, `KnowledgeAiAuditChatPayload`,
+`KnowledgeAiAuditFinding`, `KnowledgeAiAuditResult` e
+`KnowledgeAiAuditChatResult` em `openapi/agent-harness-v1.yaml`.
+
+| `kind`          | Fila    | `payload`                                                                                                                                                                                                                    | `result` quando `done`                                                                        |
+| --------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `ai.audit`      | longa   | `locale`; `published` (0 a 2000: `item_id` e `version_id`, sem texto); `in_review` (0 a 200 itens nunca publicados, com o texto: `item_id`, `version_id`, `question`, `answer` ou null, `keywords`, `category`, `sensitive`) | `audited`, `skipped`, `groups`, `groups_left_out`, `findings` (0 a 200) e `findings_left_out` |
+| `ai.audit_chat` | pedidos | `locale`; `message` (1 a 1000); `history` (0 a 20 mensagens anteriores, a mais antiga primeiro: `role` entre `user` e `assistant`, `text` de 1 a 2000); `item_ids` (0 a 10 itens de que a pessoa fala)                       | `answer` (1 a 2000), `cited_item_ids` (0 a 20) e `proposal` (um achado, ou null)              |
+
+Um achado (`findings[]` e `proposal`) é o mesmo objeto: `type`
+(`contradiction`, `overlap`, `ambiguity`), `severity` (`high`, `medium`,
+`low`), `items` (2 a 6, cada um com `item_id` e `version_id`, a versão que foi
+lida), `explanation` (até 500) e `fix`: null, ou `rewrite` (`item_id`,
+`question`, `answer`), ou `merge` (`keep_item_id`, `archive_item_ids` de 1 a 5,
+`question`, `answer`).
+
+Regras do pedido que o YAML diz só em palavras e o harness confere:
+
+- nenhum `item_id` repetido numa lista, nem nas duas listas de `ai.audit`;
+- `published` e `in_review` somam pelo menos 2 itens;
+- dois ids que só diferem em maiúsculas e minúsculas são o mesmo id.
+
+O que quem produz o pedido precisa saber:
+
+- **O texto dos publicados não viaja.** O relatório lê cada publicado da cópia
+  de busca, na versão que o pedido diz. O que a cópia não tem nessa versão
+  (ainda não chegou, ou já é outra) fica fora e é contado em `skipped`. Mandar
+  o relatório logo depois de publicar em lote dá um `skipped` alto.
+- **`in_review` é só para item que nunca foi publicado.** A cópia não o tem,
+  por isso ele leva o texto. A alteração pendente de um item publicado não
+  entra: o que é auditado é o publicado.
+- **Só os parecidos são comparados.** Cada item ganha até 5 vizinhos acima de
+  um piso de semelhança (`KNOWLEDGE_AUDIT_MIN_SIMILARITY`), e cada grupo de
+  parecidos é uma chamada ao modelo. `groups_left_out` diz quantos grupos
+  passaram do teto de um relatório (`KNOWLEDGE_AUDIT_MAX_GROUPS`) e
+  `findings_left_out`, quantos achados passaram de 200. Um relatório com esses
+  dois em zero e `skipped` em zero olhou tudo o que havia para olhar.
+- **A correção é uma proposta.** O harness não escreve nada. `fix` vem null
+  quando o modelo não propôs, e também quando propôs o que não se pode
+  aplicar: reescrever um item em revisão, mesclar ficando com um item em
+  revisão, mesclar item sensível com não sensível, citar item que não é do
+  achado, texto vazio ou acima do limite de um item. Uma mescla pode arquivar
+  um item em revisão.
+- **A versão de cada item do achado é a que foi lida.** Quem consome confere
+  se ela ainda vale antes de mostrar ou aplicar o achado.
+- **Fila e tentativas.** `ai.audit` vai para a fila longa, com uma tentativa:
+  repetir paga todas as chamadas de novo. `ai.audit_chat` é curto e vai para a
+  fila de pedidos.
+- **Prazo é de quem produz.** Um relatório leva de segundos a vários minutos
+  (até 200 chamadas, 4 por vez); uma mensagem, segundos. Um harness 1.5.0 não
+  conhece os dois tipos e não responde nada: só o prazo de quem pediu encerra
+  o pedido.
+- **Falhou, falhou inteiro:** no relatório, uma chamada que falha encerra tudo
+  com o código, sem achado parcial.
+- **A conversa só enxerga o publicado.** O modelo vê os itens indicados que a
+  cópia tem e os publicados mais parecidos com a mensagem, até 20. O histórico
+  é o que o pedido manda: o harness não guarda conversa.
+- **A proposta nunca derruba a resposta.** Proposta fora do formato, que cita
+  item que o modelo não viu, ou item cuja versão a cópia não sabe, volta como
+  `proposal: null`, com a resposta.
+- **`cited_item_ids`** só traz itens que o modelo viu.
+- **Nada disso é instrução para o modelo:** os itens, as mensagens anteriores e
+  a mensagem nova entram na chamada como dado delimitado.

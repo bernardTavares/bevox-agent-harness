@@ -209,6 +209,16 @@ interface RagParts {
  * searches the copy with the embedder and the vector store of the search,
  * and cuts a pending change with the chunker of the index worker.
  *
+ * The report of the auditor (contract 1.6.0) calls the model of the tasks,
+ * over their gateway, and reads the published items with their store. To
+ * find the items that are alike it gets the embedder and the vector store of
+ * the search and the chunker of the index worker too, and its three numbers:
+ * the floor of a neighbour (KNOWLEDGE_AUDIT_MIN_SIMILARITY), the groups of
+ * one report (KNOWLEDGE_AUDIT_MAX_GROUPS) and the model calls it has in
+ * flight (KNOWLEDGE_AUDIT_PARALLELISM). The conversation with the auditor
+ * (contract 1.6.0) is a short task: it needs the gateway, the retriever and
+ * the store of the tasks, and nothing of its own.
+ *
  * With no credentials for the provider of the task model there are no tasks
  * at all: the worker still keeps the search copy, and answers a request of
  * an `ai.*` kind `failed` with `llm_failed`, at once, instead of failing
@@ -248,6 +258,14 @@ function initKnowledgeTasks(
       defaults: { topK: env.RAG_TOP_K_DEFAULT, minScore: env.RAG_MIN_SCORE },
       parallelism: env.KNOWLEDGE_EVALUATION_PARALLELISM,
     },
+    audit: {
+      embedder: rag.embedder,
+      vectorStore: rag.vectorStore,
+      chunker,
+      minSimilarity: env.KNOWLEDGE_AUDIT_MIN_SIMILARITY,
+      maxGroups: env.KNOWLEDGE_AUDIT_MAX_GROUPS,
+      parallelism: env.KNOWLEDGE_AUDIT_PARALLELISM,
+    },
   });
   return { tasks, model };
 }
@@ -257,12 +275,14 @@ function initKnowledgeTasks(
  * keeps the search copy of the FAQ in step with what the backend publishes
  * (upsert, delete, reconcile) and answers each request on the results queue.
  * Since contract 1.4.0 the same worker runs the tasks that call a model
- * (suggest an answer, validate an item, triage a search), which read the
- * copy and never write it.
+ * (suggest an answer, validate an item, triage a search and, since contract
+ * 1.6.0, answer a message to the auditor), which read the copy and never
+ * write it.
  *
  * Contract 1.5.0 — a second worker, with the same processor, consumes the
- * batch queue: the long requests (test questions, evaluation rounds) run
- * there with a concurrency of their own, away from the short ones.
+ * batch queue: the long requests (test questions, evaluation rounds and,
+ * since contract 1.6.0, the reports of the auditor) run there with a
+ * concurrency of their own, away from the short ones.
  *
  * Opt-in via KNOWLEDGE_REQUESTS_ENABLED=true. The worker writes the tables
  * the retriever reads, with the retriever's embedder and pool, so it needs
@@ -289,8 +309,9 @@ function initKnowledgeRequests(ctx: BootstrapContext, rag: RagParts | undefined)
 
   // One store for the index, which writes the copy, and for the tasks, which read it.
   const store = new PgFaqIndexStore(ctx.db);
-  // The chunker of the CLI ingest, with its defaults. One for the index and
-  // for the evaluation rounds: a pending change is cut as a published item is.
+  // The chunker of the CLI ingest, with its defaults. One for the index, for
+  // the evaluation rounds and for the audit reports: a pending change and an
+  // item in review are cut as a published item is.
   const chunker = new RecursiveChunker();
   const indexer = new FaqKnowledgeIndexer({ store, chunker, embedder: rag.embedder });
   const { tasks, model: taskModel } = initKnowledgeTasks(store, rag, chunker, logger);
@@ -346,7 +367,8 @@ export function buildStages(ctx: BootstrapContext): BootstrapStage[] {
   // Set by `init-rag` and read by `init-knowledge-requests`: the index is
   // written with the embedder the search reads with, never a second one, the
   // tasks that call a model find published items with the same retriever, and
-  // an evaluation round searches with the same embedder and vector store.
+  // an evaluation round and an audit report search with the same embedder and
+  // vector store.
   let rag: RagParts | undefined;
 
   return [

@@ -78,6 +78,9 @@ const FLAGS = [
   "KNOWLEDGE_BATCH_WORKER_CONCURRENCY",
   "KNOWLEDGE_TASK_MODEL",
   "KNOWLEDGE_EVALUATION_PARALLELISM",
+  "KNOWLEDGE_AUDIT_MIN_SIMILARITY",
+  "KNOWLEDGE_AUDIT_MAX_GROUPS",
+  "KNOWLEDGE_AUDIT_PARALLELISM",
   "EVALS_JUDGE_MODEL",
   "RAG_MIN_SCORE",
   "RAG_TOP_K_DEFAULT",
@@ -120,6 +123,8 @@ describe("bootstrap stage init-knowledge-requests", () => {
     triage: vi.fn(),
     generateQuestions: vi.fn(),
     evaluate: vi.fn(),
+    audit: vi.fn(),
+    auditChat: vi.fn(),
   };
 
   /** The keys the process has: an obviously fake one for each provider named. */
@@ -439,6 +444,68 @@ describe("bootstrap stage init-knowledge-requests", () => {
       judgeModel: "openai/gpt-4o",
       defaultModel: "openai/gpt-4o-mini",
     });
+  });
+
+  it("enabled: an audit report gets the embedder and the vector store of the search, the chunker of the index and its three numbers", async () => {
+    setFlags({ KNOWLEDGE_REQUESTS_ENABLED: "true", RAG_ENABLED: "true" });
+    const { ctx, db } = makeContext();
+    const stages = buildStages(ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    const audit = deps["audit"] as Record<string, unknown>;
+    const retriever = getRetriever() as unknown as { embedder: unknown; store: unknown };
+    const indexer = workerOptions()["indexer"] as unknown as { chunker: unknown; store: unknown };
+    // What `init-rag` made: the vectors of a report compare with the ones of the copy.
+    expect(audit["embedder"]).toBe(retriever.embedder);
+    expect(audit["embedder"]).toBeInstanceOf(CachingEmbedder);
+    expect(audit["vectorStore"]).toBe(retriever.store);
+    expect(audit["vectorStore"]).toBeInstanceOf(PgVectorStore);
+    expect((audit["vectorStore"] as { pool: unknown }).pool).toBe(db);
+    // An item is cut as the index worker cut it: the very same chunker.
+    expect(audit["chunker"]).toBe(indexer.chunker);
+    expect(audit["chunker"]).toBeInstanceOf(RecursiveChunker);
+    // The three numbers, at their defaults.
+    expect(audit["minSimilarity"]).toBe(0.5);
+    expect(audit["maxGroups"]).toBe(200);
+    expect(audit["parallelism"]).toBe(4);
+    // The report reads the items with the store of the tasks and calls their
+    // gateway: it is given no other.
+    expect(Object.keys(audit).sort()).toEqual([
+      "chunker",
+      "embedder",
+      "maxGroups",
+      "minSimilarity",
+      "parallelism",
+      "vectorStore",
+    ]);
+    expect(deps["store"]).toBe(indexer.store);
+    expect(deps["gateway"]).toBe(fakeGateway);
+    expect(gatewayMock.createLLMGateway).toHaveBeenCalledTimes(1);
+  });
+
+  it("enabled: the three numbers of an audit report come from the environment", async () => {
+    setFlags({
+      KNOWLEDGE_REQUESTS_ENABLED: "true",
+      RAG_ENABLED: "true",
+      KNOWLEDGE_AUDIT_MIN_SIMILARITY: "0.72",
+      KNOWLEDGE_AUDIT_MAX_GROUPS: "40",
+      KNOWLEDGE_AUDIT_PARALLELISM: "2",
+      // The numbers of the search and of a round are not the ones of a report.
+      RAG_MIN_SCORE: "0.65",
+      KNOWLEDGE_EVALUATION_PARALLELISM: "9",
+    });
+    const stages = buildStages(makeContext().ctx);
+
+    await stageOf(stages, "init-rag").execute();
+    await stageOf(stages, "init-knowledge-requests").execute();
+
+    const deps = tasksMock.createKnowledgeTasks.mock.calls[0]![0] as Record<string, unknown>;
+    expect(deps["audit"]).toMatchObject({ minSimilarity: 0.72, maxGroups: 40, parallelism: 2 });
+    expect(deps["minScore"]).toBe(0.65);
+    expect(deps["evaluation"]).toMatchObject({ parallelism: 9 });
   });
 
   it("enabled: an evaluation round gets a factory of gateways, and none is made until a round asks", async () => {

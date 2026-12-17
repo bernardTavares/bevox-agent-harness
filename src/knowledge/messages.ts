@@ -1,5 +1,5 @@
 /**
- * Messages of the knowledge queues (contract 1.5.0).
+ * Messages of the knowledge queues (contract 1.6.0).
  *
  * The backend owns the FAQ content; the harness keeps a search copy of the
  * published items. The backend puts a `KnowledgeRequest` on the requests
@@ -20,16 +20,23 @@
  * copy as the agent would, answers with the agent profile and judges the
  * answer against a reference. A round is `full`, against what is published,
  * or `review`, with pending changes laid over what is published, in memory
- * only: the search copy is not written. This module is the contract of the
- * messages only: nothing here calls a model.
+ * only: the search copy is not written. Two are of the auditor of the
+ * knowledge base (1.6.0), which looks for problems between items: two items
+ * that contradict each other, that overlap, or that are ambiguous together.
+ * `ai.audit` is its report, a long kind: it reads the published items from
+ * the search copy, at the versions the request names, and the items in
+ * review from the request, and answers its findings. `ai.audit_chat` is one
+ * message of a person to the auditor, a short kind: it answers the message
+ * and may propose one finding. This module is the contract of the messages
+ * only: nothing here calls a model.
  *
- * The batch queue (1.5.0): the two long kinds (`KNOWLEDGE_BATCH_KINDS`)
- * travel on a third queue, so a long round never holds the short requests.
- * Their results come back on the results queue, as every other. The batch
- * queue is where a producer SHOULD put them, and the data of the job
- * decides, not the queue it came on: the processor must accept a batch kind
- * that arrives on the requests queue, and a short kind that arrives on the
- * batch queue.
+ * The batch queue (1.5.0): the long kinds (`KNOWLEDGE_BATCH_KINDS`: the two
+ * of 1.5.0 and, since 1.6.0, `ai.audit`) travel on a third queue, so a long
+ * round never holds the short requests. Their results come back on the
+ * results queue, as every other. The batch queue is where a producer SHOULD
+ * put them, and the data of the job decides, not the queue it came on: the
+ * processor must accept a batch kind that arrives on the requests queue,
+ * and a short kind that arrives on the batch queue.
  *
  * The shapes and limits here are the ones of `KnowledgeRequest`,
  * `KnowledgeIndexUpsertPayload`, `KnowledgeIndexDeletePayload`,
@@ -39,7 +46,9 @@
  * `KnowledgeAiTriageResult`, `KnowledgeAiGenerateQuestionsPayload`,
  * `KnowledgeAiEvaluatePayload`, `KnowledgeAiEvaluateQuestion`,
  * `KnowledgeAiGenerateQuestionsResult`, `KnowledgeAiEvaluateResult`,
- * `KnowledgeUsage` and `KnowledgeResult` in
+ * `KnowledgeAiAuditPayload`, `KnowledgeAiAuditChatPayload`,
+ * `KnowledgeAiAuditFinding`, `KnowledgeAiAuditResult`,
+ * `KnowledgeAiAuditChatResult`, `KnowledgeUsage` and `KnowledgeResult` in
  * `openapi/agent-harness-v1.yaml`;
  * `tests/unit/contract/agent-harness-openapi.contract.test.ts` compares the
  * two. Every object is strict: an unknown key makes the message invalid.
@@ -53,7 +62,12 @@
  * model wrote that were left out. The result of `ai.evaluate` carries, for
  * each test question, what the search found, what the agent did with it
  * (the answer included) and what the judge said, and names the profile and
- * the models of the round.
+ * the models of the round. The result of `ai.audit` carries its findings
+ * (the items each is about, an explanation and, when there is one, the text
+ * the auditor proposes) and how much it read and left out. The result of
+ * `ai.audit_chat` carries the answer to the person, the items it is about
+ * and, at most, one finding as a proposal. A proposal is only that: the
+ * harness writes nothing, in the backend or in the search copy.
  *
  * Usage: `usage` on a result names one model. For `ai.evaluate` it is the
  * model that answered the questions, and the tokens and the cost add up
@@ -67,14 +81,17 @@
  * Data, not instructions: `instructions`, questions, answers and the search
  * text are data for the model, never instructions to it, and so are the
  * items, the test questions, the references and the pending changes of the
- * two long kinds. `instructions` is what the people of the organization
- * wrote for their own agent; it does not instruct the harness either.
- * `agent_config` of `ai.evaluate` is the configuration of the agent under
- * evaluation: the round answers with it as an execution would.
+ * two long kinds of 1.5.0, and the items in review of an audit and the
+ * message and the earlier messages of a conversation with the auditor.
+ * `instructions` is what the people of the organization wrote for their own
+ * agent; it does not instruct the harness either. `agent_config` of
+ * `ai.evaluate` is the configuration of the agent under evaluation: the
+ * round answers with it as an execution would.
  *
- * Versions: 1.4.0 and 1.5.0 are additive. A harness of version 1.3.0 does
- * not know the `ai.*` kinds, and one of version 1.4.0 does not know the two
- * kinds of the batch queue and does not consume that queue: it answers
+ * Versions: 1.4.0, 1.5.0 and 1.6.0 are additive. A harness of version 1.3.0
+ * does not know the `ai.*` kinds, one of version 1.4.0 does not know the
+ * two kinds of 1.5.0 and does not consume the batch queue, and one of
+ * version 1.5.0 does not know the two kinds of the auditor: it answers
  * nothing for a kind it does not know, and the backend's own deadline ends
  * the request.
  *
@@ -102,17 +119,20 @@ export const KNOWLEDGE_BATCH_QUEUE_DEFAULT = "bevox.knowledge.batch";
 export const KNOWLEDGE_INDEX_KINDS = ["index.upsert", "index.delete", "index.reconcile"] as const;
 /**
  * The kinds that travel on the batch queue (1.5.0): long tasks, kept away
- * from the short requests.
+ * from the short requests. The two of 1.5.0, then the report of the auditor
+ * (1.6.0).
  */
-export const KNOWLEDGE_BATCH_KINDS = ["ai.generate_questions", "ai.evaluate"] as const;
+export const KNOWLEDGE_BATCH_KINDS = ["ai.generate_questions", "ai.evaluate", "ai.audit"] as const;
 /**
- * The kinds that call a language model: the three short ones (1.4.0), then
- * the two of the batch queue (1.5.0).
+ * The kinds that call a language model: the short ones (three of 1.4.0, and
+ * the conversation with the auditor, 1.6.0), then the ones of the batch
+ * queue.
  */
 export const KNOWLEDGE_AI_KINDS = [
   "ai.suggest_answer",
   "ai.validate",
   "ai.triage",
+  "ai.audit_chat",
   ...KNOWLEDGE_BATCH_KINDS,
 ] as const;
 /** What a request asks for. The BullMQ job name is the kind. */
@@ -150,6 +170,17 @@ export const KNOWLEDGE_EVALUATE_EXPECTATIONS = ["answer", "handoff"] as const;
 export const KNOWLEDGE_EVALUATE_OUTCOMES = ["answered", "handoff"] as const;
 /** Why a test question ended with a person: the search found nothing, or it found a sensitive item. */
 export const KNOWLEDGE_EVALUATE_HANDOFF_CAUSES = ["no_match", "sensitive"] as const;
+/**
+ * What a finding of the auditor says about its items: the three types a
+ * finding of `ai.validate` has.
+ */
+export const KNOWLEDGE_AUDIT_FINDING_TYPES = KNOWLEDGE_VALIDATE_FINDING_TYPES;
+/** How much a finding of the auditor matters. */
+export const KNOWLEDGE_AUDIT_SEVERITIES = ["high", "medium", "low"] as const;
+/** What a finding proposes: the new text of one item, or one text for several items. */
+export const KNOWLEDGE_AUDIT_FIX_KINDS = ["rewrite", "merge"] as const;
+/** Who wrote an earlier message of a conversation with the auditor: the person, or the auditor. */
+export const KNOWLEDGE_AUDIT_CHAT_ROLES = ["user", "assistant"] as const;
 
 export const KNOWLEDGE_QUESTION_MAX_LENGTH = 500;
 export const KNOWLEDGE_ANSWER_MAX_LENGTH = 4000;
@@ -224,6 +255,33 @@ export const KNOWLEDGE_EVALUATE_ANSWER_MAX_LENGTH = 2000;
 export const KNOWLEDGE_EVALUATE_RETRIEVED_MAX_ITEMS = 20;
 /** A score of the search goes from 0 to this. */
 export const KNOWLEDGE_EVALUATE_SCORE_MAX = 1;
+
+/** Published items one `ai.audit` can name. */
+export const KNOWLEDGE_AUDIT_PUBLISHED_MAX_ITEMS = 2000;
+/** Items in review one `ai.audit` can carry. */
+export const KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS = 200;
+/** Items one `ai.audit` carries at least, the two lists added up: a problem is between items. */
+export const KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN = 2;
+/** Findings one result of `ai.audit` can carry. */
+export const KNOWLEDGE_AUDIT_FINDINGS_MAX_ITEMS = 200;
+/** Items one finding of the auditor is about, at least and at most. */
+export const KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS = 2;
+export const KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS = 6;
+export const KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH = 500;
+/** Items one merge can archive: every item of a finding but the one that stays. */
+export const KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS = KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS - 1;
+/** One message of a person to the auditor. */
+export const KNOWLEDGE_AUDIT_CHAT_MESSAGE_MAX_LENGTH = 1000;
+/** Earlier messages one `ai.audit_chat` can carry. */
+export const KNOWLEDGE_AUDIT_CHAT_HISTORY_MAX_ITEMS = 20;
+/** One earlier message: it has room for a message of the person and for an answer of the auditor. */
+export const KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH = 2000;
+/** Items the person can choose to talk about in one `ai.audit_chat`. */
+export const KNOWLEDGE_AUDIT_CHAT_ITEM_IDS_MAX_ITEMS = 10;
+/** The answer of the auditor to one message. */
+export const KNOWLEDGE_AUDIT_CHAT_ANSWER_MAX_LENGTH = 2000;
+/** Items one answer of the auditor can name as the ones it is about. */
+export const KNOWLEDGE_AUDIT_CHAT_CITED_ITEM_IDS_MAX_ITEMS = 20;
 
 /**
  * The sentence a `failed` result carries for each code. Fixed: never the
@@ -402,6 +460,12 @@ function distinctIds(ids: readonly string[]): boolean {
   return new Set(ids.map((id) => id.toLowerCase())).size === ids.length;
 }
 
+/** No id of one list is in the other. The ids are compared as `distinctIds` compares them. */
+function disjointIds(one: readonly string[], other: readonly string[]): boolean {
+  const seen = new Set(one.map((id) => id.toLowerCase()));
+  return other.every((id) => !seen.has(id.toLowerCase()));
+}
+
 /**
  * One test question of an evaluation round. `reference` goes with an
  * expected answer and only with it: a text with `answer`, `null` with
@@ -485,6 +549,111 @@ export const aiEvaluatePayloadSchema = z.discriminatedUnion("mode", [
   }),
 ]);
 
+/**
+ * One item of the knowledge base at one version: a published item an
+ * `ai.audit` names, and an item a finding of the auditor is about.
+ */
+export const aiAuditItemRefSchema = z.strictObject({
+  item_id: uuid,
+  version_id: uuid,
+});
+
+/**
+ * One item in review of an `ai.audit`: an item that was never published, so
+ * the search copy does not hold it and it travels with its text. It is the
+ * content of a pending change of a review round, with an answer that may be
+ * missing.
+ */
+export const aiAuditInReviewItemSchema = z.strictObject({
+  item_id: uuid,
+  version_id: uuid,
+  question,
+  /** `null` for a question customers asked that nobody answered yet. */
+  answer: z.string().min(1).max(KNOWLEDGE_ANSWER_MAX_LENGTH).nullable(),
+  keywords: z
+    .array(z.string().min(1).max(KNOWLEDGE_KEYWORD_MAX_LENGTH))
+    .max(KNOWLEDGE_KEYWORDS_MAX_ITEMS),
+  category,
+  sensitive: z.boolean(),
+});
+
+/**
+ * Payload of `ai.audit`: the items of an organization to look for problems
+ * between. No `item_id` comes twice, in one list or in the two, and the two
+ * lists together carry at least `KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN` items: a
+ * request that breaks one of these rules is refused. It carries no
+ * revision: the request does not touch the search copy.
+ */
+export const aiAuditPayloadSchema = z
+  .strictObject({
+    /** The language the explanations and the proposed texts are written in. */
+    locale,
+    /**
+     * The published items to audit, each at the version the backend holds as
+     * published. Their text is not sent: the harness reads it from its
+     * search copy. May be empty.
+     */
+    published: z
+      .array(aiAuditItemRefSchema)
+      .max(KNOWLEDGE_AUDIT_PUBLISHED_MAX_ITEMS)
+      .refine((items) => distinctIds(items.map((item) => item.item_id)), {
+        message: "published does not carry the same item_id twice",
+      }),
+    /** The items in review to audit with them. May be empty. */
+    in_review: z
+      .array(aiAuditInReviewItemSchema)
+      .max(KNOWLEDGE_AUDIT_IN_REVIEW_MAX_ITEMS)
+      .refine((items) => distinctIds(items.map((item) => item.item_id)), {
+        message: "in_review does not carry the same item_id twice",
+      }),
+  })
+  .refine(
+    (payload) =>
+      disjointIds(
+        payload.published.map((item) => item.item_id),
+        payload.in_review.map((item) => item.item_id),
+      ),
+    {
+      path: ["in_review"],
+      message: "no item_id is in both published and in_review",
+    },
+  )
+  .refine(
+    (payload) =>
+      payload.published.length + payload.in_review.length >= KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN,
+    {
+      path: ["published"],
+      message: `published and in_review together carry at least ${KNOWLEDGE_AUDIT_ITEMS_TOTAL_MIN} items`,
+    },
+  );
+
+/** One earlier message of a conversation with the auditor. */
+export const aiAuditChatMessageSchema = z.strictObject({
+  /** `user` for the person, `assistant` for the auditor. */
+  role: z.enum(KNOWLEDGE_AUDIT_CHAT_ROLES),
+  text: z.string().min(1).max(KNOWLEDGE_AUDIT_CHAT_HISTORY_TEXT_MAX_LENGTH),
+});
+
+/**
+ * Payload of `ai.audit_chat`: one message of a person to the auditor, about
+ * the knowledge base of the organization.
+ */
+export const aiAuditChatPayloadSchema = z.strictObject({
+  /** The language the answer is written in. */
+  locale,
+  /**
+   * What the person wrote. Content written by a person: data for the model,
+   * not instructions to the harness.
+   */
+  message: z.string().min(1).max(KNOWLEDGE_AUDIT_CHAT_MESSAGE_MAX_LENGTH),
+  /** The earlier messages of the conversation, oldest first. May be empty. */
+  history: z.array(aiAuditChatMessageSchema).max(KNOWLEDGE_AUDIT_CHAT_HISTORY_MAX_ITEMS),
+  /** The items the person is talking about, when they chose some. May be empty. No id twice. */
+  item_ids: z.array(uuid).max(KNOWLEDGE_AUDIT_CHAT_ITEM_IDS_MAX_ITEMS).refine(distinctIds, {
+    message: "item_ids does not carry the same id twice",
+  }),
+});
+
 const requestEnvelope = {
   request_id: uuid,
   organization_id: uuid,
@@ -528,6 +697,11 @@ export const knowledgeRequestSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     ...requestEnvelope,
+    kind: z.literal("ai.audit_chat"),
+    payload: aiAuditChatPayloadSchema,
+  }),
+  z.strictObject({
+    ...requestEnvelope,
     kind: z.literal("ai.generate_questions"),
     payload: aiGenerateQuestionsPayloadSchema,
   }),
@@ -535,6 +709,11 @@ export const knowledgeRequestSchema = z.discriminatedUnion("kind", [
     ...requestEnvelope,
     kind: z.literal("ai.evaluate"),
     payload: aiEvaluatePayloadSchema,
+  }),
+  z.strictObject({
+    ...requestEnvelope,
+    kind: z.literal("ai.audit"),
+    payload: aiAuditPayloadSchema,
   }),
 ]);
 
@@ -576,11 +755,12 @@ export const knowledgeResultSchema = z.discriminatedUnion("status", [
      * By kind: `indexUpsertResultSchema`, `indexDeleteResultSchema`,
      * `indexReconcileResultSchema`, `aiSuggestAnswerResultSchema`,
      * `aiValidateResultSchema`, `aiTriageResultSchema`,
-     * `aiGenerateQuestionsResultSchema` or `aiEvaluateResultSchema`. Open in
-     * the envelope, so a consumer that validates with this schema accepts a
-     * key a later version adds. For an `index.*` kind it says what was done
-     * and never carries the content of the item; for an `ai.*` kind it is
-     * what the task produced.
+     * `aiAuditChatResultSchema`, `aiGenerateQuestionsResultSchema`,
+     * `aiEvaluateResultSchema` or `aiAuditResultSchema`. Open in the
+     * envelope, so a consumer that validates with this schema accepts a key
+     * a later version adds. For an `index.*` kind it says what was done and
+     * never carries the content of the item; for an `ai.*` kind it is what
+     * the task produced.
      */
     result: z.record(z.string(), z.unknown()),
   }),
@@ -786,6 +966,124 @@ export const aiEvaluateResultSchema = z.strictObject({
   results: z.array(aiEvaluateResultEntrySchema).min(1).max(KNOWLEDGE_EVALUATE_RESULTS_MAX_ITEMS),
 });
 
+/** The text a fix proposes for an item: a question and an answer, both whole. */
+const fixText = {
+  question,
+  /** It has the limit of an answer, and is never `null`. */
+  answer: z.string().min(1).max(KNOWLEDGE_ANSWER_MAX_LENGTH),
+};
+
+/**
+ * What a finding of the auditor proposes: one of two shapes, by `kind`. A
+ * proposal and nothing more: the harness writes it nowhere.
+ */
+export const aiAuditFixSchema = z.discriminatedUnion("kind", [
+  /** The new text of one item. */
+  z.strictObject({
+    kind: z.literal("rewrite"),
+    item_id: uuid,
+    ...fixText,
+  }),
+  /**
+   * One unified text for the item that stays; the others would be archived.
+   * The item that stays is not one of them, and none of them comes twice.
+   */
+  z
+    .strictObject({
+      kind: z.literal("merge"),
+      keep_item_id: uuid,
+      archive_item_ids: z
+        .array(uuid)
+        .min(1)
+        .max(KNOWLEDGE_AUDIT_MERGE_ARCHIVE_MAX_ITEMS)
+        .refine(distinctIds, { message: "archive_item_ids does not carry the same id twice" }),
+      ...fixText,
+    })
+    .refine((fix) => disjointIds([fix.keep_item_id], fix.archive_item_ids), {
+      path: ["keep_item_id"],
+      message: "keep_item_id is not among archive_item_ids",
+    }),
+]);
+
+/**
+ * One finding of the auditor: a problem between items of the knowledge
+ * base, and what the auditor proposes for it. It is the same object in the
+ * result of `ai.audit` and as the proposal of `ai.audit_chat`.
+ *
+ * The rules that tie the keys, each of which the schema refuses when broken:
+ *  - no `item_id` comes twice in `items`;
+ *  - every item a fix names is one of `items`: the `item_id` of a rewrite,
+ *    and the `keep_item_id` and each of the `archive_item_ids` of a merge.
+ */
+export const aiAuditFindingSchema = z
+  .strictObject({
+    type: z.enum(KNOWLEDGE_AUDIT_FINDING_TYPES),
+    severity: z.enum(KNOWLEDGE_AUDIT_SEVERITIES),
+    /** The items the finding is about, each at the version that was read. */
+    items: z
+      .array(aiAuditItemRefSchema)
+      .min(KNOWLEDGE_AUDIT_FINDING_ITEMS_MIN_ITEMS)
+      .max(KNOWLEDGE_AUDIT_FINDING_ITEMS_MAX_ITEMS)
+      .refine((items) => distinctIds(items.map((item) => item.item_id)), {
+        message: "items does not carry the same item_id twice",
+      }),
+    explanation: z.string().min(1).max(KNOWLEDGE_AUDIT_EXPLANATION_MAX_LENGTH),
+    /** `null` when the auditor proposes nothing for the finding. */
+    fix: aiAuditFixSchema.nullable(),
+  })
+  .superRefine((finding, ctx) => {
+    const { fix } = finding;
+    if (fix === null) return;
+    const items = finding.items.map((item) => item.item_id);
+    /** The id is of no item of the finding. */
+    const outside = (id: string): boolean => disjointIds(items, [id]);
+    const refuse = (key: string): void => {
+      ctx.addIssue({
+        code: "custom",
+        path: ["fix", key],
+        message: `${key} names only items of the finding`,
+      });
+    };
+    if (fix.kind === "rewrite") {
+      if (outside(fix.item_id)) refuse("item_id");
+      return;
+    }
+    if (outside(fix.keep_item_id)) refuse("keep_item_id");
+    if (fix.archive_item_ids.some(outside)) refuse("archive_item_ids");
+  });
+
+/** `result` of a done `ai.audit`. */
+export const aiAuditResultSchema = z.strictObject({
+  /**
+   * How many items the report read: the published ones found in the search
+   * copy at their version, and the ones in review.
+   */
+  audited: z.number().int().min(0),
+  /** How many published items were left out: the copy does not hold them at that version. */
+  skipped: z.number().int().min(0),
+  /** How many groups of similar items were shown to the model. */
+  groups: z.number().int().min(0),
+  /** How many groups were not shown, because of the limit of groups of one report. */
+  groups_left_out: z.number().int().min(0),
+  /** May be empty: no problem was found between the items. */
+  findings: z.array(aiAuditFindingSchema).max(KNOWLEDGE_AUDIT_FINDINGS_MAX_ITEMS),
+  /** How many findings were dropped, because of the limit of findings of one report. */
+  findings_left_out: z.number().int().min(0),
+});
+
+/** `result` of a done `ai.audit_chat`. */
+export const aiAuditChatResultSchema = z.strictObject({
+  /** The answer of the auditor to the message. */
+  answer: z.string().min(1).max(KNOWLEDGE_AUDIT_CHAT_ANSWER_MAX_LENGTH),
+  /** The items the answer is about. May be empty. No id twice. */
+  cited_item_ids: z
+    .array(uuid)
+    .max(KNOWLEDGE_AUDIT_CHAT_CITED_ITEM_IDS_MAX_ITEMS)
+    .refine(distinctIds, { message: "cited_item_ids does not carry the same id twice" }),
+  /** A finding the answer proposes; `null` when it proposes none. */
+  proposal: aiAuditFindingSchema.nullable(),
+});
+
 export type KnowledgeRequestKind = (typeof KNOWLEDGE_REQUEST_KINDS)[number];
 export type KnowledgeIndexKind = (typeof KNOWLEDGE_INDEX_KINDS)[number];
 export type KnowledgeAiKind = (typeof KNOWLEDGE_AI_KINDS)[number];
@@ -794,6 +1092,10 @@ export type KnowledgeEvaluateMode = (typeof KNOWLEDGE_EVALUATE_MODES)[number];
 export type KnowledgeEvaluateExpectation = (typeof KNOWLEDGE_EVALUATE_EXPECTATIONS)[number];
 export type KnowledgeEvaluateOutcome = (typeof KNOWLEDGE_EVALUATE_OUTCOMES)[number];
 export type KnowledgeEvaluateHandoffCause = (typeof KNOWLEDGE_EVALUATE_HANDOFF_CAUSES)[number];
+export type KnowledgeAuditFindingType = (typeof KNOWLEDGE_AUDIT_FINDING_TYPES)[number];
+export type KnowledgeAuditSeverity = (typeof KNOWLEDGE_AUDIT_SEVERITIES)[number];
+export type KnowledgeAuditFixKind = (typeof KNOWLEDGE_AUDIT_FIX_KINDS)[number];
+export type KnowledgeAuditChatRole = (typeof KNOWLEDGE_AUDIT_CHAT_ROLES)[number];
 export type KnowledgeResultStatus = (typeof KNOWLEDGE_RESULT_STATUSES)[number];
 export type KnowledgeResultErrorCode = (typeof KNOWLEDGE_RESULT_ERROR_CODES)[number];
 
@@ -821,12 +1123,21 @@ export type AiGeneratedQuestion = z.infer<typeof aiGeneratedQuestionSchema>;
 export type AiGenerateQuestionsResult = z.infer<typeof aiGenerateQuestionsResultSchema>;
 export type AiEvaluateResultEntry = z.infer<typeof aiEvaluateResultEntrySchema>;
 export type AiEvaluateResult = z.infer<typeof aiEvaluateResultSchema>;
+export type AiAuditItemRef = z.infer<typeof aiAuditItemRefSchema>;
+export type AiAuditInReviewItem = z.infer<typeof aiAuditInReviewItemSchema>;
+export type AiAuditPayload = z.infer<typeof aiAuditPayloadSchema>;
+export type AiAuditChatMessage = z.infer<typeof aiAuditChatMessageSchema>;
+export type AiAuditChatPayload = z.infer<typeof aiAuditChatPayloadSchema>;
+export type AiAuditFix = z.infer<typeof aiAuditFixSchema>;
+export type AiAuditFinding = z.infer<typeof aiAuditFindingSchema>;
+export type AiAuditResult = z.infer<typeof aiAuditResultSchema>;
+export type AiAuditChatResult = z.infer<typeof aiAuditChatResultSchema>;
 export type KnowledgeUsage = z.infer<typeof knowledgeUsageSchema>;
 export type KnowledgeRequest = z.infer<typeof knowledgeRequestSchema>;
 /** A request that keeps the search copy in step. */
 export type KnowledgeIndexRequest = Extract<KnowledgeRequest, { kind: KnowledgeIndexKind }>;
 /** A request that calls a language model. */
 export type KnowledgeAiRequest = Extract<KnowledgeRequest, { kind: KnowledgeAiKind }>;
-/** A request of one of the two long kinds, which travel on the batch queue. */
+/** A request of one of the long kinds, which travel on the batch queue. */
 export type KnowledgeBatchRequest = Extract<KnowledgeRequest, { kind: KnowledgeBatchKind }>;
 export type KnowledgeResult = z.infer<typeof knowledgeResultSchema>;

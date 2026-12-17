@@ -1,5 +1,5 @@
 /**
- * How a knowledge task that calls a model fails (contracts 1.4.0 and 1.5.0).
+ * How a knowledge task that calls a model fails (contracts 1.4.0 to 1.6.0).
  *
  * The four codes are the ones a `failed` result can carry for an `ai.*`
  * request besides `invalid_payload` and `internal`:
@@ -8,10 +8,17 @@
  *  - `embedding_failed`: a search of the copy could not be made (for similar
  *    items, or to check a question the base should not answer). In an
  *    evaluation round, which makes its own search: the vector of a question
- *    or of a pending change could not be computed;
+ *    or of a pending change could not be computed. In an audit report: the
+ *    vector of an item could not be computed, or the copy could not be
+ *    searched with it for the neighbours of the item. In a conversation
+ *    with the auditor: the items most like the message could not be
+ *    searched for;
  *  - `store_failed`: the copy could not be read (the items a search found,
  *    or the questions of the published items). In an evaluation round: the
- *    vector search of the copy failed.
+ *    vector search of the copy failed. In an audit report: the published
+ *    items the request names could not be read. In a conversation with the
+ *    auditor: the items the person named, or the ones the search found,
+ *    could not be read.
  */
 import { KNOWLEDGE_ERROR_MESSAGES, type KnowledgeUsage } from "../messages.js";
 

@@ -208,6 +208,20 @@ const envSchema = z
     // 16. With KNOWLEDGE_BATCH_WORKER_CONCURRENCY rounds running at once, the
     // model calls in flight are at most the product of the two.
     KNOWLEDGE_EVALUATION_PARALLELISM: z.coerce.number().int().min(1).max(16).default(4),
+    // The report of the auditor (contract 1.6.0, ai.audit) compares only
+    // items that are alike. The floor: two items are neighbours when the
+    // search scores them this or more, from 0 to 1. A lower floor makes more
+    // groups, so more model calls.
+    KNOWLEDGE_AUDIT_MIN_SIMILARITY: z.coerce.number().min(0).max(1).default(0.5),
+    // Groups of similar items one report shows to the model, at most: one
+    // model call each. The groups are made nearest items first; the ones past
+    // the limit are not shown, and the result counts them (groups_left_out).
+    KNOWLEDGE_AUDIT_MAX_GROUPS: z.coerce.number().int().positive().default(200),
+    // Groups of one report shown to the model at the same time: one model
+    // call each. From 1 to 16. With KNOWLEDGE_BATCH_WORKER_CONCURRENCY reports
+    // running at once, the model calls in flight are at most the product of
+    // the two.
+    KNOWLEDGE_AUDIT_PARALLELISM: z.coerce.number().int().min(1).max(16).default(4),
     // Sprint D.3 — Semantic + Observational Memory
     // All flags default OFF: D.3 adds capability without changing behaviour
     // unless explicitly enabled.

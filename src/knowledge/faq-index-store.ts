@@ -19,7 +19,9 @@
  * The tasks that call a model (contract 1.4.0) read the copy and never write
  * it: `readItems` gives them the text of the items a search found, and
  * `readQuestions` (contract 1.5.0) the questions of published items, which
- * is what the base covers.
+ * is what the base covers. An item read also says at which version the copy
+ * holds it (contract 1.6.0): an audit report reads a published item only at
+ * the version the backend names.
  */
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 
@@ -107,6 +109,13 @@ export interface FaqItemContent {
   content: string;
   /** Marked sensitive: only `metadata.sensitive === true`, as the search reads it. */
   sensitive: boolean;
+  /**
+   * The version of the item the copy holds: the `version_id` in the metadata
+   * of its chunks, which is what a search returns. `null` when the copy has
+   * none: a document put there by hand, or chunks that do not all carry the
+   * same one.
+   */
+  versionId: string | null;
 }
 
 /** The reading side of the copy, for the tasks that show published items to a model. */
@@ -145,13 +154,21 @@ interface ItemRow {
   title: string | null;
   content: string;
   metadata: Record<string, unknown> | null;
+  version_id: string | null;
 }
 
 // A document counts while it has chunks, which is what a search can find.
+// Its version is the one its chunks carry, when every chunk carries the same.
 const READ_ITEMS_SQL = `SELECT d.external_id AS item_id,
                                d.title,
                                d.content,
-                               d.metadata
+                               d.metadata,
+                               (SELECT CASE WHEN COUNT(DISTINCT c.metadata->>'version_id') = 1
+                                             AND COUNT(c.metadata->>'version_id') = COUNT(*)
+                                            THEN MIN(c.metadata->>'version_id')
+                                       END
+                                  FROM rag_chunks c
+                                 WHERE c.document_id = d.id) AS version_id
                           FROM rag_documents d
                          WHERE d.organization_id = $1
                            AND d.source = $2
@@ -302,6 +319,8 @@ export class PgFaqIndexStore implements FaqIndexStore, FaqItemReader {
       question: row.title ?? "",
       content: row.content,
       sensitive: isSensitiveChunk(row),
+      versionId:
+        typeof row.version_id === "string" && row.version_id !== "" ? row.version_id : null,
     }));
   }
 

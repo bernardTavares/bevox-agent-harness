@@ -181,8 +181,9 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
     );
 
     // The two workers of a process: one set of tasks, one results queue.
-    // No evaluation round runs in this file (see knowledge-evaluate.test.ts):
-    // the tasks are still made with what one needs, as the process makes them.
+    // No evaluation round and no audit report runs in this file (see
+    // knowledge-evaluate.test.ts and knowledge-audit.test.ts): the tasks are
+    // still made with what each needs, as the process makes them.
     const tasks = createKnowledgeTasks({
       gateway,
       retriever,
@@ -196,6 +197,14 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
         judgeModel: "openai/gpt-4o",
         defaultModel: "openai/gpt-4o-mini",
         defaults: { topK: 5, minScore: 0.5 },
+        parallelism: 2,
+      },
+      audit: {
+        embedder,
+        vectorStore,
+        chunker,
+        minSimilarity: 0.5,
+        maxGroups: 200,
         parallelism: 2,
       },
     });
@@ -440,6 +449,7 @@ describe.skipIf(!RUN)("knowledge tasks (integration)", () => {
         question: park.question,
         content: itemContent(park),
         sensitive: false,
+        versionId: park.version_id,
       },
     ]);
   }, 60_000);

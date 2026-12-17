@@ -6,8 +6,16 @@
  * `ai.generate_questions` and `ai.evaluate`. The evaluation round does not
  * call the model of the tasks: the agent of the organization answers with
  * its own model, and the judge has another, so it asks for its gateways.
+ * The report of the auditor (contract 1.6.0, `ai.audit`) is long too: one
+ * call of the model of the tasks for each group of similar items. The
+ * conversation with the auditor (`ai.audit_chat`) is short: one call for one
+ * message, over the gateway, the retriever and the reader of the short
+ * tasks.
  */
 import type {
+  AiAuditChatPayload,
+  AiAuditPayload,
+  AiAuditResult,
   AiEvaluatePayload,
   AiEvaluateResult,
   AiGenerateQuestionsPayload,
@@ -20,6 +28,8 @@ import type {
   AiValidateResult,
 } from "../messages.js";
 
+import { answerAuditChat, type AuditChatOutcome } from "./audit-chat.js";
+import { auditKnowledgeBase, type AuditDeps } from "./audit.js";
 import { createEvaluator, type EvaluateDeps } from "./evaluate.js";
 import { generateQuestions, type GenerateQuestionsDeps } from "./generate.js";
 import type { KnowledgeTaskDeps, KnowledgeTaskOutcome } from "./runner.js";
@@ -58,17 +68,30 @@ export interface KnowledgeTasks {
     organizationId: string,
     payload: AiEvaluatePayload,
   ): Promise<KnowledgeTaskOutcome<AiEvaluateResult>>;
+  /** `ai.audit`. */
+  audit(
+    organizationId: string,
+    payload: AiAuditPayload,
+  ): Promise<KnowledgeTaskOutcome<AiAuditResult>>;
+  /** `ai.audit_chat`. Its outcome also says how many items the model was shown. */
+  auditChat(organizationId: string, payload: AiAuditChatPayload): Promise<AuditChatOutcome>;
 }
 
 /**
  * What the tasks are made over: the model, the search copy, the minimum
  * score of a match in the search of the platform, and what an evaluation
- * round needs besides.
+ * round and an audit report need besides.
  */
 export type KnowledgeTasksDeps = KnowledgeTaskDeps &
   GenerateQuestionsDeps & {
     /** What `ai.evaluate` is made over: its own search, and the gateways it asks for. */
     evaluation: EvaluateDeps;
+    /**
+     * What `ai.audit` is made over, besides the gateway and the reader of
+     * the tasks: the embedder, the vector search and the chunker of the
+     * index, and its three numbers.
+     */
+    audit: Omit<AuditDeps, "gateway" | "store">;
   };
 
 export function createKnowledgeTasks(deps: KnowledgeTasksDeps): KnowledgeTasks {
@@ -81,5 +104,12 @@ export function createKnowledgeTasks(deps: KnowledgeTasksDeps): KnowledgeTasks {
     generateQuestions: (organizationId, payload) =>
       generateQuestions(deps, organizationId, payload),
     evaluate,
+    audit: (organizationId, payload) =>
+      auditKnowledgeBase(
+        { ...deps.audit, gateway: deps.gateway, store: deps.store },
+        organizationId,
+        payload,
+      ),
+    auditChat: (organizationId, payload) => answerAuditChat(deps, organizationId, payload),
   };
 }

@@ -74,6 +74,7 @@ export function item(itemId: string, over: Partial<FaqItemContent> = {}): FaqIte
     question: `Question ${letter}?`,
     content: `Question ${letter}?\nAnswer ${letter}.`,
     sensitive: false,
+    versionId: VERSION_PUBLISHED,
     ...over,
   };
 }

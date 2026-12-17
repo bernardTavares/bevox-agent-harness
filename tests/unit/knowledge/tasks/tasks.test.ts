@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
+import type { FaqItemReader } from "../../../../src/knowledge/faq-index-store.js";
 import {
+  AUDIT_CHAT_SYSTEM_PROMPT,
+  AUDIT_SYSTEM_PROMPT,
   EVALUATE_JUDGE_SYSTEM_PROMPT,
   GENERATE_SYSTEM_PROMPT,
   OFF_BASE_SYSTEM_PROMPT,
@@ -11,12 +14,14 @@ import {
 import { createKnowledgeTasks } from "../../../../src/knowledge/tasks/tasks.js";
 import { FakeLLMGateway } from "../../../fakes/llm-gateway.fake.js";
 
+import { inReview, itemId, makeAuditCopy, plane, published, versionId } from "./audit-helpers.js";
 import {
   ITEM_A,
   ITEM_B,
   ONE_CALL_USAGE,
   ORG,
   OTHER_ORG,
+  VERSION_PUBLISHED,
   item,
   makeCopy,
   makeVectorCopy,
@@ -37,10 +42,21 @@ function setup(...contents: string[]) {
   const vectors = makeVectorCopy();
   const roundGateway = new FakeLLMGateway();
   const gatewayFor = vi.fn((_model: string | undefined) => roundGateway);
+  // What an audit report is made over, besides the gateway of the tasks: the
+  // embedder, the vector search and the chunker of a copy with versions. The
+  // one store of the tasks reads the two copies of the test.
+  const audited = makeAuditCopy();
+  const store = {
+    readItems: vi.fn<FaqItemReader["readItems"]>(async (organizationId, itemIds) => [
+      ...(await copy.readItems(organizationId, itemIds)),
+      ...(await audited.readItems(organizationId, itemIds)),
+    ]),
+    readQuestions: copy.readQuestions,
+  };
   const tasks = createKnowledgeTasks({
     gateway,
     retriever: copy.retriever,
-    store: copy.store,
+    store,
     minScore: 0.5,
     evaluation: {
       embedder: vectors.embedder,
@@ -52,8 +68,16 @@ function setup(...contents: string[]) {
       defaults: { topK: 5, minScore: 0.5 },
       parallelism: 2,
     },
+    audit: {
+      embedder: audited.embedder,
+      vectorStore: audited.vectorStore,
+      chunker: audited.chunker,
+      minSimilarity: 0.6,
+      maxGroups: 1,
+      parallelism: 2,
+    },
   });
-  return { tasks, gateway, copy, vectors, roundGateway, gatewayFor };
+  return { tasks, gateway, copy, vectors, roundGateway, gatewayFor, audited, store };
 }
 
 describe("createKnowledgeTasks", () => {
@@ -244,6 +268,140 @@ describe("createKnowledgeTasks", () => {
     expect(copy.retrieve).not.toHaveBeenCalled();
     expect(copy.readItems).not.toHaveBeenCalled();
     expect(vectors.similaritySearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("audit runs ai.audit over the gateway and the reader of the tasks, and the search and the numbers it was given", async () => {
+    const { tasks, gateway, store, copy, audited, roundGateway, vectors } = setup(
+      JSON.stringify({
+        findings: [
+          {
+            type: "overlap",
+            severity: "low",
+            item_ids: [itemId(1), itemId(3)],
+            explanation: "The two say the same.",
+            fix: null,
+          },
+        ],
+      }),
+    );
+    // A published item and an item in review alike at 0.94, two published
+    // items alike at 0.766, and two more at 0.574: under the floor it was given.
+    const pending = inReview(3);
+    audited.publish(published(1), plane(0, 0));
+    audited.review(pending, plane(0, 20));
+    audited.publish(published(4), plane(1, 0));
+    audited.publish(published(5), plane(1, 40));
+    audited.publish(published(6), plane(2, 0));
+    audited.publish(published(7), plane(2, 55));
+    const publishedIds = [1, 4, 5, 6, 7].map((n) => itemId(n));
+
+    const outcome = await tasks.audit(ORG, {
+      locale: "en",
+      published: [1, 4, 5, 6, 7].map((n) => ({ item_id: itemId(n), version_id: versionId(n) })),
+      in_review: [pending],
+    });
+
+    expect(outcome).toEqual({
+      result: {
+        audited: 6,
+        skipped: 0,
+        // The limit of groups it was given is 1: the nearest pair is shown
+        // and the second one is cut. The third pair is under the floor of 0.6.
+        groups: 1,
+        groups_left_out: 1,
+        findings: [
+          {
+            type: "overlap",
+            severity: "low",
+            items: [
+              { item_id: itemId(1), version_id: versionId(1) },
+              { item_id: itemId(3), version_id: versionId(3) },
+            ],
+            explanation: "The two say the same.",
+            fix: null,
+          },
+        ],
+        findings_left_out: 0,
+      },
+      usage: ONE_CALL_USAGE,
+      calls: 1,
+    });
+    // The model of the tasks, with the prompt and the purpose of the audit.
+    expect(gateway.calls).toHaveLength(1);
+    expect(gateway.calls[0]?.messages[0]?.content).toBe(AUDIT_SYSTEM_PROMPT);
+    expect(gateway.calls[0]?.meta).toEqual({ organizationId: ORG, purpose: "knowledge:audit" });
+    // The published items were read through the store of the tasks.
+    expect(store.readItems).toHaveBeenCalledTimes(1);
+    expect(store.readItems).toHaveBeenCalledWith(ORG, publishedIds);
+    // Its own search, not the retriever of the tasks nor the search of a round.
+    expect(audited.similaritySearch).toHaveBeenCalled();
+    expect(copy.retrieve).not.toHaveBeenCalled();
+    expect(vectors.similaritySearch).not.toHaveBeenCalled();
+    expect(roundGateway.calls).toHaveLength(0);
+  });
+
+  it("auditChat runs ai.audit_chat over the gateway, the retriever and the reader of the tasks", async () => {
+    const { tasks, gateway, store, copy, audited, roundGateway, vectors } = setup(
+      JSON.stringify({
+        answer: "Both items talk about that.",
+        cited_item_ids: [ITEM_B],
+        proposal: {
+          type: "overlap",
+          severity: "low",
+          item_ids: [ITEM_A, ITEM_B],
+          explanation: "The two say the same.",
+          fix: null,
+        },
+      }),
+    );
+
+    const outcome = await tasks.auditChat(ORG, {
+      locale: "en",
+      message: "Do these two say the same thing?",
+      history: [],
+      item_ids: [ITEM_B],
+    });
+
+    expect(outcome).toEqual({
+      result: {
+        answer: "Both items talk about that.",
+        cited_item_ids: [ITEM_B],
+        proposal: {
+          type: "overlap",
+          severity: "low",
+          // Each item at the version the copy holds.
+          items: [
+            { item_id: ITEM_A, version_id: VERSION_PUBLISHED },
+            { item_id: ITEM_B, version_id: VERSION_PUBLISHED },
+          ],
+          explanation: "The two say the same.",
+          fix: null,
+        },
+      },
+      usage: ONE_CALL_USAGE,
+      // The item the person named, and the other one the search found.
+      shown: 2,
+    });
+    // The model of the tasks, with the prompt and the purpose of the conversation.
+    expect(gateway.calls).toHaveLength(1);
+    expect(gateway.calls[0]?.messages[0]?.content).toBe(AUDIT_CHAT_SYSTEM_PROMPT);
+    expect(gateway.calls[0]?.meta).toEqual({
+      organizationId: ORG,
+      purpose: "knowledge:audit:chat",
+    });
+    // The named item is read through the store of the tasks, and the similar
+    // ones are found with their retriever, for the message.
+    expect(store.readItems).toHaveBeenNthCalledWith(1, ORG, [ITEM_B]);
+    expect(copy.retrieve).toHaveBeenCalledTimes(1);
+    expect(copy.retrieve.mock.calls[0]?.[0]).toMatchObject({
+      query: "Do these two say the same thing?",
+      organizationId: ORG,
+      source: "faq",
+    });
+    // Neither the search of a report nor the one of a round, and no gateway of a round.
+    expect(audited.similaritySearch).not.toHaveBeenCalled();
+    expect(vectors.similaritySearch).not.toHaveBeenCalled();
+    expect(roundGateway.calls).toHaveLength(0);
   });
 
   it("the gateways of the rounds are kept by the tasks, from one round to the next", async () => {
