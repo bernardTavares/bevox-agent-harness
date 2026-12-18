@@ -1,4 +1,7 @@
 import type { AgentExecutionContext } from "../agents/execution-context.js";
+import { estimateTokens } from "../context/tokenizer.js";
+import { calculateCostCents } from "../observability/cost-calculator.js";
+import { ExecutionAbortError } from "../runtime/errors.js";
 import type { ToolDefinition } from "../tools/types.js";
 
 import type {
@@ -22,6 +25,14 @@ import { describeTools } from "./tool-prompt.js";
 export interface ReWOOEngineConfig {
   /** Maximum concurrent tool calls per execution wave. Default: 5. */
   maxParallel?: number;
+}
+
+/** Longest reply a step may get from the model; the budget gate estimates a full one. */
+const STEP_MAX_TOKENS = 1024;
+
+/** The model a step calls. */
+function stepModel(context: AgentExecutionContext): string {
+  return context.accountConfig?.llmModel ?? "gpt-4o-mini";
 }
 
 // ---------------------------------------------------------------------------
@@ -137,24 +148,8 @@ Return ONLY the JSON. No markdown.`;
       };
     }
 
-    const model = context.accountConfig?.llmModel ?? "gpt-4o-mini";
-    const toolsDescription = describeTools(tools);
-
-    const systemPrompt = `You are executing a step in a parallel plan.
-Goal: ${plan.goal}
-Current step: ${currentStep.description}
-${currentStep.toolName ? `Preferred tool: ${currentStep.toolName}` : ""}
-
-Available tools:
-${toolsDescription}
-
-Respond with JSON:
-If calling a tool: { "thinking": "...", "toolName": "...", "toolParams": { ... } }
-If answering directly: { "thinking": "...", "text": "..." }
-
-Return ONLY the JSON.`;
-
-    const userPrompt = `Execute step ${stepIndex}: ${currentStep.description}`;
+    const model = stepModel(context);
+    const { systemPrompt, userPrompt } = this.stepPrompts(plan, stepIndex, currentStep, tools);
 
     let toolName: string | undefined;
     let toolParams: unknown;
@@ -169,7 +164,7 @@ Return ONLY the JSON.`;
         system: systemPrompt,
         user: userPrompt,
         responseFormat: { type: "json_object" },
-        maxTokens: 1024,
+        maxTokens: STEP_MAX_TOKENS,
         doctrine: context.systemPrompt,
       });
 
@@ -316,6 +311,93 @@ Return ONLY the JSON.`;
   // Private helpers
   // -------------------------------------------------------------------------
 
+  /** The prompts of one step: what `step()` sends and what the budget gate estimates. */
+  private stepPrompts(
+    plan: Plan,
+    stepIndex: number,
+    currentStep: PlanStep,
+    tools: ToolDefinition[],
+  ): { systemPrompt: string; userPrompt: string } {
+    const systemPrompt = `You are executing a step in a parallel plan.
+Goal: ${plan.goal}
+Current step: ${currentStep.description}
+${currentStep.toolName ? `Preferred tool: ${currentStep.toolName}` : ""}
+
+Available tools:
+${describeTools(tools)}
+
+Respond with JSON:
+If calling a tool: { "thinking": "...", "toolName": "...", "toolParams": { ... } }
+If answering directly: { "thinking": "...", "text": "..." }
+
+Return ONLY the JSON.`;
+
+    const userPrompt = `Execute step ${stepIndex}: ${currentStep.description}`;
+    return { systemPrompt, userPrompt };
+  }
+
+  /**
+   * Issue #11: the deadline (J8) and the cost ceiling (J9) hold between waves,
+   * not only before and after all of them. Called before every parallel batch.
+   *
+   * - Deadline passed → `wall_clock_timeout`, non-retryable.
+   * - The spend so far plus the estimate of the batch would cross the ceiling
+   *   → `cost_ceiling`, non-retryable. The estimate of a step is its prompt
+   *   plus a full reply (`STEP_MAX_TOKENS`) at the model's price, rounded up
+   *   to whole cents per call, as the handler counts the spend. A model the
+   *   price table does not know has no estimate (0): the gate then stops once
+   *   the spend so far reaches the ceiling, as the loop's own check does.
+   *
+   * Batches run one after another and each step makes one model call, so the
+   * estimate is reserved only for the batch about to start: by the next check
+   * the run's accumulator already holds what the batch really cost.
+   */
+  private assertBatchFitsBudget(
+    batch: number[],
+    plan: Plan,
+    tools: ToolDefinition[],
+    context: AgentExecutionContext,
+  ): void {
+    if (context.deadlineMs != null && Date.now() >= context.deadlineMs) {
+      throw new ExecutionAbortError(
+        "wall_clock_timeout",
+        `Execution exceeded wall-clock deadline between ReWOO waves (deadline=${context.deadlineMs}, now=${Date.now()})`,
+        /* retryable */ false,
+      );
+    }
+
+    const ceiling = context.costCeilingCents;
+    if (ceiling == null) return;
+    const spent = context.costAccumulator?.costCents ?? 0;
+    const reserved = batch.reduce(
+      (sum, stepIndex) => sum + this.estimateStepCostCents(plan, stepIndex, tools, context),
+      0,
+    );
+    if (spent >= ceiling || spent + reserved > ceiling) {
+      throw new ExecutionAbortError(
+        "cost_ceiling",
+        `Cost ceiling would be crossed by the next ReWOO wave: ${spent}c spent + ${reserved}c estimated for ${batch.length} step(s) > ${ceiling}c`,
+        /* retryable */ false,
+      );
+    }
+  }
+
+  /** Estimated cost of one step's model call, in whole USD cents (0 when the model has no price). */
+  private estimateStepCostCents(
+    plan: Plan,
+    stepIndex: number,
+    tools: ToolDefinition[],
+    context: AgentExecutionContext,
+  ): number {
+    const currentStep = plan.steps[stepIndex];
+    if (!currentStep) return 0;
+    const { systemPrompt, userPrompt } = this.stepPrompts(plan, stepIndex, currentStep, tools);
+    const promptTokens = estimateTokens(
+      [context.systemPrompt ?? "", systemPrompt, userPrompt].join("\n"),
+    );
+    return calculateCostCents(stepModel(context), promptTokens, STEP_MAX_TOKENS);
+  }
+
   private fallbackPlan(input: string): Plan {
     return {
       goal: input,
@@ -373,6 +455,9 @@ Return ONLY the JSON.`;
       // Same rule as between waves: after a sensitive match no batch starts.
       if (context.knowledgeSignals?.sensitive) break;
       const batch = wave.slice(i, i + this.maxParallel);
+      // Every batch is one parallel launch, so the budget is checked before
+      // each one: the first batch of a wave is the check between waves.
+      this.assertBatchFitsBudget(batch, plan, tools, context);
       const batchResults = await Promise.all(
         batch.map(async (stepIndex): Promise<[number, StepResult]> => {
           const result = await this.step(

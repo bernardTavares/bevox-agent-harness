@@ -329,6 +329,8 @@ Se um ciclo for detectado (em `validateNoCycles` via DFS ou durante `buildWaves`
 
 `shouldContinue` retorna `false` assim que qualquer observação contiver `stopSignal = true`.
 
+**Prazo e teto de custo entre waves (issue #11):** antes de cada lote paralelo (o primeiro lote de uma wave é a checagem entre waves), `executeParallel` confere o prazo (`deadlineMs`, J8) e o teto de custo (`costCeilingCents`, J9). Prazo vencido → `ExecutionAbortError("wall_clock_timeout")`. Se o gasto até aqui mais a estimativa do lote passar do teto → `ExecutionAbortError("cost_ceiling")`, e o lote não começa. A estimativa de um passo é o prompt dele mais uma resposta cheia (1024 tokens) ao preço do modelo, arredondada para cima em centavos por chamada, como o handler soma o gasto. Modelo sem preço na tabela não tem estimativa (0): aí o lote só é recusado quando o gasto já chegou ao teto. Os dois abortos são não-retentáveis.
+
 **Configuração (`ReWOOEngineConfig`):**
 
 - `maxParallel` — padrão: `5`.
