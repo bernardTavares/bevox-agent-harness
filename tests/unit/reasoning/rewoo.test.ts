@@ -3,6 +3,7 @@ import { ReWOOEngine, CyclicDependencyError } from "../../../src/reasoning/rewoo
 import { FakeLlmClient } from "../../fakes/llm-client.fake.js";
 import { makeContext, llmJson, llmText } from "./_helpers.js";
 import type { Observation, Plan } from "../../../src/reasoning/engine.js";
+import { ExecutionAbortError } from "../../../src/runtime/errors.js";
 
 describe('ReWOOEngine', () => {
   it('plan() builds a dependency-annotated plan', async () => {
@@ -368,6 +369,177 @@ describe("ReWOOEngine — a search of the run matched a sensitive item", () => {
 
     expect(observations).toHaveLength(2);
     expect(called).toEqual(["lookup", "create-appointment"]);
+  });
+});
+
+describe("ReWOOEngine — cost ceiling and deadline between waves (issue #11)", () => {
+  /**
+   * A model the price table knows, so a step has a cost estimate. One step of
+   * this engine costs 1 cent: the call cost is rounded up to whole cents, both
+   * for the estimate and for what the handler adds up.
+   */
+  const PRICED_MODEL = "gpt-4o-mini";
+
+  /** A fake model that adds the cost of each call to the run, as the handler's usage callback does. */
+  class CostingLlmClient extends FakeLlmClient {
+    constructor(
+      private readonly spend: { costCents: number },
+      private readonly centsPerCall: number,
+      responses: ReturnType<typeof llmJson>[],
+    ) {
+      super({ responses });
+    }
+
+    override async complete(req: Parameters<FakeLlmClient["complete"]>[0]) {
+      const res = await super.complete(req);
+      this.spend.costCents += this.centsPerCall;
+      return res;
+    }
+  }
+
+  function budgetRun(opts: {
+    ceilingCents?: number;
+    spentCents?: number;
+    model?: string;
+    responses: ReturnType<typeof llmJson>[];
+  }) {
+    const costAccumulator = { costCents: opts.spentCents ?? 0 };
+    // A copy: the fake takes its replies off the array it is given.
+    const llm = new CostingLlmClient(costAccumulator, 1, [...opts.responses]);
+    const ctx = {
+      ...makeContext(llm),
+      accountConfig: { llmModel: opts.model ?? PRICED_MODEL },
+      costCeilingCents: opts.ceilingCents,
+      costAccumulator,
+    };
+    const called: string[] = [];
+    const executeTool = async (name: string) => {
+      called.push(name);
+      return { ok: name };
+    };
+    return { llm, ctx, called, executeTool, costAccumulator };
+  }
+
+  /** Steps 0 and 1 run in the first wave; 2 and 3 wait for both and run in the second. */
+  const twoWaves: Plan = {
+    goal: "g",
+    steps: [
+      { index: 0, description: "A", dependsOn: [] },
+      { index: 1, description: "B", dependsOn: [] },
+      { index: 2, description: "C", dependsOn: [0, 1] },
+      { index: 3, description: "D", dependsOn: [0, 1] },
+    ],
+    estimatedComplexity: "high",
+  };
+
+  const fourSteps = [
+    llmJson({ toolName: "t0" }),
+    llmJson({ toolName: "t1" }),
+    llmJson({ toolName: "t2" }),
+    llmJson({ toolName: "t3" }),
+  ];
+
+  it("stops before the wave that would cross the ceiling, even when the spend so far is under it", async () => {
+    // Ceiling 3c. Wave 1 is estimated at 2c and fits (0 + 2 <= 3); it spends 2c.
+    // Wave 2 is estimated at 2c: 2 + 2 > 3, so it must not start, although the
+    // 2c spent so far are still under the ceiling.
+    const { llm, ctx, called, executeTool, costAccumulator } = budgetRun({
+      ceilingCents: 3,
+      responses: fourSteps,
+    });
+
+    const run = new ReWOOEngine().executeWaves(twoWaves, [], ctx, executeTool);
+
+    await expect(run).rejects.toBeInstanceOf(ExecutionAbortError);
+    await expect(run).rejects.toMatchObject({ reason: "cost_ceiling", retryable: false });
+    expect(llm.calls).toHaveLength(2);
+    expect(called.sort()).toEqual(["t0", "t1"]);
+    expect(costAccumulator.costCents).toBe(2);
+  });
+
+  it("refuses a first wave whose estimate does not fit, before any model call", async () => {
+    const { llm, ctx, called, executeTool } = budgetRun({
+      ceilingCents: 1,
+      responses: fourSteps,
+    });
+
+    await expect(
+      new ReWOOEngine().executeWaves(twoWaves, [], ctx, executeTool),
+    ).rejects.toMatchObject({ reason: "cost_ceiling" });
+    expect(llm.calls).toHaveLength(0);
+    expect(called).toEqual([]);
+  });
+
+  it("checks each batch of a wave: a later batch that does not fit does not start", async () => {
+    // One wave of four steps, two at a time. Ceiling 3c: the first batch (2c)
+    // fits, the second (2 + 2 > 3) does not.
+    const oneWide: Plan = {
+      goal: "g",
+      steps: [0, 1, 2, 3].map((i) => ({ index: i, description: `S${i}`, dependsOn: [] })),
+      estimatedComplexity: "high",
+    };
+    const { llm, ctx, executeTool } = budgetRun({ ceilingCents: 3, responses: fourSteps });
+
+    await expect(
+      new ReWOOEngine({ maxParallel: 2 }).executeWaves(oneWide, [], ctx, executeTool),
+    ).rejects.toMatchObject({ reason: "cost_ceiling" });
+    expect(llm.calls).toHaveLength(2);
+  });
+
+  it("runs every wave when the whole plan fits under the ceiling", async () => {
+    const { llm, ctx, called, executeTool, costAccumulator } = budgetRun({
+      ceilingCents: 4,
+      responses: fourSteps,
+    });
+
+    const observations = await new ReWOOEngine().executeWaves(twoWaves, [], ctx, executeTool);
+
+    expect(observations).toHaveLength(4);
+    expect(llm.calls).toHaveLength(4);
+    expect(called.sort()).toEqual(["t0", "t1", "t2", "t3"]);
+    expect(costAccumulator.costCents).toBe(4);
+  });
+
+  it("with a model the price table does not know, stops once the spend reaches the ceiling", async () => {
+    // No estimate (0c) for an unknown model: the gate falls back to the spend
+    // counted so far, checked before every wave.
+    const { llm, ctx, executeTool } = budgetRun({
+      ceilingCents: 2,
+      model: "fake-model",
+      responses: fourSteps,
+    });
+
+    await expect(
+      new ReWOOEngine().executeWaves(twoWaves, [], ctx, executeTool),
+    ).rejects.toMatchObject({ reason: "cost_ceiling" });
+    expect(llm.calls).toHaveLength(2);
+  });
+
+  it("runs every wave when there is no ceiling", async () => {
+    const { llm, ctx, executeTool } = budgetRun({ spentCents: 1_000, responses: fourSteps });
+
+    const observations = await new ReWOOEngine().executeWaves(twoWaves, [], ctx, executeTool);
+
+    expect(observations).toHaveLength(4);
+    expect(llm.calls).toHaveLength(4);
+  });
+
+  it("does not start the next wave once the deadline has passed", async () => {
+    const { llm, ctx, called } = budgetRun({ responses: fourSteps });
+    const run = { ...ctx, deadlineMs: Date.now() + 60_000 };
+    // The first wave takes the run past its deadline.
+    const executeTool = async (name: string) => {
+      called.push(name);
+      run.deadlineMs = Date.now() - 1;
+      return { ok: name };
+    };
+
+    const waves = new ReWOOEngine().executeWaves(twoWaves, [], run, executeTool);
+
+    await expect(waves).rejects.toBeInstanceOf(ExecutionAbortError);
+    await expect(waves).rejects.toMatchObject({ reason: "wall_clock_timeout", retryable: false });
+    expect(llm.calls).toHaveLength(2);
+    expect(called.sort()).toEqual(["t0", "t1"]);
   });
 });
 
