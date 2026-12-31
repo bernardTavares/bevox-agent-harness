@@ -66,7 +66,7 @@
     "@opentelemetry/sdk-node": "^0.223.2",
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "ajv": "^8.20.0",
-    "bullmq": "^5.58.5",
+    "bullmq": "^6.7.14",
     "dotenv": "^16.6.1",
     "ioredis": "^5.8.1",
     "js-tiktoken": "^1.0.21",
@@ -75,7 +75,7 @@
     "p-timeout": "^6.1.4",
     "pg": "^8.16.3",
     "pino": "^9.9.4",
-    "ws": "^8.20.1",
+    "ws": "^8.23.4",
     "zod": "^4.1.11",
     "zod-to-json-schema": "^3.25.2"
   },
@@ -111,16 +111,13 @@
   },
   "overrides": {
     "archiver-utils": {
-      "glob": "^15.0.2"
+      "glob": "^15.0.14"
     },
     "rimraf": {
-      "glob": "^15.0.2"
+      "glob": "^15.0.14"
     },
     "dockerode": {
       "uuid": "^11.1.1"
-    },
-    "bullmq": {
-      "semver": "^7.8.6"
     }
   }
 }
