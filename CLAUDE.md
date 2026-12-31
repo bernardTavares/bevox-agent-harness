@@ -22,7 +22,7 @@ BullMQ Queue (bevox.execution.dispatch)
 ## Stack
 
 - **Runtime**: Node.js 20+, TypeScript 5.9 (ESM/NodeNext desde Sprint B.0)
-- **Queue**: BullMQ 5 / Redis (ioredis 5)
+- **Queue**: BullMQ 6 / Redis (ioredis 5)
 - **DB**: PostgreSQL 16 (pg 8)
 - **Validação**: Zod 4
 - **Logging**: Pino 9
