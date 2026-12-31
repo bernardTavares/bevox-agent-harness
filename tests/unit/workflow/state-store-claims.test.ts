@@ -89,6 +89,41 @@ describe("FakeWorkflowStore.claimForResume", () => {
     expect(row?.status).toBe("suspended"); // unchanged
   });
 
+  it("returns false and leaves the row unchanged when the deadline has passed", async () => {
+    const store = new FakeWorkflowStore();
+    const id = await store.create({
+      ...makeBase(),
+      status: "suspended",
+      timeoutAt: new Date(Date.now() - 1_000),
+    });
+    const before = await store.load(id);
+
+    const result = await store.claimForResume(id, "tok-abc", {
+      state: { ...emptyState(), cursor: 1 },
+      resumePayload: { ack: true },
+    });
+
+    expect(result).toBe(false);
+    expect(await store.load(id)).toEqual(before);
+  });
+
+  it("returns true when there is no deadline", async () => {
+    const store = new FakeWorkflowStore();
+    const id = await store.create({
+      ...makeBase(),
+      status: "suspended",
+      timeoutAt: null,
+    });
+
+    const result = await store.claimForResume(id, "tok-abc", {
+      state: emptyState(),
+      resumePayload: null,
+    });
+
+    expect(result).toBe(true);
+    expect((await store.load(id))?.status).toBe("running");
+  });
+
   it("atomically writes state+resumePayload+clears suspend_reason/resume_event/timeout_at in one call", async () => {
     const store = new FakeWorkflowStore();
     const id = await store.create({

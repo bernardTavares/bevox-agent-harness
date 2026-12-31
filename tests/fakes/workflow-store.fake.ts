@@ -82,7 +82,8 @@ export class FakeWorkflowStore
 
   /**
    * Conditional claim for resume — mirrors the real store's single atomic UPDATE.
-   * Returns true only when status='suspended' AND suspend_token matches.
+   * Returns true only when status='suspended' AND suspend_token matches AND the
+   * deadline (when there is one) has not passed.
    * On success, writes the full transition patch atomically (no partial write on
    * lost race). Never mutates on a lost race.
    */
@@ -92,7 +93,12 @@ export class FakeWorkflowStore
     patch: { state: WorkflowState; resumePayload: unknown },
   ): Promise<boolean> {
     const row = this.rows.get(id);
-    if (!row || row.status !== "suspended" || row.suspendToken !== suspendToken) {
+    if (
+      !row ||
+      row.status !== "suspended" ||
+      row.suspendToken !== suspendToken ||
+      (row.timeoutAt !== null && row.timeoutAt.getTime() <= Date.now())
+    ) {
       return false;
     }
     this.rows.set(id, {
