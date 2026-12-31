@@ -9,9 +9,9 @@ interface ContextBuilderOptions {
 
 /**
  * Heading used when a layer fails/times out: we still need a `section`
- * for the empty fallback block, but `ContextLayer` (types.ts) does not
+ * for the fallback block, but `ContextLayer` (types.ts) does not
  * carry one. Map the well-known layer `name` to its real heading so the
- * empty block is byte-compatible with the layer's own output (m2).
+ * fallback section is byte-compatible with the layer's own output (m2).
  */
 const LAYER_HEADINGS: Record<string, string> = {
   "base-config": "## Configuracao base",
@@ -24,6 +24,14 @@ const LAYER_HEADINGS: Record<string, string> = {
 function headingFor(layer: ContextLayer): string {
   return LAYER_HEADINGS[layer.name] ?? `## ${layer.name}`;
 }
+
+/**
+ * Written in the memory section when that layer fails: an empty section would
+ * read as "a contact with nothing stored", and a returning customer could be
+ * greeted as a new one. Fixed text: the cause is never written here.
+ */
+const MEMORY_UNAVAILABLE_LINE =
+  "- Memoria indisponivel nesta resposta: os dados deste contato nao puderam ser carregados. Nao trate a pessoa como contato novo.";
 
 const EXPECTED_FAILURE_PATTERNS = [
   /timeout/i,
@@ -38,11 +46,14 @@ function isExpectedFailure(err: unknown): boolean {
   return EXPECTED_FAILURE_PATTERNS.some((re) => re.test(msg));
 }
 
-function emptyBlock(layer: ContextLayer): ContextBlock {
+/** Block used in place of a layer that failed: empty, except for memory. */
+function fallbackBlock(layer: ContextLayer): ContextBlock {
+  const section = headingFor(layer);
+  const content = layer.name === "memory" ? MEMORY_UNAVAILABLE_LINE : "";
   return {
-    section: headingFor(layer),
-    content: "",
-    tokenEstimate: 0,
+    section,
+    content,
+    tokenEstimate: content === "" ? 0 : estimateTokens(`${section}\n${content}`),
     priority: layer.priority,
     compressible: layer.compressible,
   };
@@ -82,7 +93,7 @@ export class ContextBuilder {
         if (!isExpectedFailure(res.reason)) {
           layersFailedUnexpected.push(this.layers[i].name);
         }
-        blocks.push(emptyBlock(this.layers[i]));
+        blocks.push(fallbackBlock(this.layers[i]));
       }
     });
 

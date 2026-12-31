@@ -112,14 +112,16 @@ export class MemoryLayer implements ContextLayer {
           `- Ultima interacao: ${profile.last_interaction_at.toISOString().split("T")[0]}`,
         );
       }
+    }
 
-      if (facts.length > 0) {
-        lines.push("");
-        lines.push("### Fatos conhecidos");
-        for (const fact of facts) {
-          const cat = fact.category ? `[${fact.category}] ` : "";
-          lines.push(`- ${cat}${fact.fact_key}: ${fact.fact_value}`);
-        }
+    // Outside the profile block: `write-fact` stores a fact without creating a
+    // profile row, and that fact must still reach the prompt.
+    if (facts.length > 0) {
+      if (lines.length > 0) lines.push("");
+      lines.push("### Fatos conhecidos");
+      for (const fact of facts) {
+        const cat = fact.category ? `[${fact.category}] ` : "";
+        lines.push(`- ${cat}${fact.fact_key}: ${fact.fact_value}`);
       }
     }
 
