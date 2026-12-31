@@ -27,18 +27,24 @@ describe("reschedule-appointment mutation execute", () => {
   });
 
   it("returns INVALID_PARAMS when any field is missing (typed code)", async () => {
-    const r1 = await rescheduleAppointment({}, makeToolContext());
+    const r1 = await rescheduleAppointment(
+      {},
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(r1.error).toBe("INVALID_PARAMS");
     const r2 = await rescheduleAppointment(
       { appointment_id: "a-1", new_date: "2026-04-12" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(r2.error).toBe("INVALID_PARAMS");
   });
 
   it("reschedules successfully + passes idempotency key (5th arg)", async () => {
     vi.mocked(calendarClient.rescheduleAppointment).mockResolvedValueOnce({ rescheduled: true });
-    const result = await rescheduleAppointment(validParams, makeToolContext());
+    const result = await rescheduleAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.success).toBe(true);
     const callArgs = vi.mocked(calendarClient.rescheduleAppointment).mock.calls[0];
     expect(callArgs[0]).toBe("a-1");
@@ -50,7 +56,10 @@ describe("reschedule-appointment mutation execute", () => {
 
   it("wraps downstream errors as E_TOOL_BACKEND_5XX (base catch)", async () => {
     vi.mocked(calendarClient.rescheduleAppointment).mockRejectedValueOnce(new Error("conflict"));
-    const result = await rescheduleAppointment(validParams, makeToolContext());
+    const result = await rescheduleAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("E_TOOL_BACKEND_5XX");
   });
 
@@ -58,7 +67,10 @@ describe("reschedule-appointment mutation execute", () => {
     setRateLimiter({
       check: async () => ({ allowed: false, remaining: 0, resetIn: 60_000 }),
     } as unknown as RateLimiter);
-    const result = await rescheduleAppointment(validParams, makeToolContext());
+    const result = await rescheduleAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("RATE_LIMITED");
     expect(calendarClient.rescheduleAppointment).not.toHaveBeenCalled();
   });

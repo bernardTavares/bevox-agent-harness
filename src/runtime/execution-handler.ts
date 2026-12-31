@@ -15,7 +15,10 @@ import {
 import { AgentProfileError, resolveExecutionAgent } from "../agents/profile/resolve.js";
 import { agentConfigSchema } from "../agents/profile/schema.js";
 import { getEnv } from "../config/env.js";
-import { ExecutionModeSchema } from "../integration/execution-payload.schema.js";
+import {
+  DEFAULT_EXECUTION_MODE,
+  ExecutionModeSchema,
+} from "../integration/execution-payload.schema.js";
 import { StreamPublisher } from "./stream-publisher.js";
 import { AgentRegistry } from "../agents/registry.js";
 import type { AgentDefinition } from "../agents/types.js";
@@ -52,6 +55,7 @@ import type { AgentRouter } from "./agent-router.js";
 import { createEvalSamplingHook, runPostExecutionHooks } from "./hooks/index.js";
 
 import {
+  assertAllowlistCanApply,
   buildPermissionContext,
   deriveAccountDeniedTools,
 } from "../permissions/permission-context.js";
@@ -939,8 +943,9 @@ const executionPayloadSchema = z
     // PERM-05 (auditoria 2026-06-02, runtime-gap §PERM-05): per-execution
     // tool allowlist sent by bevox-backend Layer-2 policy. When non-empty,
     // any tool NOT in this list is denied at execution time via the derived
-    // `accountDeniedTools` set (complement vs. the registry). When empty,
-    // no allowlist filter is applied. See
+    // `accountDeniedTools` set (complement vs. the registry). `"*"` in the
+    // list allows every registered tool. When empty, no allowlist filter is
+    // applied: bevox-backend sends an empty list on every dispatch. See
     // `src/permissions/permission-context.ts:deriveAccountDeniedTools`.
     skills: z.array(z.string()).max(50).optional().default([]),
     // PERM-05: per-execution explicit denylist (authoritative blacklist).
@@ -952,11 +957,11 @@ const executionPayloadSchema = z
     // env.STREAM_ENABLED is also true (global AND per-execution).
     stream: z.boolean().optional().default(false),
     // C8 (auditoria 2026-06-02): modo de autonomia (canon ADR-006). Backend
-    // sempre envia, mas tornamos opcional com default conservador para
-    // retrocompat com payloads de teste e versões antigas. Propagado para
+    // sempre envia; ausente, vale o modo que propõe e não executa
+    // (fail-closed, ver DEFAULT_EXECUTION_MODE). Propagado para
     // AgentExecutionContext.executionMode → ToolContext.execution_mode →
     // MutationTool.executeOrPropose (consumido em C9).
-    execution_mode: ExecutionModeSchema.optional().default("autonomous_supervised"),
+    execution_mode: ExecutionModeSchema.optional().default(DEFAULT_EXECUTION_MODE),
     // Idempotency lineage (canon APPROVED — bevox-knowledge #62 harness-proposal
     // + #63 backend-edits). OPTIONAL inbound field: the ROOT execution_id of a
     // replay lineage. A staff replay arrives with a NEW `execution_id` but the
@@ -1493,6 +1498,13 @@ export async function handleExecution(
     // retry-storm 7x) em vez de `completed`; o failed listener escreve o sinal.
     throw err;
   }
+  // An allowlist that cannot be applied fails here, on every path (main and
+  // Model C): before the dedup key is taken, so a retry can reach a worker
+  // whose registry is loaded, and before any model call is paid for.
+  assertAllowlistCanApply(
+    payload,
+    (ctx.toolRegistry ?? UnifiedToolRegistry.getInstance()).all().map((t) => t.name),
+  );
   const { execution_id, execution_token } = payload;
   const organizationId = payload.organization_id;
   const requestedAttempt = delivery.attempt;

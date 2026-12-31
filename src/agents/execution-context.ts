@@ -110,9 +110,9 @@ export interface AgentExecutionContext {
    * que herdem de `MutationTool` (futuro C9) consomem este campo via
    * `ToolContext.executionMode` para escolher executar-direto vs propor.
    *
-   * Default conservador para retrocompat: `autonomous_supervised` (V0
-   * behavior — sempre executa). Backend envia o campo obrigatório, então
-   * o default só ativa em testes / tools antigas / payloads não-canon.
+   * Ausente → `DEFAULT_EXECUTION_MODE` (`manual_assisted`): a mutação propõe
+   * e não executa. Quem monta o contexto fora de um despacho e quer executar
+   * informa `autonomous_supervised`.
    */
   executionMode?: ExecutionMode;
 

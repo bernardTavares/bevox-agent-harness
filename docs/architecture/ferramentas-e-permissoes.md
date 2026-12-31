@@ -172,6 +172,16 @@ if (context.accountDeniedTools.includes(tool.name)) {
 
 Permite que contas específicas desabilitem ferramentas por configuração, sem alterar definições de agentes.
 
+A lista `accountDeniedTools` sai do despacho (`deriveAccountDeniedTools`): `account_denied_tools` mais o que `skills` deixa de fora.
+
+| `skills` | Efeito |
+|---|---|
+| nomes de tools | só essas são permitidas; toda outra tool registrada é negada |
+| contém `"*"` | toda tool registrada é permitida; é um valor literal, não um padrão |
+| vazia ou ausente | nenhum filtro: só `account_denied_tools` nega |
+
+`account_denied_tools` vale nos três casos. Uma lista com nomes e nenhuma tool registrada faz a execução falhar (`AllowlistWithoutRegistryError`), porque não há como aplicar a restrição.
+
 ---
 
 ### Camada 3 — Avaliação Final

@@ -20,11 +20,43 @@ export interface PermissionContextBuilderOptions {
   /**
    * Full set of tool names registered in the runtime tool registry. Required
    * for `payload.skills` (whitelist) → `accountDeniedTools` (blacklist)
-   * derivation. When omitted (and `accountDeniedTools` is also omitted), the
-   * builder falls back to using only `payload.account_denied_tools` as the
-   * Layer-2 denylist (no whitelist enforcement).
+   * derivation. When omitted (and `accountDeniedTools` is also omitted), a
+   * payload whose `skills` lists tools throws
+   * `AllowlistWithoutRegistryError`: the whitelist cannot be enforced.
    */
   allKnownToolNames?: string[];
+}
+
+/** In `payload.skills`: every registered tool. A literal value, not a glob. */
+export const ALLOW_EVERY_TOOL = "*";
+
+/**
+ * The dispatch lists the tools it allows, but there is no registered tool to
+ * take the complement from. Applying the denylist alone would grant more than
+ * the caller asked for, so the execution fails instead.
+ */
+export class AllowlistWithoutRegistryError extends Error {
+  constructor() {
+    super("The dispatch has a tool allowlist (`skills`), but the tool registry is empty");
+    this.name = "AllowlistWithoutRegistryError";
+  }
+}
+
+/** The tool names the payload restricts the execution to, if it does. */
+function restrictingAllowlist(payload: ExecutionPayload): string[] | undefined {
+  const allow: string[] = Array.isArray(payload.skills) ? payload.skills : [];
+  if (allow.length === 0 || allow.includes(ALLOW_EVERY_TOOL)) return undefined;
+  return allow;
+}
+
+/** Throws when the payload has an allowlist and no tool is registered. */
+export function assertAllowlistCanApply(
+  payload: ExecutionPayload,
+  allKnownToolNames: string[],
+): void {
+  if (restrictingAllowlist(payload) && allKnownToolNames.length === 0) {
+    throw new AllowlistWithoutRegistryError();
+  }
 }
 
 /**
@@ -39,8 +71,10 @@ export interface PermissionContextBuilderOptions {
  *
  * - `payload.skills` is an **allowlist** of permitted tools. When non-empty,
  *   the complement (all registered tool names \ skills) is added to the
- *   denylist. When empty, no allowlist filter is applied (legacy behaviour:
- *   only the explicit blacklist applies).
+ *   denylist. `"*"` in the list allows every registered tool (only the
+ *   explicit blacklist applies). When empty, no allowlist filter is applied
+ *   either: bevox-backend sends an empty list on every dispatch, so denying
+ *   every tool here needs it to send `"*"` first.
  *
  * - The final list is the **union** of:
  *   1. `payload.account_denied_tools` (explicit deny), and
@@ -48,9 +82,8 @@ export interface PermissionContextBuilderOptions {
  *
  * - Deduplicated (stable order: explicit-deny first, then complement).
  *
- * If `allKnownToolNames` is omitted or empty, only the explicit blacklist
- * applies — this is the safe degradation path when the registry is not yet
- * available at the call site.
+ * An allowlist with `allKnownToolNames` omitted or empty throws
+ * `AllowlistWithoutRegistryError`: there is no complement to deny.
  */
 export function deriveAccountDeniedTools(
   payload: ExecutionPayload,
@@ -60,21 +93,12 @@ export function deriveAccountDeniedTools(
   const explicitDeny: string[] = Array.isArray(payloadDenied)
     ? (payloadDenied as unknown[]).filter((s): s is string => typeof s === "string")
     : [];
-  const allow: string[] = Array.isArray(payload.skills) ? payload.skills : [];
-
-  // Fast paths
-  if (allow.length === 0) {
+  const allow = restrictingAllowlist(payload);
+  if (!allow) {
     // No allowlist → only explicit denylist applies (deduplicated).
     return Array.from(new Set(explicitDeny));
   }
-  if (!allKnownToolNames || allKnownToolNames.length === 0) {
-    // Allowlist present but no registry to compute complement → fall back to
-    // explicit denylist only. Caller is responsible for warning in this case;
-    // PERM-05 chose safe degradation over hard failure to avoid breaking the
-    // execution path when registry wiring is incomplete (e.g. early bootstrap
-    // or test stubs).
-    return Array.from(new Set(explicitDeny));
-  }
+  if (!allKnownToolNames?.length) throw new AllowlistWithoutRegistryError();
 
   // Compute complement: all registered tools not in the allowlist.
   const allowSet = new Set(allow);

@@ -24,12 +24,19 @@ describe("send-message mutation execute", () => {
   });
 
   it("returns INVALID_PARAMS when message missing", async () => {
-    const result = await sendMessage({}, makeToolContext());
+    const result = await sendMessage(
+      {},
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("INVALID_PARAMS");
   });
 
   it("signals success and surfaces the message via data.message", async () => {
-    const ctx = makeToolContext({ executionToken: "tok-1", executionId: "exec-9" });
+    const ctx = makeToolContext({
+      executionToken: "tok-1",
+      executionId: "exec-9",
+      executionMode: "autonomous_supervised",
+    });
     const result = await sendMessage({ message: "hello" }, ctx);
     expect(result.success).toBe(true);
     expect(result.data).toEqual({ sent: true, message: "hello" });
@@ -39,7 +46,10 @@ describe("send-message mutation execute", () => {
     setRateLimiter({
       check: async () => ({ allowed: false, remaining: 0, resetIn: 60_000 }),
     } as unknown as RateLimiter);
-    const result = await sendMessage({ message: "hello" }, makeToolContext());
+    const result = await sendMessage(
+      { message: "hello" },
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("RATE_LIMITED");
   });
 });

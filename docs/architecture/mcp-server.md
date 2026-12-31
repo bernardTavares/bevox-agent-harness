@@ -57,6 +57,10 @@ synthesises:
   (`buildMcpPermissionContext`) with a synthetic `mcp-<uuid>`
   executionId and the configured `BEVOX_DEFAULT_ACCOUNT_ID`.
 
+The server runs every call in `autonomous_supervised`: an MCP call has no
+dispatch to carry an `execution_mode`, and nobody would approve a proposal.
+Exposing a mutation (`calendar.*`, for example) lets the client execute it.
+
 Denied calls return `isError: true` with `error: "PERMISSION_DENIED"`
 and the denial reason as a string — never a stack trace.
 

@@ -95,6 +95,15 @@ describe("mutation tools — ADR-006 executeOrPropose invariant", () => {
         expect((res.data as { proposal?: unknown }).proposal).toBeDefined();
         expect(c.backendFn()).not.toHaveBeenCalled();
       });
+
+      it("no mode in the context → proposal, NO backend call", async () => {
+        const exec = mutationExecute(c.mutation);
+        const res = await exec(c.params, ctx(undefined));
+        expect(res.success).toBe(true);
+        expect(c.backendFn()).not.toHaveBeenCalled();
+        const proposal = (res.data as { proposal?: { action: string } }).proposal;
+        expect(proposal?.action).toBe(c.mutation.action);
+      });
     });
   }
 
@@ -112,6 +121,13 @@ describe("mutation tools — ADR-006 executeOrPropose invariant", () => {
       const proposal = (res.data as { proposal?: { action: string } }).proposal;
       expect(proposal).toBeDefined();
       expect(proposal!.action).toBe(sendMessageMutation.action);
+    });
+
+    it("no mode in the context → proposal, no send", async () => {
+      const exec = mutationExecute(sendMessageMutation);
+      const res = await exec({ message: "hi" }, ctx(undefined));
+      const proposal = (res.data as { proposal?: { action: string } }).proposal;
+      expect(proposal?.action).toBe(sendMessageMutation.action);
     });
   });
 

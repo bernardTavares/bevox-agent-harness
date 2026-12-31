@@ -25,3 +25,10 @@ import { z } from "zod";
 export const ExecutionModeSchema = z.enum(["manual_assisted", "copilot", "autonomous_supervised"]);
 
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
+
+/**
+ * Modo de quem não informa nenhum (despacho sem `execution_mode`, contexto
+ * sem `executionMode`). Fail-closed: a mutação vira proposal e não executa.
+ * Executar direto exige `autonomous_supervised` explícito.
+ */
+export const DEFAULT_EXECUTION_MODE: ExecutionMode = "manual_assisted";

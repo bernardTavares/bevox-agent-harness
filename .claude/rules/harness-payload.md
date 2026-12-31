@@ -43,8 +43,14 @@ Modelo semântico canônico para `skills` + `account_denied_tools`:
 - **`skills` é uma allowlist plana** de tool names permitidos pela
   organização. Quando NÃO vazia, o harness deriva o complemento
   (`UnifiedToolRegistry.all()` \ `skills`) e o adiciona ao denylist final.
+- **`"*"` em `skills`** = toda tool registrada, menos a blacklist. Valor
+  literal, não um padrão.
 - **`skills` vazio (default)** = sem filtro de allowlist; só a blacklist
-  explícita aplica (comportamento legado, retrocompat).
+  explícita aplica. O bevox-backend manda `[]` em todo despacho: negar tudo
+  com a lista vazia só depois que ele mandar `["*"]`.
+- **`skills` com nomes e registry vazio** = a execução falha
+  (`AllowlistWithoutRegistryError`), antes da dedup key e de qualquer chamada
+  de modelo.
 - **Conjunto final de Layer-2 denied** = união deduplicada de
   `account_denied_tools` ∪ `complement(toolRegistry, skills)`.
 
@@ -56,7 +62,8 @@ Aplicada pelo `evaluator.evaluatePermission` em Layer 2 (reason
 
 - `organization_id` no payload: **LANDED** (236 hits `organizationId` no `src/`, 0 `account_id`/`workspace_id`)
 - `execution_mode` parseado em runtime: **LANDED** (commit a22de19 / #29) —
-  `executionPayloadSchema` declara `ExecutionModeSchema.optional().default("autonomous_supervised")`,
+  `executionPayloadSchema` declara `ExecutionModeSchema.optional().default(DEFAULT_EXECUTION_MODE)`
+  (`manual_assisted`: ausente propõe, não executa),
   propagado para `AgentExecutionContext.executionMode` e consumido pelo bridge
   `wrapMutationTool`. C8 fechado.
 - `idempotency_key` content-derived (sha256 + canonical(params), ADR-015)

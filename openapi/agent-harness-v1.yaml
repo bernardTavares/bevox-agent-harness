@@ -289,8 +289,8 @@ x-webhooks:
         ### Modo de autonomia (ADR-006)
         `execution_mode` define o comportamento das tools de mutação:
         `autonomous_supervised` executa; `manual_assisted` e `copilot`
-        retornam proposals (sem efeito externo). Opcional no schema com
-        default conservador `autonomous_supervised` para retrocompat.
+        retornam proposals (sem efeito externo). Opcional no schema; ausente,
+        vale `manual_assisted`: a mutação vira proposal e não executa.
 
         ### Campos de agent_config relevantes
         - `default_model` — string validada (charset/length/allowlist de provider: openai|gemini|anthropic)
@@ -1410,8 +1410,11 @@ components:
             Allowlist plana de nomes de tool permitidos pela organização para
             esta execução (PERM-05, modelo Layer-2). Quando NÃO vazia, qualquer
             tool fora desta lista é negada em runtime (o harness deriva o
-            complemento vs. o registry). Quando vazia (default), nenhum filtro
-            de allowlist é aplicado. Máximo 50 itens.
+            complemento vs. o registry). `"*"` na lista permite toda tool
+            registrada, menos `account_denied_tools`; é um valor literal, não
+            um padrão. Quando vazia (default), nenhum filtro de allowlist é
+            aplicado. Uma lista com nomes e um registry sem nenhuma tool faz a
+            execução falhar. Máximo 50 itens.
             Ver `src/permissions/permission-context.ts:deriveAccountDeniedTools`.
           default: []
           maxItems: 50
@@ -1495,12 +1498,12 @@ components:
         - `manual_assisted` — IA sugere; humano aprova. Tools de mutação retornam proposal (sem efeito).
         - `copilot` — IA estrutura conhecimento; tools de mutação retornam proposal (sem efeito).
         - `autonomous_supervised` — IA executa dentro de regras aprovadas; escala exceções.
-        Opcional no payload; default conservador `autonomous_supervised`.
+        Opcional no payload; ausente, vale `manual_assisted`.
       enum:
         - manual_assisted
         - copilot
         - autonomous_supervised
-      default: autonomous_supervised
+      default: manual_assisted
       example: "autonomous_supervised"
 
     # ------------------------------------------------------------------
