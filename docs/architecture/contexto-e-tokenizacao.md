@@ -85,7 +85,8 @@ Hidrata o contexto com o perfil persistido do contato e os fatos extraídos de c
 - Seção gerada: `## Informacoes do contato`
 - Sub-seção de fatos: `### Fatos conhecidos`
 - `compressible = true`
-- Se não houver registro em `contact_profiles`, retorna bloco vazio
+- Se não houver registro em `contact_profiles`, os fatos conhecidos são listados mesmo assim; sem perfil e sem nenhum outro dado, retorna bloco vazio
+- Se a camada falhar ou passar do tempo limite, o `ContextBuilder` escreve na seção uma linha fixa dizendo que a memória está indisponível nesta resposta e que a pessoa não deve ser tratada como contato novo (a linha conta no orçamento de tokens). As outras camadas, quando falham, continuam com a seção vazia
 
 Para detalhes sobre como os fatos são extraídos e classificados, consulte [memória e classificação](./memoria-e-classificacao.md).
 

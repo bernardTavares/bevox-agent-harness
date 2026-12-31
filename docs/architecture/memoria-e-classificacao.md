@@ -184,7 +184,7 @@ O método `build(input)` executa duas queries em paralelo:
 
 2. **Fatos**: seleciona todos os fatos ativos (`superseded_by IS NULL`) do `contact_facts`, ordenados por `confidence DESC, extracted_at DESC`.
 
-Se o perfil não existir, retorna um bloco vazio com `tokenEstimate: 0`.
+Se o perfil não existir, os fatos ativos são listados mesmo assim. Sem perfil e sem nenhum outro dado, retorna um bloco vazio com `tokenEstimate: 0`.
 
 ### Montagem do bloco de texto
 

@@ -227,9 +227,9 @@ describe("ContextBuilder runtime (4 layers via factory)", () => {
     // other layers still present
     expect(built.layersUsed).toContain("## Regras de encaminhamento");
     expect(built.layersUsed).toContain("## Historico da conversa");
-    // memory block is present but empty
+    // memory block is present and says memory is unavailable
     const memBlock = built.blocks.find((b) => b.section === "## Informacoes do contato");
-    expect(memBlock?.content).toBe("");
+    expect(memBlock?.content).toContain("Memoria indisponivel nesta resposta");
   });
 
   it("budget enforcement keeps Base/Rules intact and trims history tail", async () => {
