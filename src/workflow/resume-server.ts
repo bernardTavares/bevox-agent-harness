@@ -40,7 +40,8 @@ interface ResumeBody {
  *   Body:    { suspendToken, organizationId, payload? }
  *
  * Responses:
- *   200 — resumed (idempotent if already terminal)
+ *   200 — resumed (idempotent if already terminal), or not resumed because the
+ *         deadline has passed (the run stays suspended until the sweep)
  *   400 — invalid body
  *   401 — missing/wrong secret
  *   404 — token unknown for the given account

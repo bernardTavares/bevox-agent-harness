@@ -187,8 +187,13 @@ export class WorkflowStateStore {
    * clears suspend_reason/resume_event/timeout_at) in a single UPDATE statement,
    * eliminating the torn-write window that existed when these were two separate calls.
    *
+   * A row whose `timeout_at` has passed is not claimable, even if the cleanup sweep has
+   * not run yet: the predicate is the opposite of the one in `claimForExpiry`, on the same
+   * database clock, so an expired row can only go to `failed`.
+   *
    * Returns `true` when the row was claimed, `false` when the predicate did not match
-   * (another worker already claimed it — lost the race). Never throws on a lost race.
+   * (another worker already claimed it — lost the race — or the deadline has passed).
+   * Never throws on a lost race.
    */
   async claimForResume(
     id: string,
@@ -209,6 +214,7 @@ export class WorkflowStateStore {
        WHERE id = $1
          AND status = 'suspended'
          AND suspend_token = $2
+         AND (timeout_at IS NULL OR timeout_at > NOW())
        RETURNING id`,
       [
         id,

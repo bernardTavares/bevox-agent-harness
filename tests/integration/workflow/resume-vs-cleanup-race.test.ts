@@ -3,8 +3,9 @@
  *
  * Uses FakeWorkflowStore (no DB required). Covers three scenarios:
  *
- *   Race A — resume wins: cleanup's tick() lists an expired row, but by the
- *             time it writes, resume has already claimed it. With the guarded
+ *   Race A — resume wins: the deadline is still valid, but the sweep's clock
+ *             runs ahead and tick() lists the row; by the time it writes, a
+ *             timely resume has already claimed it. With the guarded
  *             claimForExpiry, the tick skips the row silently and the workflow
  *             stays completed (not failed). With a bare store.update() the row
  *             would be clobbered to failed — this test catches that regression.
@@ -51,15 +52,21 @@ function makeCtx(executionId = "exec-race"): AgentExecutionContext {
 
 const noopTool = async () => ({ success: true });
 
-/** Build a one-step suspend workflow, run it, and return {store, token, fake, wf}. */
-async function buildSuspendedWorkflow(label: string) {
+/** How far ahead of the store's clock the sweep runs in Race A. */
+const SWEEP_CLOCK_SKEW_MS = 120_000;
+
+/**
+ * Build a one-step suspend workflow, run it, and return {store, token, fake, wf}.
+ * `deadline: "valid"` leaves the deadline 60 s away; `"expired"` moves it to the past.
+ */
+async function buildSuspendedWorkflow(label: string, deadline: "valid" | "expired") {
   const fake = new FakeWorkflowStore();
   const store = fake as unknown as WorkflowStateStore;
 
   const wf = createWorkflow(`race-wf-${label}`, 1)
     .step(
       createStep("wait", async (_input, ctx) => {
-        ctx.suspend({ resumeOn: `callback:${label}`, timeoutMs: 1 });
+        ctx.suspend({ resumeOn: `callback:${label}`, timeoutMs: 60_000 });
       }),
     )
     .step(createStep("done", async () => ({ finished: true })))
@@ -79,9 +86,11 @@ async function buildSuspendedWorkflow(label: string) {
   const token = result.suspend!.token;
 
   // Force timeoutAt into the past so listExpired / claimForExpiry see it as expired.
-  for (const row of fake.rows.values()) {
-    if (row.status === "suspended") {
-      row.timeoutAt = new Date(Date.now() - 5_000);
+  if (deadline === "expired") {
+    for (const row of fake.rows.values()) {
+      if (row.status === "suspended") {
+        row.timeoutAt = new Date(Date.now() - 5_000);
+      }
     }
   }
 
@@ -95,7 +104,9 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
    * Race A — resume wins.
    *
    * Interleaving we must close:
-   *   1. cleanup.tick() calls listExpired → returns the suspended row.
+   *   1. cleanup.tick() calls listExpired → returns the suspended row. The
+   *      deadline is still valid for the store: listExpired compares with the
+   *      sweep's own clock, which here runs ahead.
    *   2. (race!) resumeWorkflow runs to completion — row is now 'completed'.
    *   3. cleanup.tick() calls the write-back for that row.
    *
@@ -106,7 +117,11 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
    * listExpired and the subsequent write, then confirming the row ends completed.
    */
   it("Race A — resume wins: cleanup tick is a no-op after resume claims", async () => {
-    const { fake, store, wf, token } = await buildSuspendedWorkflow("race-a");
+    const { fake, store, wf, token } = await buildSuspendedWorkflow("race-a", "valid");
+
+    const originalListExpired = fake.listExpired.bind(fake);
+    fake.listExpired = (now: Date, limit: number) =>
+      originalListExpired(new Date(now.getTime() + SWEEP_CLOCK_SKEW_MS), limit);
 
     let resumeDone = false;
 
@@ -150,7 +165,7 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
    * No additional state mutations; no executeFrom; lock_version unchanged after bail.
    */
   it("Race B — cleanup wins: resumeWorkflow bails with no-op, no double-execute", async () => {
-    const { fake, store, wf, token } = await buildSuspendedWorkflow("race-b");
+    const { fake, store, wf, token } = await buildSuspendedWorkflow("race-b", "expired");
 
     const rowId = [...fake.rows.keys()][0]!;
 
@@ -207,7 +222,7 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
     // ── Win path ────────────────────────────────────────────────────────────
     {
       resetHookBusForTests();
-      const { fake, store, wf, token } = await buildSuspendedWorkflow("onresumed-win");
+      const { fake, store, wf, token } = await buildSuspendedWorkflow("onresumed-win", "valid");
       const rowId = [...fake.rows.keys()][0]!;
 
       const onResumedEvents: { claimDoneAtEmit: boolean }[] = [];
@@ -232,7 +247,7 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
     // ── Bail path ───────────────────────────────────────────────────────────
     {
       resetHookBusForTests();
-      const { fake, store, wf, token } = await buildSuspendedWorkflow("onresumed-bail");
+      const { fake, store, wf, token } = await buildSuspendedWorkflow("onresumed-bail", "valid");
 
       // Make the row look 'running' so the idempotent early-return fires
       // (status !== 'suspended') — onResumed must NOT be emitted.
@@ -263,7 +278,7 @@ describe("resume-vs-cleanup race (guarded claims)", () => {
    * No state changes, no claim, lock_version unchanged.
    */
   it("Idempotent preserved: resuming a running row hits early-return before claim", async () => {
-    const { fake, store, wf, token } = await buildSuspendedWorkflow("idempotent");
+    const { fake, store, wf, token } = await buildSuspendedWorkflow("idempotent", "valid");
 
     // Force the row to 'running' (simulate a concurrent resume that already won).
     for (const [id, row] of fake.rows.entries()) {

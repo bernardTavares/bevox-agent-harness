@@ -141,11 +141,12 @@ export async function resumeWorkflow(
   // Guarded atomic claim: transitions suspended→running AND writes the full
   // state patch in a single UPDATE, eliminating any torn-write window.
   // Returns false if another worker (or a concurrent cleanup expiry) already
-  // claimed it — CF3 engine deviation.
+  // claimed it — CF3 engine deviation — or if the deadline has passed.
   const claimed = await store.claimForResume(row.id, suspendToken, { state, resumePayload });
   if (!claimed) {
-    // Lost the race — bail with a no-op result using the pre-loaded row's status
-    // (reflects the actual post-race state without a re-query).
+    // Lost the race or arrived late — bail with a no-op result using the
+    // pre-loaded row's status, without a re-query. A late resume leaves the row
+    // suspended for the cleanup sweep to mark as timed out.
     // onResumed must NOT fire on the bail path.
     return {
       workflowExecutionId: row.id,
