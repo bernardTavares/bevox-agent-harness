@@ -87,7 +87,8 @@ Campos do `ExecutionPayload`:
 | `messages` | `MessageSchema[]` | não | Histórico de mensagens (default `[]`) |
 | `context` | `Record<string, unknown>` | não | Contexto adicional livre |
 | `agent_config` | `Record<string, unknown>` | não | Configurações do agente (`default_model`, `system_prompt`) |
-| `skills` | `string[]` | não | Skills habilitadas para esta execução (default `[]`) |
+| `execution_mode` | `manual_assisted \| copilot \| autonomous_supervised` | não | Modo de autonomia. Só `autonomous_supervised` executa mutações; ausente, vale `manual_assisted` e elas viram propostas |
+| `skills` | `string[]` | não | Tools permitidas nesta execução. `"*"` permite todas; vazia (default) não filtra. Ver [Ferramentas e Permissões](./ferramentas-e-permissoes.md) |
 
 Onde `MessageSchema` é `{ role: "user" | "assistant" | "system"; content: string }`.
 

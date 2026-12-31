@@ -32,7 +32,10 @@ describe("create-appointment mutation execute", () => {
   it("returns INVALID_PARAMS when required field is missing (typed code now preserved)", async () => {
     // Post §4.2.b: executeOrPropose honra MutationPreconditionError.code,
     // então INVALID_PARAMS chega ao result.error em vez de colapsar para 5xx.
-    const result = await createAppointment({ calendar_id: "cal-1" }, makeToolContext());
+    const result = await createAppointment(
+      { calendar_id: "cal-1" },
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.success).toBe(false);
     expect(result.error).toBe("INVALID_PARAMS");
     expect(result.detail).toContain("required");
@@ -43,7 +46,10 @@ describe("create-appointment mutation execute", () => {
     // raw da calendar-API. Shape canônico que sobrevive ao bridge.
     const fake = { id: "appt-1", status: "scheduled" };
     vi.mocked(calendarClient.createAppointment).mockResolvedValueOnce(fake);
-    const result = await createAppointment(validParams, makeToolContext());
+    const result = await createAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.success).toBe(true);
     expect(result.data).toEqual({ appointment_id: "appt-1", raw: fake });
     const callArgs = vi.mocked(calendarClient.createAppointment).mock.calls[0];
@@ -78,7 +84,10 @@ describe("create-appointment mutation execute", () => {
     // unifica erros de downstream em E_TOOL_BACKEND_5XX. O detail
     // preserva a mensagem original para diagnóstico.
     vi.mocked(calendarClient.createAppointment).mockRejectedValueOnce(new Error("502"));
-    const result = await createAppointment(validParams, makeToolContext());
+    const result = await createAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.success).toBe(false);
     expect(result.error).toBe("E_TOOL_BACKEND_5XX");
     expect(result.detail).toContain("502");
@@ -90,7 +99,10 @@ describe("create-appointment mutation execute", () => {
     setRateLimiter({
       check: async () => ({ allowed: false, remaining: 0, resetIn: 60_000 }),
     } as unknown as RateLimiter);
-    const result = await createAppointment(validParams, makeToolContext());
+    const result = await createAppointment(
+      validParams,
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.success).toBe(false);
     expect(result.error).toBe("RATE_LIMITED");
     expect(result.detail).toContain("Rate limit exceeded");
@@ -101,7 +113,7 @@ describe("create-appointment mutation execute", () => {
     vi.mocked(calendarClient.createAppointment).mockResolvedValueOnce({ id: "x" });
     await createAppointment(
       { ...validParams, member_id: "mem-1", customer_phone: "+5511999" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     const body = vi.mocked(calendarClient.createAppointment).mock.calls[0][1] as Record<
       string,

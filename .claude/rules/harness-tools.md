@@ -44,7 +44,7 @@ abstract executeOrPropose(
 `execution_mode` parsing do payload BullMQ + propagação até
 `ToolContext.execution_mode` está LIVE (C8 ✓ + EM-03 ✓):
 
-- Handler lê `payload.execution_mode` (default `autonomous_supervised`).
+- Handler lê `payload.execution_mode` (ausente → `manual_assisted`, fail-closed).
 - Propaga para `AgentExecutionContext.executionMode`.
 - Bridge `mutationExecute` (em `src/tools/_shared/mutation-tool.ts`)
   converte o context do agent em `ToolContext` e chama `executeOrPropose`.

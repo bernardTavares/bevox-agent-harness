@@ -21,7 +21,7 @@ describe("cancel-appointment mutation execute", () => {
   });
 
   it("returns INVALID_PARAMS when appointment_id is missing (typed code)", async () => {
-    const result = await cancelAppointment({}, makeToolContext());
+    const result = await cancelAppointment({}, makeToolContext({ executionMode: "autonomous_supervised" }));
     expect(result.success).toBe(false);
     expect(result.error).toBe("INVALID_PARAMS");
   });
@@ -30,7 +30,7 @@ describe("cancel-appointment mutation execute", () => {
     vi.mocked(calendarClient.cancelAppointment).mockResolvedValueOnce({ cancelled: true });
     const result = await cancelAppointment(
       { appointment_id: "a-1", reason: "customer request" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(result.success).toBe(true);
     const callArgs = vi.mocked(calendarClient.cancelAppointment).mock.calls[0];
@@ -42,7 +42,7 @@ describe("cancel-appointment mutation execute", () => {
 
   it("passes empty reason when omitted", async () => {
     vi.mocked(calendarClient.cancelAppointment).mockResolvedValueOnce({ cancelled: true });
-    await cancelAppointment({ appointment_id: "a-1" }, makeToolContext());
+    await cancelAppointment({ appointment_id: "a-1" }, makeToolContext({ executionMode: "autonomous_supervised" }));
     expect(vi.mocked(calendarClient.cancelAppointment).mock.calls[0][1]).toBe("");
   });
 
@@ -50,7 +50,7 @@ describe("cancel-appointment mutation execute", () => {
     vi.mocked(calendarClient.cancelAppointment).mockRejectedValueOnce(new Error("not found"));
     const result = await cancelAppointment(
       { appointment_id: "missing" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(result.success).toBe(false);
     expect(result.error).toBe("E_TOOL_BACKEND_5XX");
@@ -63,7 +63,7 @@ describe("cancel-appointment mutation execute", () => {
     } as unknown as RateLimiter);
     const result = await cancelAppointment(
       { appointment_id: "a-1" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(result.error).toBe("RATE_LIMITED");
     expect(calendarClient.cancelAppointment).not.toHaveBeenCalled();

@@ -107,6 +107,10 @@ export function buildMcpServer(opts: BuildMcpServerOptions): McpServer {
           db: opts.db,
           logger: logger,
           llmClient: opts.llmClient,
+          // An MCP call has no dispatch to carry the mode and nobody to
+          // approve a proposal. What the operator exposed runs; the gate is
+          // `MCP_EXPOSED_SKILLS` plus the evaluator above.
+          executionMode: "autonomous_supervised",
         };
 
         try {

@@ -9,32 +9,13 @@
  * carrega `execution_mode` simétrico — C9 usa esse campo para escolher
  * executar-direto vs propor; até lá o efeito é puramente observabilidade.
  *
- * Estes testes batem só no schema + tipo de propagação, sem startar
- * pipeline real (que precisaria de fakes pesadas).
+ * Estes testes batem só no schema vivo do handler, sem startar pipeline
+ * real. O caminho até a tool está em `execution-handler.fail-closed.test.ts`.
  */
 import { describe, it, expect } from "vitest";
-import { z } from "zod";
 
 import { ExecutionModeSchema } from "../../../src/integration/execution-payload.schema.js";
-
-// Reconstruct o schema (private — espelhamos para teste). Idêntico ao
-// `executionPayloadSchema` em src/runtime/execution-handler.ts.
-const messageSchema = z
-  .object({
-    role: z.enum(["user", "assistant", "system"]),
-    content: z.string().max(8000),
-  })
-  .passthrough();
-
-const testSchema = z
-  .object({
-    execution_id: z.string().uuid(),
-    execution_token: z.string().min(20).max(512),
-    organization_id: z.string().uuid(),
-    messages: z.array(messageSchema).optional().default([]),
-    execution_mode: ExecutionModeSchema.optional().default("autonomous_supervised"),
-  })
-  .passthrough();
+import { executionPayloadSchema } from "../../../src/runtime/execution-handler.js";
 
 describe("execution_mode parsing (C8)", () => {
   const validBase = {
@@ -45,26 +26,30 @@ describe("execution_mode parsing (C8)", () => {
 
   it("aceita os 3 modos canônicos do ADR-006", () => {
     for (const mode of ["manual_assisted", "copilot", "autonomous_supervised"] as const) {
-      const r = testSchema.safeParse({ ...validBase, execution_mode: mode });
+      const r = executionPayloadSchema.safeParse({ ...validBase, execution_mode: mode });
       expect(r.success).toBe(true);
       if (r.success) expect(r.data.execution_mode).toBe(mode);
     }
   });
 
-  it("default = 'autonomous_supervised' para retrocompat quando campo ausente", () => {
-    const r = testSchema.safeParse(validBase);
+  it("campo ausente → 'manual_assisted' (fail-closed: propõe, não executa)", () => {
+    const r = executionPayloadSchema.safeParse(validBase);
     expect(r.success).toBe(true);
-    if (r.success) expect(r.data.execution_mode).toBe("autonomous_supervised");
+    if (r.success) expect(r.data.execution_mode).toBe("manual_assisted");
   });
 
   it("rejeita modo desconhecido (não-canon)", () => {
-    const r = testSchema.safeParse({ ...validBase, execution_mode: "rogue_yolo" });
+    const r = executionPayloadSchema.safeParse({ ...validBase, execution_mode: "rogue_yolo" });
     expect(r.success).toBe(false);
   });
 
   it("rejeita tipo errado (number, null)", () => {
-    expect(testSchema.safeParse({ ...validBase, execution_mode: 1 }).success).toBe(false);
-    expect(testSchema.safeParse({ ...validBase, execution_mode: null }).success).toBe(false);
+    expect(executionPayloadSchema.safeParse({ ...validBase, execution_mode: 1 }).success).toBe(
+      false,
+    );
+    expect(executionPayloadSchema.safeParse({ ...validBase, execution_mode: null }).success).toBe(
+      false,
+    );
   });
 });
 

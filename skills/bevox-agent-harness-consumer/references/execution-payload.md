@@ -42,6 +42,11 @@ Conforme ADR-006 + ADR-001 + ADR-003.
 
 ## Campos opcionais
 
+- `skills: z.array(z.string()).max(50)`: tools permitidas nesta execução. Com
+  nomes, toda outra tool registrada é negada; com `"*"`, todas são permitidas;
+  vazia ou ausente, não há filtro. `account_denied_tools` nega nos três casos.
+  Uma lista com nomes num harness sem nenhuma tool registrada faz a execução
+  falhar.
 - `max_cost_usd: z.number().positive().max(1000).optional()` (J9 / runtime-gap
   J8-J9): teto de custo por-execução em USD. Quando ausente, cai no default
   `HARNESS_MAX_COST_USD` do env (0 = sem teto). Quando o custo acumulado
@@ -67,7 +72,8 @@ errado → job vai para `failed` queue com motivo estruturado.
 
 ## Erros comuns
 
-- `execution_mode` ausente → "ZodError: Required" (Wave 7 fecha gap G1)
+- `execution_mode` ausente → vale `manual_assisted`: as mutações voltam como
+  `proposals` e nada é executado. Para executar, mande `autonomous_supervised`
 - `workspace_id` não-UUID → "ZodError: Invalid uuid" (Wave 7 fecha gap G3)
 - `idempotency_key` aleatório → duplicação de execuções em retry
 

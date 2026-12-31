@@ -16,12 +16,18 @@ describe("waitlist-add mutation execute", () => {
   });
 
   it("returns INVALID_PARAMS when calendar_id is missing (typed code)", async () => {
-    const result = await waitlistAdd({ customer_name: "Alice" }, makeToolContext());
+    const result = await waitlistAdd(
+      { customer_name: "Alice" },
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("INVALID_PARAMS");
   });
 
   it("returns INVALID_PARAMS when customer_name is missing (typed code)", async () => {
-    const result = await waitlistAdd({ calendar_id: "cal-1" }, makeToolContext());
+    const result = await waitlistAdd(
+      { calendar_id: "cal-1" },
+      makeToolContext({ executionMode: "autonomous_supervised" }),
+    );
     expect(result.error).toBe("INVALID_PARAMS");
   });
 
@@ -35,7 +41,7 @@ describe("waitlist-add mutation execute", () => {
         preferred_date_from: "2026-04-10",
         preferred_date_to: "2026-04-15",
       },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(result.success).toBe(true);
     const callArgs = vi.mocked(calendarClient.addToWaitlist).mock.calls[0];
@@ -54,7 +60,7 @@ describe("waitlist-add mutation execute", () => {
     vi.mocked(calendarClient.addToWaitlist).mockRejectedValueOnce(new Error("500"));
     const result = await waitlistAdd(
       { calendar_id: "cal-1", customer_name: "Alice" },
-      makeToolContext(),
+      makeToolContext({ executionMode: "autonomous_supervised" }),
     );
     expect(result.success).toBe(false);
     expect(result.error).toBe("E_TOOL_BACKEND_5XX");

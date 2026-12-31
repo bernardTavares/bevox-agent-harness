@@ -10,7 +10,7 @@
  * Testa o pattern fim-a-fim:
  *   - Bridge sem fetch (proposal path) em manual_assisted/copilot.
  *   - Bridge com fetch (real path) em autonomous_supervised.
- *   - Default conservador quando `executionMode` é undefined.
+ *   - `executionMode` undefined → proposal (fail-closed).
  *   - `extractProposal` discrimina shapes (proposal-bearing vs vazio vs
  *     failure).
  */
@@ -108,7 +108,7 @@ describe("wrapMutationTool (EM-03 bridge)", () => {
     expect(extractProposal(result)).toBeUndefined();
   });
 
-  it("executionMode undefined → default conservador autonomous_supervised", async () => {
+  it("executionMode undefined → proposal, mutation.execute() NÃO é chamado (fail-closed)", async () => {
     const mutation = new FakeMutation();
     const tool = wrapMutationTool(mutation, meta);
     const ctx = makeAgentCtx(undefined);
@@ -116,8 +116,9 @@ describe("wrapMutationTool (EM-03 bridge)", () => {
     const result = await tool.execute(params, ctx);
 
     expect(result.success).toBe(true);
-    expect(mutation.executeCalls).toBe(1);
-    expect(extractProposal(result)).toBeUndefined();
+    expect(mutation.executeCalls).toBe(0);
+    expect(extractProposal(result)?.action).toBe("fake-mutation");
+    expect(extractProposal(result)?.params).toEqual(params);
   });
 
   it("mutation.execute() lança → bridge devolve {success:false, error, detail}", async () => {

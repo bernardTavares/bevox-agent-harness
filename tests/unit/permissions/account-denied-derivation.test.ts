@@ -92,22 +92,46 @@ describe("deriveAccountDeniedTools (PERM-05)", () => {
       expect(result).toEqual([]);
     });
 
-    it("falls back to explicit blacklist when registry is empty (safe degradation)", () => {
-      const result = deriveAccountDeniedTools(
-        makePayload({ skills: ["a"], account_denied_tools: ["forbidden"] }),
-        [],
-      );
-      // No allKnownToolNames available → cannot compute complement → only the
-      // explicit blacklist applies. Documented "safe degradation" path.
-      expect(result).toEqual(["forbidden"]);
+    it.each([
+      ["empty", []],
+      ["undefined", undefined],
+    ])("throws when the registry is %s: the allowlist cannot be applied", (_label, names) => {
+      expect(() =>
+        deriveAccountDeniedTools(
+          makePayload({ skills: ["a"], account_denied_tools: ["forbidden"] }),
+          names,
+        ),
+      ).toThrow(/allowlist.*registry/i);
+    });
+  });
+
+  describe('explicit "*" in the allowlist', () => {
+    it('["*"] allows every registered tool', () => {
+      expect(deriveAccountDeniedTools(makePayload({ skills: ["*"] }), ["a", "b"])).toEqual([]);
     });
 
-    it("falls back to explicit blacklist when registry is undefined", () => {
+    it('["*"] still applies the explicit blacklist', () => {
       const result = deriveAccountDeniedTools(
-        makePayload({ skills: ["a"], account_denied_tools: ["forbidden"] }),
-        undefined,
+        makePayload({ skills: ["*"], account_denied_tools: ["b"] }),
+        ["a", "b"],
       );
-      expect(result).toEqual(["forbidden"]);
+      expect(result).toEqual(["b"]);
+    });
+
+    it('"*" next to tool names allows every registered tool', () => {
+      expect(deriveAccountDeniedTools(makePayload({ skills: ["a", "*"] }), ["a", "b"])).toEqual([]);
+    });
+
+    it('["*"] needs no registry: there is no complement to compute', () => {
+      const payload = makePayload({ skills: ["*"], account_denied_tools: ["b"] });
+      expect(deriveAccountDeniedTools(payload, [])).toEqual(["b"]);
+    });
+
+    it("is not a glob: a pattern is a tool name like any other", () => {
+      const result = deriveAccountDeniedTools(makePayload({ skills: ["read-*"] }), [
+        "read-calendar",
+      ]);
+      expect(result).toEqual(["read-calendar"]);
     });
   });
 

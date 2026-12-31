@@ -10,7 +10,10 @@
 import { createHash } from "node:crypto";
 
 import type { AgentExecutionContext } from "../../agents/execution-context.js";
-import type { ExecutionMode } from "../../integration/execution-payload.schema.js";
+import {
+  DEFAULT_EXECUTION_MODE,
+  type ExecutionMode,
+} from "../../integration/execution-payload.schema.js";
 import type { ToolDefinition, ToolResult as ToolDefResult } from "../types.js";
 
 export interface ToolResult<T = unknown> {
@@ -61,7 +64,7 @@ export interface ToolContext {
    * pelo handler de execução através de `AgentExecutionContext.executionMode`.
    * Tools de mutação que herdam de `MutationTool` consomem este campo via
    * `executeOrPropose()` para escolher executar-direto vs propor.
-   * Default conservador no handler: `autonomous_supervised`.
+   * Ausente no despacho, o handler usa `DEFAULT_EXECUTION_MODE` (propõe).
    */
   execution_mode?: ExecutionMode;
 }
@@ -221,9 +224,9 @@ export abstract class MutationTool<Params, Result> {
  *       `proposals[]` no `/complete`.
  *     - Falha → `{ success: false, error, detail }`
  *
- * Default conservador: se `executionMode` é `undefined`, trata como
- * `autonomous_supervised` (V0 behavior — sempre executa). Mesmo default
- * já é aplicado no payload schema (`executionPayloadSchema`).
+ * Fail-closed: se `executionMode` é `undefined`, vale
+ * `DEFAULT_EXECUTION_MODE` (`manual_assisted` — propõe, não executa). Mesmo
+ * default do payload schema (`executionPayloadSchema`).
  *
  * POC: apenas `createAppointmentTool` adota o bridge nesta entrega para
  * provar o pattern fim-a-fim. As outras 4 mutation tools
@@ -247,7 +250,7 @@ export function wrapMutationTool<P, R>(
     parameters: meta.parameters,
     async execute(rawParams: unknown, context: AgentExecutionContext): Promise<ToolDefResult> {
       const params = rawParams as P;
-      const mode: ExecutionMode = context.executionMode ?? "autonomous_supervised";
+      const mode: ExecutionMode = context.executionMode ?? DEFAULT_EXECUTION_MODE;
       const toolContext: ToolContext = {
         execution_id: context.executionId,
         organization_id: context.organizationId,
@@ -290,10 +293,10 @@ export function wrapMutationTool<P, R>(
  *
  * Comportamento preservado (ADR-006 / EM-03, testado em
  * mutation-proposal.test.ts):
- *   - executionMode `autonomous_supervised` (ou undefined) → efeito real,
- *     retorna `{ success: true, data: <result> }`.
- *   - `manual_assisted` / `copilot` → `{ success: true, data: { proposal } }`
- *     SEM efeito colateral.
+ *   - executionMode `autonomous_supervised` → efeito real, retorna
+ *     `{ success: true, data: <result> }`.
+ *   - `manual_assisted` / `copilot` (ou undefined) →
+ *     `{ success: true, data: { proposal } }` SEM efeito colateral.
  *   - falha → `{ success: false, error: code, detail: message }`.
  *
  * NOTA (SKILLS-05 Task 0.1): o `toolContext` é mantido idêntico ao construído
@@ -312,7 +315,7 @@ export function mutationExecute<P, R>(
 ): (params: unknown, context: AgentExecutionContext) => Promise<ToolDefResult> {
   return async (rawParams: unknown, context: AgentExecutionContext): Promise<ToolDefResult> => {
     const params = rawParams as P;
-    const mode: ExecutionMode = context.executionMode ?? "autonomous_supervised";
+    const mode: ExecutionMode = context.executionMode ?? DEFAULT_EXECUTION_MODE;
     const toolContext: ToolContext = {
       execution_id: context.executionId,
       organization_id: context.organizationId,
